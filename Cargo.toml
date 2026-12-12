@@ -1,0 +1,10 @@
+[package]
+name = "fire"
+version = "0.1.0"
+edition = "2021"
+description = "Autonomous FIRE / retirement investment manager (IBKR)"
+
+[dependencies]
+ibapi = "6.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+env_logger = "0.11"

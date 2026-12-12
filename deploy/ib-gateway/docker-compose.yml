@@ -1,0 +1,25 @@
+# fire — IB Gateway auth stack (prototyping).
+#
+# ibg-controller runs IB Gateway headless, logs in with your
+# credentials, completes 2FA via TOTP, and keeps the session alive
+# — including the weekly re-auth IBKR forces. fire connects to the
+# API port below; this stack places no orders on its own.
+#
+# See README.md. NEVER commit the filled-in .env (password + TOTP).
+
+services:
+  ib-gateway:
+    image: ghcr.io/code-hustler-ft3d/ibg-controller:latest
+    restart: on-failure       # no retry count: halts stay up, no loop
+    stop_grace_period: 90s    # REQUIRED: short grace strands slots
+    env_file: .env
+    ports:
+      # LIVE: host 4001 -> container 4003 (socat -> Gateway 4001)
+      - "127.0.0.1:4001:4003"
+      # PAPER (disabled while testing live): host 4002 -> container 4004
+      # - "127.0.0.1:4002:4004"
+      # Health endpoint — fire's UI polls GET /health here.
+      # Host 8081 (8080 is taken on this box); container is 8080.
+      - "127.0.0.1:8081:8080"
+      # VNC fallback for attended recovery (localhost only):
+      # - "127.0.0.1:5900:5900"

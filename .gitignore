@@ -9,5 +9,12 @@ __pycache__/
 venv/
 .pytest_cache/
 
+# Rust
+/target/
+
+# Secrets — never commit real credentials
+.env
+deploy/ib-gateway/.env
+
 # OS
 .DS_Store
