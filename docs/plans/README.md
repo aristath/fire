@@ -21,9 +21,9 @@ Login / authentication is **done and proven**. From there, foundation upward:
 
 | # | Topic | Covers |
 |---|---|---|
-| 00 | **Foundation** ← *we are here* | runtime shape, core loop, component boundaries |
+| 00 | Foundation | runtime shape, core loop, component boundaries |
 | 01 | Broker layer | the IBKR seam — every operation fire needs |
-| 02 | Data layer | SQLite schema, what we sync, idempotency |
+| 02 | **Data layer** ← *we are here* | SQLite schema, what we sync, idempotency |
 | 03 | Strategy | contrarian timing + AI conviction → scores |
 | 04 | Portfolio & planner | ideal portfolio, rebalancing, lifecycle exits |
 | 05 | Execution | order submission, reconciliation, safety gates |

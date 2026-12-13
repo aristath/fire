@@ -1,0 +1,133 @@
+//! `Broker` — fire's port to the world of "where my money and securities live".
+//!
+//! This module is the **port** in a ports-and-adapters design: a small trait
+//! that says everything fire needs from a broker, *in fire's own language*.
+//! The only implementation today speaks to Interactive Brokers over `ibapi`
+//! (see [`ibkr`]); the same seam lets a mock broker back the tests and the
+//! backtester, with no live IBKR required.
+//!
+//! # Principles — the durable part
+//!
+//! The method list below is deliberately **not** an exhaustive broker API. It
+//! is a growing seam: a method is added when fire actually needs it, never
+//! because "the broker API happens to have it". The principles are what stay
+//! fixed as the trait evolves:
+//!
+//! 1. fire only ever talks to the [`Broker`] trait. The adapter absorbs every
+//!    IBKR quirk — wire protocol, contract resolution, numeric error codes —
+//!    so none of it leaks into fire's logic.
+//! 2. Methods are named for what *fire* is doing, and speak in fire's *types*
+//!    ([`Security`], [`Position`], [`Account`], [`Quote`]). `ibapi` never
+//!    appears outside the adapter module.
+//! 3. Failures are fire's [`BrokerError`] — they carry meaning, not IBKR's
+//!    numbers. The adapter maps IBKR codes into them.
+//! 4. Thin and evolutionary. Start small; add on demand; let the file grow
+//!    with the app.
+//!
+//! # Added on demand (not here yet)
+//!
+//! Price history, trade / cash-flow / dividend sync, FX rates, market hours,
+//! and the order lifecycle (`place_order`, `cancel_order`, …) will join this
+//! trait as the jobs and the planner demand them. The reasoning, and the
+//! first-cut shape, live in `docs/plans/01-broker.md`.
+
+/// A tradeable or quotable instrument, identified the way fire thinks about it.
+///
+/// Minimal on purpose: a symbol and the exchange it trades on. IBKR needs more
+/// to resolve a contract (currency, security type, eventually `con_id`); the
+/// adapter owns filling those in, and this type grows if fire ever needs to be
+/// more specific.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Security {
+    /// Ticker as fire knows it, e.g. `"ZZZ"` or `"ZZZ"`.
+    pub symbol: String,
+    /// The exchange it trades on, e.g. `"SMART"`, `"SEHK"`, `"IBIS"`.
+    pub exchange: String,
+}
+
+/// One holding: how much of a [`Security`] fire owns, and what it cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Position {
+    /// What is held.
+    pub security: Security,
+    /// Number of units. Negative means short.
+    pub quantity: f64,
+    /// Average cost per unit, in the position's currency.
+    pub average_cost: f64,
+}
+
+/// The money picture of the account, in its base currency.
+///
+/// Base-currency only for now. The account is multi-currency (per-currency
+/// ledgers), but fire's planning thinks in one base number first; richer
+/// currency handling arrives with the data layer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Account {
+    /// Total account value (cash + positions, marked to market).
+    pub net_liquidation: f64,
+    /// Cash on hand.
+    pub cash: f64,
+    /// How much fire is allowed to spend.
+    pub buying_power: f64,
+}
+
+/// The current price of one [`Security`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quote {
+    /// What was priced.
+    pub security: Security,
+    /// The price fire treats as "current": last trade, else the bid/ask mid,
+    /// else the previous close.
+    pub price: f64,
+    /// Best bid, if the venue reported one.
+    pub bid: Option<f64>,
+    /// Best ask, if the venue reported one.
+    pub ask: Option<f64>,
+}
+
+/// Why a broker call failed, in fire's words.
+///
+/// The adapter maps IBKR's numeric codes and phrases into these; fire's logic
+/// branches on the meaning, never on IBKR's vocabulary.
+#[derive(Debug)]
+pub enum BrokerError {
+    /// Could not reach the broker (Gateway down, socket closed, ...).
+    BrokerUnavailable(String),
+    /// fire asked about a security the broker could not resolve.
+    SecurityNotFound(String),
+    /// The security resolved, but no price was reported for it.
+    NoPrice(String),
+    /// Anything else, carrying the broker's own message for the logs.
+    Other(String),
+}
+
+impl std::fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BrokerError::BrokerUnavailable(m) => write!(f, "broker unavailable: {m}"),
+            BrokerError::SecurityNotFound(m) => write!(f, "security not found: {m}"),
+            BrokerError::NoPrice(m) => write!(f, "no price: {m}"),
+            BrokerError::Other(m) => write!(f, "broker error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+/// fire's seam to its broker.
+///
+/// Three methods to prove the shape; the trait grows on demand (see the module
+/// docs). Every method is `async` because every broker call is a round trip.
+pub trait Broker {
+    /// Everything fire currently holds.
+    async fn holdings(&self) -> Result<Vec<Position>, BrokerError>;
+
+    /// The account's money picture: net liquidation, cash, buying power.
+    async fn account(&self) -> Result<Account, BrokerError>;
+
+    /// The current price of one security.
+    async fn current_price(&self, security: &Security) -> Result<Quote, BrokerError>;
+}
+
+mod ibkr;
+pub use ibkr::IbkrBroker;

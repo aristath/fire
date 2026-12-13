@@ -1,8 +1,10 @@
-//! fire — core: the IBKR connection.
+//! fire — core: attach to IB Gateway and read the account through the [`Broker`] seam.
 //!
-//! The foundation everything else builds on: attach to a running IB Gateway,
-//! prove the API works, and report what is already on the account — the money
-//! summary and the positions. Read-only; it places no orders.
+//! The foundation everything else builds on. This binary is deliberately
+//! `ibapi`-free: it constructs an [`IbkrBroker`], then speaks *only* to the
+//! [`Broker`] trait and fire's own types. All IBKR machinery lives behind that
+//! seam (see `src/broker`), which is what keeps the rest of fire broker-agnostic
+//! and testable. Read-only; it places no orders.
 //!
 //! # Authentication
 //! Authentication is IB Gateway's job, not this program's. You log into
@@ -17,11 +19,13 @@
 //!     - `127.0.0.1:4001`  IB Gateway, **live**  (default)
 //!     - `127.0.0.1:4002`  IB Gateway, **paper**
 //!     - `127.0.0.1:7496` / `7497`  TWS, live / paper
-//! - `IB_CLIENT_ID`     TWS API client id (default 100)
+//! - `IB_CLIENT_ID`     TWS API client id (default 100; use a unique id per app)
 
 use std::env;
 
-use ibapi::prelude::*;
+mod broker;
+
+use broker::{Broker, IbkrBroker};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -36,12 +40,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("fire · core");
     println!("connecting to IB Gateway at {addr} (client_id {client_id}) ...");
 
-    // 1) Connect. Authentication lives in IB Gateway; we attach to the
-    //    already-logged-in session.
-    let client = match Client::connect(&addr, client_id).await {
-        Ok(c) => c,
+    let broker = match IbkrBroker::connect(&addr, client_id).await {
+        Ok(b) => b,
         Err(e) => {
-            eprintln!("\ncould not connect to IB Gateway at {addr}: {e:?}");
+            eprintln!("\ncould not connect to IB Gateway at {addr}: {e}");
             eprintln!("is IB Gateway running and logged in, with API access enabled?");
             eprintln!("(Gateway live = 127.0.0.1:4001 · paper = 127.0.0.1:4002)");
             return Err(e.into());
@@ -49,51 +51,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("connected.\n");
 
-    // 2) Health check — prove the API round-trips ("can it work").
-    let server_time = client.server_time().await?;
-    println!("IB server time: {server_time}");
-    println!("=> connection verified; the API is live.\n");
+    // The account's money picture.
+    println!("=== account ===");
+    let account = broker.account().await?;
+    println!(
+        "  net liquidation {:>14.2}\n  cash              {:>14.2}\n  buying power      {:>14.2}",
+        account.net_liquidation, account.cash, account.buying_power
+    );
 
-    // 3) Account summary — the money picture (net liquidation, cash, buying
-    //    power, ...). "All" covers every linked account.
-    println!("=== account summary ===");
-    let mut summary = client
-        .account_summary("All", AccountSummaryTags::ALL)
-        .await?
-        .filter_data();
-    while let Some(row) = summary.next().await {
-        match row? {
-            AccountSummaryResult::Summary(s) => {
-                if s.currency.is_empty() {
-                    println!("  {:<10} {:<26} {}", s.account, s.tag, s.value);
-                } else {
-                    println!("  {:<10} {:<26} {} {}", s.account, s.tag, s.value, s.currency);
-                }
-            }
-            AccountSummaryResult::End => break,
-        }
+    // What is actually held.
+    println!("\n=== holdings ===");
+    let holdings = broker.holdings().await?;
+    for h in &holdings {
+        println!(
+            "  {:<8} {:<6} qty {:>10}  avg cost {:>12}",
+            h.security.symbol, h.security.exchange, h.quantity, h.average_cost
+        );
     }
-
-    // 4) Positions — what is actually held.
-    println!("\n=== positions ===");
-    let mut positions = client.positions().await?.filter_data();
-    let mut n = 0;
-    while let Some(item) = positions.next().await {
-        match item? {
-            PositionUpdate::Position(p) => {
-                println!(
-                    "  {:<8} {:<6} qty {:>10}  avg cost {:>12}  [acct {}]",
-                    p.contract.symbol, p.contract.exchange, p.position, p.average_cost, p.account
-                );
-                n += 1;
-            }
-            PositionUpdate::End => break,
-        }
-    }
-    if n == 0 {
+    if holdings.is_empty() {
         println!("  (no positions)");
     }
 
-    println!("\ndone — {n} position(s); account summary above.");
+    // The current price of the first holding — proves the read path *and* the
+    // market-data path through the same seam.
+    if let Some(first) = holdings.first() {
+        println!("\n=== current price ({})", first.security.symbol);
+        match broker.current_price(&first.security).await {
+            Ok(q) => println!(
+                "  {} = {:.4}  (bid {:?} · ask {:?})",
+                q.security.symbol, q.price, q.bid, q.ask
+            ),
+            Err(e) => println!("  could not get price: {e}"),
+        }
+    }
+
+    println!(
+        "\ndone — {} position(s); account + one price read through the Broker seam.",
+        holdings.len()
+    );
     Ok(())
 }
