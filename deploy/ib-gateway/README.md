@@ -22,8 +22,10 @@ This directory stands that layer up.
 
 ## Prerequisites (one-time, in IBKR Client Portal)
 
-1. **Enrol in Mobile Authenticator** (Settings → Security → Secure Login
-   System → Mobile Authenticator). It gives you a **base32 secret**.
+1. **Get your TOTP base32 secret from your authenticator app.** IBKR generates
+   it at enrolment but never re-displays it. With Google Authenticator (synced),
+   export it: **⋮ → Settings → Export accounts → IBKR → QR**, then decode with
+   `../../scripts/ga_decode.py`. Full steps: `../../docs/SETUP.md` §2.
 2. **Run exactly ONE 2FA method.** Remove **IB Key** (and anything else you
    won't automate). With two methods enabled, unattended login FAILS.
 3. Keep the base32 secret handy — you'll paste it into `.env`.
@@ -42,7 +44,7 @@ docker compose up -d
 ## Verify
 
 ```bash
-curl -s localhost:8080/health    # 200 = logged in & serving; 503 = not ready
+curl -s localhost:8081/health    # 200 = logged in & serving; 503 = not ready
 docker compose logs -f ib-gateway
 ```
 
@@ -50,16 +52,20 @@ docker compose logs -f ib-gateway
 
 ## Prove it (the whole point)
 
-1. Start in **paper** mode — it validates the *exact same* auth machinery
-   (login + TOTP + weekly re-auth) without touching live money.
-2. Confirm `/health` goes green and stays green.
+1. Confirm `/health` goes green (`state: MONITORING`, `api_port_open: true`)
+   and stays green.
+2. Point `fire` at it and check it reads your account + positions.
 3. **Sit through a Sunday** (~01:00 ET reset): ibg-controller should re-auth
-   automatically via TOTP with no human. That observation *is* the proof.
+   automatically via TOTP with no human. That observation *is* the proof of
+   permanence.
 
-## Switch to live
-
-Set `TRADING_MODE=live`, your live `TWS_SERVER`, and swap the port mapping in
-`docker-compose.yml` (4001:4003). Only after the paper proof.
+> **Paper vs. live.** A paper sandbox validates the *same* machinery without
+> touching money — **but it is not enabled by default** (create one first:
+> Client Portal → Settings → Account Settings → Paper Trading Account). The
+> reference account had no paper sandbox, so it was verified **live**; `fire` is
+> currently read-only (places no orders), and `READ_ONLY_API=yes` is available
+> for a belt-and-braces first test. This `docker-compose.yml` is already wired
+> for **live** (host `4001`); see `../../docs/SETUP.md` for the full walkthrough.
 
 ## Security
 

@@ -1,6 +1,6 @@
 # fire — Authentication Layer Design
 
-**Status:** proposed design · **Date:** 2026-12-12 · **Target:** headless Linux device, **live** IBKR account, **no Docker**.
+**Status:** design **proven against a live account** (2026-12-12) · **Target:** headless Linux device, **live** IBKR account. The gateway stack is **Dockerized** (ibg-controller); `fire` itself stays native.
 
 ## 1. The requirement
 
@@ -20,7 +20,13 @@ From IBKR's own docs and FAQ:
 
 **Conclusion:** the only unattended, full-capability path is a **headless IB Gateway that logs itself in and re-authenticates automatically.** That is what this design provides. The "permanent session" is not a property of the Rust app — it's a property of an IB Gateway kept logged-in by an automation layer.
 
-## 3. Architecture (native, under systemd)
+## 3. Architecture
+
+> **Deployment note:** this section describes the *logical* architecture. The
+> validated deployment runs the Gateway + ibg-controller as a **Docker** stack (see
+> [`../deploy/ib-gateway/`](../../deploy/ib-gateway/)) for portability and
+> permanence; `fire` stays a **native** binary. The systemd-native variant below
+> remains an option, but Docker is what is proven.
 
 ```
   ┌─────────────────────────── headless Linux device ───────────────────────────┐
@@ -61,7 +67,7 @@ Three pieces, each a systemd service (or one unit with dependencies):
 The UI is **where you log in once** — but it does not authenticate to IBKR itself; it feeds the controller that does.
 
 1. First run: no session. UI shows a setup form.
-2. User supplies: IBKR **User ID**, **password**, **TOTP base32 secret** (from IBKR Mobile Authenticator enrolment), trading mode (**live**), regional **server** (`TWS_SERVER`).
+2. User supplies: IBKR **User ID**, **password**, **TOTP base32 secret** (exported from the user's authenticator app — see §8.1), trading mode (**live**), regional **server** (`TWS_SERVER`).
 3. The Axum handler writes the secrets to files readable **only by the service user** (`TWS_PASSWORD_FILE`, `TWOFACTOR_CODE_FILE`) — never in argv, never world-readable.
 4. fire (re)starts ibg-controller with those file refs → Gateway logs in (agent types creds + TOTP) → session established.
 5. UI polls `/health` until green → shows **Connected**.
@@ -110,7 +116,7 @@ Stored on the device, readable only by the service user:
 
 ## 8. Setup prerequisites (one-time user actions)
 
-1. **Enrol in IBKR Mobile Authenticator** (Client Portal → Settings → User Settings → Security → Secure Login System). It produces the **base32 secret** you paste into the UI.
+1. **Obtain the TOTP base32 secret from your authenticator app.** IBKR generates it at enrolment but never re-displays it, so you cannot retrieve it from IBKR's screens afterwards. If you use Google Authenticator (synced to your Google account), export it there — **⋮ → Settings → Export accounts → IBKR → QR** — then decode it with `scripts/ga_decode.py` (full steps in [`../SETUP.md`](../SETUP.md) §2).
 2. **Run exactly one 2FA method.** If both IB Key and Mobile Authenticator are enabled, unattended login **fails** (Gateway pre-selects IB Key; switching mid-login gets the session kicked → "Re-login is required"). Remove IB Key (or any method you won't automate) so only Mobile Authenticator/TOTP remains.
 3. Know your **regional server** (`TWS_SERVER`) for your IBKR account.
 
@@ -128,7 +134,7 @@ Stored on the device, readable only by the service user:
 
 ## 10. Tool choice
 
-**ibg-controller** (code-hustler-ft3d) is the pick. It is purpose-built for unattended Gateway: computes TOTP from the base32 secret (weekly re-auth automatic), exposes `/health` + a command server (which the UI consumes), has stable `ALERT_*` tokens, adopts Gateway's daily restart, and ships a **native `make install`** path (so "no Docker" holds). **IBGA** (heshiming) is the fallback — same idea via a JVMTI agent — if ibg-controller's native path proves painful.
+**ibg-controller** (code-hustler-ft3d) is the pick. It is purpose-built for unattended Gateway: computes TOTP from the base32 secret (weekly re-auth automatic), exposes `/health` + a command server (which the UI consumes), has stable `ALERT_*` tokens, adopts Gateway's daily restart, and ships both a Docker image (what we use) and a native `make install` path. **IBGA** (heshiming) is the fallback — same idea via a JVMTI agent.
 
 ## 11. Honest risks
 
@@ -142,4 +148,4 @@ Stored on the device, readable only by the service user:
 - [ ] Confirm the device can run the native stack (Xvfb, matchbox, JRE, Python 3.10+, IB Gateway 10.x).
 - [ ] VNC fallback: bundle a VNC server for attended recovery, or rely on secret re-entry via the UI.
 - [ ] Single source of truth for secrets: fire holds them and renders ibg-controller's file-secrets, vs. the UI writing them directly.
-- [ ] **Validate the stack before trusting it unattended with live money** — stand up ibg-controller natively, confirm login + weekly re-auth hold, *then* rely on it. (The read-only core is safe to point at live for this.)
+- [x] **Validate the stack before trusting it unattended with live money** — ibg-controller logged into the **live** account unattended (credentials + TOTP) on 2026-12-12 and `fire` read the real account. *Remaining:* let it sit through a Sunday to confirm the weekly re-auth fires unattended (permanence).
