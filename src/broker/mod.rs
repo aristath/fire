@@ -56,6 +56,38 @@ pub struct Position {
     pub average_cost: f64,
 }
 
+/// Stable reference data for one security — the identity, description,
+/// classification, and venue that rarely change.
+///
+/// Position size, market price, and P&L are deliberately *not* here; those are
+/// read live from the broker whenever they are needed. This is the shape fire
+/// persists in its `securities` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityDetails {
+    /// The broker's stable contract id — fire's key for this security.
+    pub conid: i32,
+    /// Ticker as fire knows it, e.g. `"ZZZ"` or `"ZZZ"`.
+    pub symbol: String,
+    /// International Securities Identifying Number, where the venue reports one.
+    pub isin: String,
+    /// CUSIP for US listings; `None` when the broker reports none (non-US).
+    pub cusip: Option<String>,
+    /// Full company / instrument name.
+    pub long_name: String,
+    /// Security type as a wire code, e.g. `"STK"`.
+    pub security_type: String,
+    pub industry: String,
+    pub category: String,
+    pub subcategory: String,
+    pub stock_type: String,
+    /// Primary listing venue, e.g. `"IBIS"`, `"SEHK"`.
+    pub exchange: String,
+    /// Trading currency, e.g. `"EUR"`, `"HKD"`.
+    pub currency: String,
+    /// IANA time zone id of the listing venue, e.g. `"Europe/Stockholm"`.
+    pub time_zone_id: String,
+}
+
 /// The money picture of the account, in its base currency.
 ///
 /// Base-currency only for now. The account is multi-currency (per-currency
@@ -116,8 +148,15 @@ impl std::error::Error for BrokerError {}
 
 /// fire's seam to its broker.
 ///
-/// Three methods to prove the shape; the trait grows on demand (see the module
-/// docs). Every method is `async` because every broker call is a round trip.
+/// A handful of methods to prove the shape; the trait grows on demand (see the
+/// module docs). Every method is `async` because every broker call is a round
+/// trip.
+///
+/// `async fn` here is deliberate. The lint it silences warns that auto-trait
+/// bounds cannot be specified on a public async trait — but fire mocks this seam
+/// with generics (the backtester, tests), never `dyn Broker`, so that caveat
+/// does not apply and the native-async form stays simpler.
+#[allow(async_fn_in_trait)]
 pub trait Broker {
     /// Everything fire currently holds.
     async fn holdings(&self) -> Result<Vec<Position>, BrokerError>;
@@ -127,6 +166,12 @@ pub trait Broker {
 
     /// The current price of one security.
     async fn current_price(&self, security: &Security) -> Result<Quote, BrokerError>;
+
+    /// Stable reference data for everything fire currently holds — identity,
+    /// description, classification, and venue, sourced from the broker's
+    /// contract details. Position size, price, and P&L are not included; read
+    /// those live. This backs the `securities` table.
+    async fn security_details(&self) -> Result<Vec<SecurityDetails>, BrokerError>;
 }
 
 mod ibkr;

@@ -11,10 +11,18 @@
 
 use std::time::Duration;
 
-use ibapi::prelude::*;
 use ibapi::contracts::ContractBuilder;
+use ibapi::prelude::*;
 
-use crate::broker::{Account, Broker, BrokerError, Position, Security};
+// fire's jobs run on spawned tokio tasks and hold a broker across await points,
+// which requires `ibapi::Client` to be `Send` (and `Sync` if a broker is ever
+// shared). `Client` gets those auto-derived from its fields (all `Arc`s, no
+// `Rc`/`RefCell`); these are compile-time proof that stays true unless ibapi's
+// internals ever change.
+const fn _assert_send_sync<T: Send + Sync + ?Sized>() {}
+const _: () = _assert_send_sync::<Client>();
+
+use crate::broker::{Account, Broker, BrokerError, Position, Security, SecurityDetails};
 // fire's `Quote`, aliased so it does not collide with ibapi's `Quote` (which
 // the prelude glob also brings in). The two are never confused: `Quote` below
 // is ibapi's (ticks folded into one), `FireQuote` is fire's domain type.
@@ -129,5 +137,60 @@ impl Broker for IbkrBroker {
             }),
             None => Err(BrokerError::NoPrice(security.symbol.clone())),
         }
+    }
+
+    async fn security_details(&self) -> Result<Vec<SecurityDetails>, BrokerError> {
+        // What fire holds right now; each holding's contract carries the id we
+        // use to fetch its reference data.
+        let mut contracts = Vec::new();
+        let mut stream = self.client.positions().await?.filter_data();
+        while let Some(item) = stream.next().await {
+            match item? {
+                PositionUpdate::Position(p) => contracts.push(p.contract),
+                PositionUpdate::End => break,
+            }
+        }
+
+        let mut out = Vec::with_capacity(contracts.len());
+        for contract in &contracts {
+            let details = self.client.contract_details(contract).fetch().await?;
+            let Some(d) = details.first() else {
+                eprintln!(
+                    "broker: no contract details for {} — skipped",
+                    contract.symbol.0
+                );
+                continue;
+            };
+            // The ISIN rides in `sec_id_list` as a tagged value, not a field.
+            let isin = d
+                .sec_id_list
+                .iter()
+                .find(|t| t.tag == "ISIN")
+                .map(|t| t.value.clone())
+                .unwrap_or_default();
+            out.push(SecurityDetails {
+                conid: d.contract.contract_id,
+                symbol: d.contract.symbol.0.clone(),
+                isin,
+                // An empty CUSIP means "not US-listed" — store it as absent.
+                cusip: (!d.cusip.is_empty()).then(|| d.cusip.clone()),
+                long_name: d.long_name.clone(),
+                // `security_type` lives on the contract; keep IBKR's wire code ("STK").
+                security_type: d
+                    .contract
+                    .security_type
+                    .as_ref()
+                    .map(|st| st.as_str().to_string())
+                    .unwrap_or_default(),
+                industry: d.industry.clone(),
+                category: d.category.clone(),
+                subcategory: d.subcategory.clone(),
+                stock_type: d.stock_type.clone(),
+                exchange: d.contract.exchange.0.clone(),
+                currency: d.contract.currency.0.clone(),
+                time_zone_id: d.time_zone_id.clone(),
+            });
+        }
+        Ok(out)
     }
 }
