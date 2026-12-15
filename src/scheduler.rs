@@ -62,7 +62,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
-/// How long a single job run is allowed to take before it is cancelled.
+/// Default bound for a single job run before it is cancelled; a job may
+/// override it with [`Job::timeout`].
 const JOB_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// What a job body must return: `Ok(())` on success, or an error describing why
@@ -94,6 +95,9 @@ pub struct Job {
     pub interval: Duration,
     /// Freshness requirements — the jobs that must be fresh before this runs.
     pub requires: Vec<Requirement>,
+    /// How long one run may take before it is cancelled. `None` keeps the
+    /// default; long-running jobs (agent pipelines) raise it.
+    pub timeout: Option<Duration>,
     /// The work itself.
     pub body: JobBody,
 }
@@ -276,13 +280,14 @@ impl Inner {
             .expect("lock exists for every registered job");
         let _guard = lock.lock().await;
 
-        match timeout(JOB_TIMEOUT, (job.body)()).await {
+        let limit = job.timeout.unwrap_or(JOB_TIMEOUT);
+        match timeout(limit, (job.body)()).await {
             Ok(outcome) => {
                 outcome?;
                 self.last_run.lock().await.insert(name, Instant::now());
                 Ok(())
             }
-            Err(_elapsed) => Err(format!("job '{name}' timed out after {:?}", JOB_TIMEOUT).into()),
+            Err(_elapsed) => Err(format!("job '{name}' timed out after {:?}", limit).into()),
         }
     }
 
@@ -388,6 +393,7 @@ mod tests {
             name,
             interval: Duration::from_secs(interval_secs),
             requires,
+            timeout: None,
             body,
         }
     }

@@ -100,6 +100,7 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
         name: "securities_sync",
         interval: INTERVAL,
         requires: vec![],
+        timeout: None,
         body: Arc::new(move || {
             let addr = addr.clone();
             let db_path = db_path.clone();
