@@ -9,6 +9,7 @@
 //!   and exits non-zero when the write did not land.
 //! - `fire-mcp call-pipeline <id> [args-json]`
 //!   start a pipeline run detached; prints its log.
+//! - `fire-mcp live-prices`         print the securities the broker can price
 //!   live right now (position feed or free delayed feed) as JSON; the ones
 //!   absent are the agent pipeline's job.
 //!
@@ -49,6 +50,15 @@ fn main() {
             println!("{text}");
             std::process::exit(if is_error { 1 } else { 0 });
         }
+        "live-prices" => match fire::mcp::live_prices(std::path::Path::new(&db_path())) {
+            Ok(rows) => {
+                println!("{}", serde_json::to_string(&rows).unwrap_or_default());
+            }
+            Err(e) => {
+                eprintln!("live-prices: {e}");
+                std::process::exit(1);
+            }
+        },
         "call-pipeline" => {
             let id = args.next().unwrap_or_default();
             let raw = args.next().unwrap_or_else(|| "{}".to_string());
@@ -63,7 +73,7 @@ fn main() {
             std::process::exit(if is_error { 1 } else { 0 });
         }
         other => {
-            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | call-pipeline");
+            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | call-pipeline | live-prices");
             std::process::exit(2);
         }
     }

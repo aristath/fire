@@ -105,6 +105,30 @@ def universe() -> list:
     return rows if isinstance(rows, list) else []
 
 
+def broker_priced():
+    """Conids the broker can price live right now (position feed or free
+    delayed feed). `None` when the check could not run — the caller then keeps
+    the old behavior instead of guessing in either direction."""
+    try:
+        result = subprocess.run(
+            [MCP, "live-prices"], capture_output=True, text=True, timeout=180
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log(f"live-prices could not run: {error}")
+        return None
+    if result.returncode != 0:
+        log(f"live-prices failed: {result.stderr.strip()}")
+        return None
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        log(f"live-prices returned unparseable output: {error}")
+        return None
+    if not isinstance(rows, list):
+        return None
+    return {row.get("conid") for row in rows if isinstance(row, dict)}
+
+
 def is_stale(row: dict, now: int) -> bool:
     fetched = row.get("fetched_at")
     return fetched is None or (now - fetched) > FRESHNESS_SECS
@@ -161,6 +185,23 @@ def main() -> int:
         return 0
 
     stale = [row for row in rows if is_stale(row, int(time.time()))]
+
+    # The broker already prices some of these live (the position feed for
+    # holdings, the free delayed feed for venues it covers); spending an agent
+    # session on those is waste. When the check itself fails, keep the old
+    # behavior rather than guess.
+    broker_ids = broker_priced()
+    if broker_ids is not None:
+        kept = []
+        for row in stale:
+            if row.get("conid") in broker_ids:
+                log(
+                    f"conid {row['conid']} ({row.get('symbol')}): "
+                    "broker prices it live; skipping"
+                )
+                continue
+            kept.append(row)
+        stale = kept
 
     if wanted is not None:
         allowed = set(wanted)

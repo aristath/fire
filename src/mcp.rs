@@ -18,11 +18,16 @@ use std::process::Command;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
+use crate::broker::Broker;
 use crate::prices;
 
 /// The name pi registers the server under; tools arrive as `mcp__fire__<tool>`.
 pub const SERVER_NAME: &str = "fire";
 const SERVER_VERSION: &str = "0.1.0";
+
+/// The broker client id this module's reads connect with. 100 is the
+/// controller, 101 the app, 108/109 the data jobs, 110-119 the web UI.
+const CLIENT_ID: i32 = 120;
 
 /// The tool surface, in MCP's shape.
 fn tools() -> Value {
@@ -223,6 +228,71 @@ fn open(db_path: &Path) -> Result<Connection, String> {
 
 fn home() -> String {
     std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
+}
+
+/// One security the broker can price right now, without an agent session.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LivePrice {
+    pub conid: i32,
+    pub price: f64,
+    pub currency: String,
+    /// Where the broker's price came from: the position feed (fire holds it)
+    /// or the free delayed feed.
+    pub source: &'static str,
+}
+
+/// Which of fire's universe the broker can price live — and at what. Holdings
+/// come from the position feed; everything else gets one delayed-snapshot
+/// attempt, which succeeds on the venues IBKR's free tier covers and fails on
+/// the rest. Those failures are the answer, and they are what sends a
+/// security to the agent pipeline instead.
+pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String> {
+    let conn = open(db_path)?;
+    let rows = prices::universe(&conn).map_err(|e| format!("could not read the universe: {e}"))?;
+    let addr = std::env::var("IB_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:4001".to_string());
+    let broker = crate::broker::IbkrBroker::connect(&addr, CLIENT_ID)
+        .await
+        .map_err(|e| e.to_string())?;
+    let positions = broker.holdings().await.map_err(|e| e.to_string())?;
+
+    let mut out = Vec::new();
+    for row in &rows {
+        if let Some(pos) = positions
+            .iter()
+            .find(|p| p.security.symbol == row.symbol && p.security.exchange == row.exchange)
+        {
+            out.push(LivePrice {
+                conid: row.conid,
+                price: pos.market_price,
+                currency: row.currency.clone(),
+                source: "position",
+            });
+            continue;
+        }
+        let security = crate::broker::Security {
+            symbol: row.symbol.clone(),
+            exchange: row.exchange.clone(),
+        };
+        if let Ok(quote) = broker.delayed_price(&security).await {
+            out.push(LivePrice {
+                conid: row.conid,
+                price: quote.price,
+                currency: row.currency.clone(),
+                source: "delayed",
+            });
+        } // Err: not priceable here — the agent pipeline's job
+    }
+    Ok(out)
+}
+
+/// The synchronous door for the CLI and the MCP loop: the async core on a
+/// current-thread runtime.
+pub fn live_prices(db_path: &Path) -> Result<Vec<LivePrice>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(live_prices_async(db_path))
 }
 
 #[cfg(test)]
