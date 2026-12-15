@@ -21,6 +21,8 @@
 //!   over stdio, with the same validation the CLI twins enforce.
 //! - [`watchlist`] — the `watchlist` table: the curated half of fire's
 //!   universe, added through the web UI.
+//! - [`opportunities`] — the `opportunities` table: each security's current
+//!   buy-now-or-too-high judgment, with the dimensions behind it.
 //! - [`web`] — the web UI: a tiny Axum server exposing the securities table
 //!   (reference data from SQLite, positions and P&L live from the broker) to an
 //!   Alpine.js front end styled with Catppuccin.
@@ -29,6 +31,7 @@ pub mod agent;
 pub mod broker;
 pub mod fx;
 pub mod mcp;
+pub mod opportunities;
 pub mod pipelines;
 pub mod prices;
 pub mod scheduler;
