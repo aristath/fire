@@ -35,6 +35,7 @@ use tokio::net::TcpListener;
 
 use crate::broker::{Broker, IbkrBroker, SearchHit};
 use crate::fx;
+use crate::prices;
 use crate::securities;
 use crate::watchlist;
 
@@ -87,6 +88,11 @@ struct UiRow {
     market_price: Option<f64>,
     market_value: Option<f64>,
     unrealized_pnl: Option<f64>,
+    /// Where the price came from: `"ibkr"` — the live position feed; `"stored"`
+    /// — fire's prices table (agent-sourced); null when there is no price.
+    price_source: Option<&'static str>,
+    /// Unix seconds when a stored price was learned; null otherwise.
+    price_as_of: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -122,25 +128,69 @@ async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
+/// The price a row shows, and where it came from: the broker's live feed when
+/// it has one, otherwise the stored price the agent pipeline found. A stored
+/// price whose currency has no stored FX rate is refused conversion — its
+/// currency is reported as missing rather than shown unconverted.
+#[allow(clippy::too_many_arguments)]
+fn resolve_price(
+    has_position: bool,
+    pos_price: Option<f64>,
+    pos_currency: &str,
+    conid: i32,
+    stored_by_conid: &HashMap<i32, &prices::StoredPrice>,
+    rates: &HashMap<(String, String), f64>,
+    missing: &mut Vec<String>,
+) -> (Option<f64>, Option<&'static str>, Option<i64>) {
+    if has_position {
+        return (
+            pos_price.and_then(|p| to_eur(p, pos_currency, rates)),
+            Some("ibkr"),
+            None,
+        );
+    }
+    match stored_by_conid.get(&conid) {
+        Some(s) => {
+            if s.currency != DISPLAY_CURRENCY {
+                let key = (s.currency.clone(), DISPLAY_CURRENCY.to_string());
+                if !rates.contains_key(&key) {
+                    missing.push(s.currency.clone());
+                }
+            }
+            (
+                to_eur(s.price, &s.currency, rates),
+                Some("stored"),
+                Some(s.fetched_at),
+            )
+        }
+        None => (None, None, None),
+    }
+}
+
 async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesResponse> {
     // Reference data and FX rates from the database, opened read-only so a GET
     // can never create or modify files. A missing or unreadable DB yields no
     // rows; the sync jobs create and fill the tables within seconds of
     // startup.
-    let (reference, rates, mut rates_error) =
+    let (reference, rates, stored, mut rates_error) =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => {
                 let reference = securities::load_all(&conn).unwrap_or_else(|e| {
                     eprintln!("web: could not load securities table: {e}");
                     Vec::new()
                 });
+                let stored = prices::load_prices(&conn).unwrap_or_else(|e| {
+                    eprintln!("web: could not load prices table: {e}");
+                    Vec::new()
+                });
                 match fx::load_rates(&conn) {
-                    Ok(rates) => (reference, rates, None),
+                    Ok(rates) => (reference, rates, stored, None),
                     Err(e) => {
                         eprintln!("web: could not load fx_rates table: {e}");
                         (
                             reference,
                             HashMap::new(),
+                            stored,
                             Some(format!("fx rates unavailable: {e}")),
                         )
                     }
@@ -148,7 +198,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
             }
             Err(e) => {
                 eprintln!("web: could not open database: {e}");
-                (Vec::new(), HashMap::new(), None)
+                (Vec::new(), HashMap::new(), Vec::new(), None)
             }
         };
 
@@ -169,6 +219,8 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
     // wrong numbers. Watchlist-only entries (no live position) are excluded —
     // nothing about them needs converting.
     let mut missing: Vec<String> = Vec::new();
+    let stored_by_conid: HashMap<i32, &prices::StoredPrice> =
+        stored.iter().map(|s| (s.conid, s)).collect();
     let rows = reference
         .into_iter()
         .map(|d| {
@@ -183,15 +235,29 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                     missing.push(d.currency.clone());
                 }
             }
+            // Price: the broker's live feed when it has one, otherwise the
+            // stored price the agent pipeline found, converted to the display
+            // currency like every other monetary field here.
+            let (market_price, price_source, price_as_of) = resolve_price(
+                pos.is_some(),
+                pos.map(|p| p.market_price),
+                &d.currency,
+                d.conid,
+                &stored_by_conid,
+                &rates,
+                &mut missing,
+            );
             UiRow {
                 conid: d.conid,
                 symbol: d.symbol,
                 long_name: d.long_name,
                 quantity: pos.map(|p| p.quantity),
                 average_cost: pos.and_then(|p| to_eur(p.average_cost, &d.currency, &rates)),
-                market_price: pos.and_then(|p| to_eur(p.market_price, &d.currency, &rates)),
+                market_price,
                 market_value: pos.and_then(|p| to_eur(p.market_value, &d.currency, &rates)),
                 unrealized_pnl: pos.and_then(|p| to_eur(p.unrealized_pnl, &d.currency, &rates)),
+                price_source,
+                price_as_of,
             }
         })
         .collect();

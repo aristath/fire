@@ -109,6 +109,7 @@
     tbody tr:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
 
     .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .inferred { text-decoration: underline dotted; text-underline-offset: 3px; }
     .sym { font-weight: 650; color: var(--lavender); }
     .pos { color: var(--green); }
     .neg { color: var(--red); }
@@ -220,7 +221,9 @@
               <td x-text="r.long_name"></td>
               <td class="num" x-text="fmt(r.quantity, 4)"></td>
               <td class="num" x-text="money(r.average_cost)"></td>
-              <td class="num" x-text="money(r.market_price)"></td>
+              <td class="num" :class="{ inferred: r.price_source === 'stored' }"
+                  :title="r.price_source === 'stored' ? 'agent-sourced price, as of ' + new Date(r.price_as_of * 1000).toLocaleString() : ''"
+                  x-text="money(r.market_price)"></td>
               <td class="num" x-text="money(r.market_value)"></td>
               <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
             </tr>
