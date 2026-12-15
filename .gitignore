@@ -11,6 +11,7 @@ venv/
 
 # Rust
 /target/
+fire.sqlite
 
 # Secrets — never commit real credentials
 .env
