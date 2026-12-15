@@ -13,10 +13,12 @@
 //! - [`agent`] — the agent backend seam: one session, one prompt, one working
 //!   directory; the artifacts on disk are the contract. Today's backend is
 //!   the `pi` CLI.
-//! - [`pipeline`] — the AI pipeline mechanism: chains of agent sessions linked
-//!   by files, defined as JSON data, driven by the scheduler.
+//! - [`pipelines`] — the scheduler trigger for pipeline scripts: pipelines
+//!   are code, and this is the interval-side door that spawns them.
 //! - [`prices`] — the `prices` table: each security's current price and the
 //!   moment fire learned it.
+//! - [`mcp`] — fire's MCP server: the tools agents get, spoken as JSON-RPC
+//!   over stdio, with the same validation the CLI twins enforce.
 //! - [`watchlist`] — the `watchlist` table: the curated half of fire's
 //!   universe, added through the web UI.
 //! - [`web`] — the web UI: a tiny Axum server exposing the securities table
@@ -26,7 +28,8 @@
 pub mod agent;
 pub mod broker;
 pub mod fx;
-pub mod pipeline;
+pub mod mcp;
+pub mod pipelines;
 pub mod prices;
 pub mod scheduler;
 pub mod securities;

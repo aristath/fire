@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""The price pipeline: fire's code, walking the list.
+
+One run walks fire's universe (holdings plus watchlist), skips every security
+whose stored price is recent enough, and for each stale one launches a pi
+session that finds the current price online and saves it through fire's own
+tool (`put_price`). The session is given the security's full definition by
+substitution into the prompt file, so it never has to guess an identity.
+
+Nothing here can crash the caller. Every failure is logged and the run
+continues to the next security; whatever did not land is stale again by the
+next trigger, and the next trigger retries it. Staleness is the only retry
+state there is.
+
+Arguments: optional JSON on stdin, e.g. {"conids": [29612183]} to price only
+some securities (used by on-demand runs). No arguments: the whole universe.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# A stored price younger than this is good enough; older (or missing) means
+# this run prices it. The universe is small and the strategy is slow, so this
+# is a day-scale freshness window, not a tick.
+FRESHNESS_SECS = 24 * 3600
+
+# Breathing room between sessions: one pi session at a time, a minute apart.
+PAUSE_SECS = 60
+
+# A single session may spend a long time thinking; bound it so one stuck
+# session cannot swallow the run.
+SESSION_TIMEOUT_SECS = 1800
+
+WORK_ROOT = Path(os.environ.get("FIRE_WORK", str(Path.home() / "fire-work")))
+MCP = os.environ.get("FIRE_MCP", "fire-mcp")
+AGENT = os.environ.get("FIRE_AGENT", "pi")
+# The tool surface a pricing session may declare: fire's tools plus the two
+# built-ins it needs to look things up. Everything else pi knows about (other
+# MCP servers included) stays connected but undeclared, so a pricing session
+# can only do pricing work.
+SESSION_TOOLS = os.environ.get("FIRE_SESSION_TOOLS", "mcp__fire__*,bash,read")
+
+
+# The prompt lives here, with the pipeline that uses it: one file, one thing.
+# One placeholder, filled with the security's definition as JSON — the only
+# thing the session needs: identity to find the price, conid+currency to save
+# it. No framing, no audience, nothing performative.
+PROMPT = """Find the current market price of this security, in its listing currency:
+
+{{security}}
+
+Prefer the price on its listing venue. Do not convert currencies.
+If no reliable price exists, save nothing.
+
+Save it with the tool mcp__fire__put_price(conid, price, currency):
+the conid and currency exactly as in the definition above, and the price
+you found in the listing currency.
+"""
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def read_args() -> dict:
+    """Optional JSON arguments on stdin; empty when none are given."""
+    if sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read()
+    except OSError:
+        return {}
+    raw = raw.strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        log(f"arguments were not JSON, ignoring them: {error}")
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def universe() -> list:
+    """Fire's universe with stored prices, via fire's own tool."""
+    try:
+        result = subprocess.run(
+            [MCP, "get-securities"], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log(f"get-securities could not run: {error}")
+        return []
+    if result.returncode != 0:
+        log(f"get-securities failed: {result.stderr.strip()}")
+        return []
+    try:
+        rows = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        log(f"get-securities returned unparseable output: {error}")
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def is_stale(row: dict, now: int) -> bool:
+    fetched = row.get("fetched_at")
+    return fetched is None or (now - fetched) > FRESHNESS_SECS
+
+
+def build_prompt(row: dict) -> str:
+    """The prompt with this security's definition substituted in as JSON."""
+    definition = json.dumps(
+        {
+            "conid": row.get("conid"),
+            "symbol": row.get("symbol"),
+            "isin": row.get("isin"),
+            "venue": row.get("exchange"),
+            "currency": row.get("currency"),
+        }
+    )
+    return PROMPT.replace("{{security}}", definition)
+
+
+def price_one(row: dict) -> None:
+    """Launch one agent session for one stale security."""
+    workdir = WORK_ROOT / "securities" / str(row["conid"])
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        session = subprocess.run(
+            [AGENT, "--print", "--tools", SESSION_TOOLS, build_prompt(row)],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=SESSION_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log(f"conid {row['conid']} ({row.get('symbol')}): session failed: {error}")
+        return
+    if session.returncode != 0:
+        log(
+            f"conid {row['conid']} ({row.get('symbol')}): session exited "
+            f"{session.returncode}: {session.stderr.strip()[-400:]}"
+        )
+        return
+    log(f"conid {row['conid']} ({row.get('symbol')}): session finished")
+
+
+def main() -> int:
+    args = read_args()
+    wanted = args.get("conids")
+    if wanted is not None and not isinstance(wanted, list):
+        log("argument 'conids' was not a list, pricing the whole universe")
+        wanted = None
+
+    rows = universe()
+    if not rows:
+        log("universe is empty or unreadable; nothing to do")
+        return 0
+
+    stale = [row for row in rows if is_stale(row, int(time.time()))]
+
+    if wanted is not None:
+        allowed = set(wanted)
+        stale = [row for row in stale if row.get("conid") in allowed]
+
+    log(f"universe {len(rows)}, stale {len(stale)}")
+    for index, row in enumerate(stale):
+        if index:
+            time.sleep(PAUSE_SECS)
+        try:
+            price_one(row)
+        except Exception as error:  # noqa: BLE001 - one bad item must not end the run
+            log(f"conid {row.get('conid')}: unexpected failure: {error}")
+    log("price pipeline run finished")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

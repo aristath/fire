@@ -1,0 +1,333 @@
+//! fire's MCP server — the tools agents get, spoken in JSON-RPC over stdio.
+//!
+//! Hand-rolled on purpose: the protocol surface fire needs is three messages
+//! (`initialize`, `tools/list`, `tools/call`), and a dependency here would be
+//! more surface than the server itself. Every tool validates at its door and
+//! answers in words a calling agent can act on — a refused write says *why*,
+//! so the caller can fix its call. Nothing here fails silently, and nothing
+//! here can take the caller down: a bad line is logged and skipped.
+//!
+//! The same tools are exposed as CLI subcommands on the `fire-mcp` binary,
+//! because scripts (pipelines included) do not speak the protocol — they
+//! shell out. One implementation, two doors.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use crate::prices;
+
+/// The name pi registers the server under; tools arrive as `mcp__fire__<tool>`.
+pub const SERVER_NAME: &str = "fire";
+const SERVER_VERSION: &str = "0.1.0";
+
+/// The tool surface, in MCP's shape.
+fn tools() -> Value {
+    json!([
+        {
+            "name": "get_fire_securities",
+            "description": "fire's universe: every security fire knows (holdings plus watchlist) with identity fields and the stored price and its timestamp, if any.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "put_price",
+            "description": "Store the current market price of a security fire knows. The price must be in the security's listing currency — do not convert. Refused (with a reason) for unknown conids, wrong currency, or non-positive prices.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conid": { "type": "integer", "description": "fire's stable contract id for the security" },
+                    "price": { "type": "number", "description": "the current market price, in the listing currency" },
+                    "currency": { "type": "string", "description": "the listing currency, e.g. EUR" }
+                },
+                "required": ["conid", "price", "currency"]
+            }
+        },
+        {
+            "name": "call_pipeline",
+            "description": "Run a fire pipeline on demand, without waiting for it: returns immediately with the path of its log. The run continues in the background.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pipeline_id": { "type": "string", "description": "the pipeline to run, e.g. price" },
+                    "args": { "type": "object", "description": "optional arguments handed to the pipeline (e.g. {\"conids\": [123]})" }
+                },
+                "required": ["pipeline_id"]
+            }
+        }
+    ])
+}
+
+/// Handle one JSON-RPC line from an MCP client. `Some(response)` when the line
+/// expects a reply; `None` for notifications and unreadable input (logged,
+/// never fatal).
+pub fn handle(line: &str, db_path: &Path) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let req: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("mcp: unreadable line skipped: {e}");
+            return None;
+        }
+    };
+    let id = req.get("id").cloned()?; // notifications carry no id: no reply
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let response = match method {
+        "initialize" => json!({
+            "protocolVersion": req["params"]["protocolVersion"]
+                .as_str()
+                .unwrap_or("2024-11-05"),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION }
+        }),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let name = req["params"]["name"].as_str().unwrap_or("");
+            let args = &req["params"]["arguments"];
+            let (text, is_error) = call(name, args, db_path);
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": is_error
+            })
+        }
+        other => {
+            eprintln!("mcp: unknown method {other}");
+            return None;
+        }
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": response }).to_string())
+}
+
+/// Run one tool. Returns the answer text and whether it is an error the
+/// caller should read as "your call did not land".
+pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
+    match name {
+        "get_fire_securities" => match open(db_path) {
+            Ok(conn) => match prices::universe(&conn) {
+                Ok(rows) => (serde_json::to_string(&rows).unwrap_or_default(), false),
+                Err(e) => (format!("could not read the universe: {e}"), true),
+            },
+            Err(e) => (e, true),
+        },
+        "put_price" => put_price(args, db_path),
+        "call_pipeline" => call_pipeline(args),
+        other => (format!("unknown tool: {other}"), true),
+    }
+}
+
+fn put_price(args: &Value, db_path: &Path) -> (String, bool) {
+    let conid = match args.get("conid").and_then(Value::as_i64) {
+        Some(c) => c as i32,
+        None => return ("put_price needs an integer conid".into(), true),
+    };
+    let price = match args.get("price").and_then(Value::as_f64) {
+        Some(p) => p,
+        None => return ("put_price needs a numeric price".into(), true),
+    };
+    let currency = match args.get("currency").and_then(Value::as_str) {
+        Some(c) => c,
+        None => return ("put_price needs a currency string".into(), true),
+    };
+    let mut conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
+    match prices::store_price(&mut conn, conid, price, currency) {
+        Ok(ts) => (
+            format!("stored price {price} {currency} for conid {conid} at {ts}"),
+            false,
+        ),
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+/// Spawn a pipeline script detached, with `args` as JSON on its stdin, and
+/// answer immediately with where its log lives. On-demand means on-demand:
+/// a run can take hours (agent sessions), and no caller should wait for it.
+pub fn call_pipeline(args: &Value) -> (String, bool) {
+    let id = match args.get("pipeline_id").and_then(Value::as_str) {
+        Some(i) => i,
+        None => return ("call_pipeline needs a pipeline_id".into(), true),
+    };
+    // Pipeline ids name files in the pipelines directory: keep the charset
+    // tight so a crafted id cannot walk out of it.
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return (format!("invalid pipeline id: {id}"), true);
+    }
+    let dir = std::env::var("FIRE_PIPELINES").unwrap_or_else(|_| "pipelines".to_string());
+    let script = PathBuf::from(&dir).join(format!("{id}.py"));
+    if !script.is_file() {
+        return (format!("no such pipeline: {id}"), true);
+    }
+    let python = std::env::var("FIRE_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let stdin_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+
+    let log_dir = PathBuf::from(
+        std::env::var("FIRE_WORK").unwrap_or_else(|_| format!("{}/fire-work", home())),
+    )
+    .join("pipeline-runs");
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        return (format!("could not create {log_dir:?}: {e}"), true);
+    }
+    let log_path = log_dir.join(format!(
+        "{id}-{}.log",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
+    let log_file = match std::fs::File::create(&log_path) {
+        Ok(f) => f,
+        Err(e) => return (format!("could not open {log_path:?}: {e}"), true),
+    };
+    let stdout = match log_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => return (format!("could not prepare log {log_path:?}: {e}"), true),
+    };
+    let mut child = match Command::new(&python)
+        .arg(&script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(stdout)
+        .stderr(log_file)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (format!("could not spawn {python}: {e}"), true),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(
+            serde_json::to_string(&stdin_args)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+    }
+    // Detached: the child outlives this process; the log is the record.
+    std::mem::forget(child);
+    (format!("started pipeline {id}; log at {log_path:?}"), false)
+}
+
+fn open(db_path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(db_path).map_err(|e| format!("could not open database: {e}"))?;
+    prices::ensure_schema(&conn).map_err(|e| format!("could not prepare prices table: {e}"))?;
+    Ok(conn)
+}
+
+fn home() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh database per test: tests run in parallel and must not share
+    /// (or delete each other's) files.
+    fn fictional_db(name: &str) -> (Db, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("fire-mcp-test-{}-{}", std::process::id(), name));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        (Db(db.clone()), db)
+    }
+
+    /// Removes the database file when the test ends.
+    struct Db(PathBuf);
+    impl Drop for Db {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn initialize_then_list_tools() {
+        let (_db, path) = fictional_db("initialize");
+        let init = handle(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            &path,
+        )
+        .expect("initialize replies");
+        let v: Value = serde_json::from_str(&init).unwrap();
+        assert_eq!(v["result"]["serverInfo"]["name"], "fire");
+
+        let list = handle(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &path).unwrap();
+        let v: Value = serde_json::from_str(&list).unwrap();
+        let names: Vec<&str> = v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["get_fire_securities", "put_price", "call_pipeline"]
+        );
+    }
+
+    #[test]
+    fn put_price_tool_round_trips_and_refuses() {
+        let (_db, path) = fictional_db("put_price");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::upsert(
+            &mut conn,
+            &[crate::broker::SecurityDetails {
+                conid: 424242,
+                symbol: "FAKE".into(),
+                isin: "TESTNOTREAL".into(),
+                cusip: None,
+                long_name: "Fictional Holdings".into(),
+                security_type: "STK".into(),
+                industry: "Test".into(),
+                category: "Test".into(),
+                subcategory: "Test".into(),
+                stock_type: "Common".into(),
+                exchange: "TEST".into(),
+                currency: "EUR".into(),
+                time_zone_id: "Europe/Test".into(),
+            }],
+        )
+        .unwrap();
+
+        let ok = call(
+            "put_price",
+            &json!({"conid": 424242, "price": 12.5, "currency": "EUR"}),
+            &path,
+        );
+        assert!(!ok.1, "{}", ok.0);
+
+        let bad = call(
+            "put_price",
+            &json!({"conid": 424242, "price": 12.5, "currency": "USD"}),
+            &path,
+        );
+        assert!(bad.1);
+        assert!(bad.0.contains("currency mismatch"), "{}", bad.0);
+
+        let rows = prices::universe(&Connection::open(&path).unwrap()).unwrap();
+        assert_eq!(rows[0].price, Some(12.5));
+    }
+
+    #[test]
+    fn garbage_lines_are_skipped_not_fatal() {
+        let (_db, path) = fictional_db("garbage");
+        assert!(handle("not json at all", &path).is_none());
+        assert!(handle("", &path).is_none());
+        // A notification has no id: nothing to reply to, nothing breaks.
+        assert!(handle(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &path
+        )
+        .is_none());
+    }
+}
