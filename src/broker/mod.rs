@@ -26,10 +26,9 @@
 //!
 //! # Added on demand (not here yet)
 //!
-//! Price history, trade / cash-flow / dividend sync, FX rates, market hours,
-//! and the order lifecycle (`place_order`, `cancel_order`, …) will join this
-//! trait as the jobs and the planner demand them. The reasoning, and the
-//! first-cut shape, live in `docs/plans/01-broker.md`.
+//! Price history, trade / cash-flow / dividend sync, market hours, and the
+//! order lifecycle (`place_order`, `cancel_order`, …) will join this trait as
+//! the jobs and the planner demand them.
 
 /// A tradeable or quotable instrument, identified the way fire thinks about it.
 ///
@@ -45,15 +44,24 @@ pub struct Security {
     pub exchange: String,
 }
 
-/// One holding: how much of a [`Security`] fire owns, and what it cost.
+/// One holding: how much of a [`Security`] fire owns, what it cost, and what
+/// it is worth right now. Every monetary field is in the position's currency.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Position {
     /// What is held.
     pub security: Security,
     /// Number of units. Negative means short.
     pub quantity: f64,
-    /// Average cost per unit, in the position's currency.
+    /// Average cost per unit.
     pub average_cost: f64,
+    /// Latest market price per unit.
+    pub market_price: f64,
+    /// Total market value of the position.
+    pub market_value: f64,
+    /// Unrealized profit and loss on the position.
+    pub unrealized_pnl: f64,
+    /// Realized profit and loss attributed to the position.
+    pub realized_pnl: f64,
 }
 
 /// Stable reference data for one security — the identity, description,
@@ -117,6 +125,27 @@ pub struct Quote {
     pub ask: Option<f64>,
 }
 
+/// A currency pair fire wants a rate for, in fire's own language.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FxPair {
+    /// The currency being priced, e.g. `"EUR"`.
+    pub base: String,
+    /// The currency it is priced in, e.g. `"HKD"`.
+    pub quote: String,
+}
+
+/// One fetched FX rate: `rate` units of [`FxPair::quote`] per one unit of
+/// [`FxPair::base`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FxRate {
+    /// The currency being priced.
+    pub base: String,
+    /// The currency it is priced in.
+    pub quote: String,
+    /// Units of `quote` per one unit of `base`.
+    pub rate: f64,
+}
+
 /// Why a broker call failed, in fire's words.
 ///
 /// The adapter maps IBKR's numeric codes and phrases into these; fire's logic
@@ -172,6 +201,14 @@ pub trait Broker {
     /// contract details. Position size, price, and P&L are not included; read
     /// those live. This backs the `securities` table.
     async fn security_details(&self) -> Result<Vec<SecurityDetails>, BrokerError>;
+
+    /// FX rates for the given pairs, from the broker's forex market.
+    ///
+    /// The adapter owns the vendor facts: which venue lists forex and how a
+    /// pair is spelled on the wire. Directions the broker does not quote
+    /// itself are fire's business, not the adapter's — callers derive the
+    /// reciprocals (see `src/fx.rs`).
+    async fn fx_rates(&self, pairs: &[FxPair]) -> Result<Vec<FxRate>, BrokerError>;
 }
 
 mod ibkr;

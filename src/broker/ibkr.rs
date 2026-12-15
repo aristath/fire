@@ -22,7 +22,9 @@ use ibapi::prelude::*;
 const fn _assert_send_sync<T: Send + Sync + ?Sized>() {}
 const _: () = _assert_send_sync::<Client>();
 
-use crate::broker::{Account, Broker, BrokerError, Position, Security, SecurityDetails};
+use crate::broker::{
+    Account, Broker, BrokerError, FxPair, FxRate, Position, Security, SecurityDetails,
+};
 // fire's `Quote`, aliased so it does not collide with ibapi's `Quote` (which
 // the prelude glob also brings in). The two are never confused: `Quote` below
 // is ibapi's (ticks folded into one), `FireQuote` is fire's domain type.
@@ -62,19 +64,37 @@ impl From<ibapi::Error> for BrokerError {
 
 impl Broker for IbkrBroker {
     async fn holdings(&self) -> Result<Vec<Position>, BrokerError> {
-        let mut stream = self.client.positions().await?.filter_data();
+        // The account-updates feed carries the full position picture — quantity,
+        // cost, market value, and P&L — in one consistent subscription, and it
+        // needs no market-data subscription.
+        let accounts = self.client.managed_accounts().await?;
+        let Some(account) = accounts.first() else {
+            return Ok(Vec::new());
+        };
+        let mut stream = self
+            .client
+            .account_updates(account.as_str())
+            .await?
+            .filter_data();
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
             match item? {
-                PositionUpdate::Position(p) => out.push(Position {
+                AccountUpdate::PortfolioValue(v) => out.push(Position {
                     security: Security {
-                        symbol: p.contract.symbol.0.clone(),
-                        exchange: p.contract.exchange.0.clone(),
+                        symbol: v.contract.symbol.0.clone(),
+                        exchange: v.contract.exchange.0.clone(),
                     },
-                    quantity: p.position,
-                    average_cost: p.average_cost,
+                    quantity: v.position,
+                    average_cost: v.average_cost,
+                    market_price: v.market_price,
+                    market_value: v.market_value,
+                    unrealized_pnl: v.unrealized_pnl,
+                    realized_pnl: v.realized_pnl,
                 }),
-                PositionUpdate::End => break,
+                AccountUpdate::End => break,
+                // Account-level values and the snapshot timestamp ride the same
+                // stream; fire does not need them here.
+                AccountUpdate::AccountValue(_) | AccountUpdate::UpdateTime(_) => {}
             }
         }
         Ok(out)
@@ -137,6 +157,59 @@ impl Broker for IbkrBroker {
             }),
             None => Err(BrokerError::NoPrice(security.symbol.clone())),
         }
+    }
+
+    async fn fx_rates(&self, pairs: &[FxPair]) -> Result<Vec<FxRate>, BrokerError> {
+        let mut out = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            // IBKR quotes forex on IDEALPRO, spelled symbol = base currency,
+            // currency = quote currency, secType CASH (the crate's
+            // SecurityType::ForexPair serialises to "CASH"). Verified live:
+            // EUR/USD 1.0745, USD/HKD 7.8345, EUR/HKD 8.4178, realtime, with
+            // no market-data subscription. The inverse directions do not
+            // resolve at all, which is why callers derive them.
+            let contract = ContractBuilder::new()
+                .symbol(pair.base.as_str())
+                .security_type(SecurityType::ForexPair)
+                .exchange("IDEALPRO")
+                .currency(pair.quote.as_str())
+                .build()
+                .map_err(|_| {
+                    BrokerError::SecurityNotFound(format!("{}/{}", pair.base, pair.quote))
+                })?;
+            let ticks = self
+                .client
+                .market_data(&contract)
+                .fetch_snapshot(SNAPSHOT_TIMEOUT)
+                .await?;
+            let quote = Quote::from_ticks(&ticks);
+            let mid = match (quote.bid, quote.ask) {
+                (Some(bid), Some(ask)) => Some((bid + ask) / 2.0),
+                _ => None,
+            };
+            // The same "current price" chain as `current_price`, plus a sanity
+            // filter: a non-positive or non-finite rate would poison every
+            // conversion downstream, so it counts as no price.
+            let rate = quote
+                .last
+                .or(mid)
+                .or(quote.close)
+                .filter(|p| p.is_finite() && *p > 0.0);
+            match rate {
+                Some(rate) => out.push(FxRate {
+                    base: pair.base.clone(),
+                    quote: pair.quote.clone(),
+                    rate,
+                }),
+                None => {
+                    return Err(BrokerError::NoPrice(format!(
+                        "{}/{}",
+                        pair.base, pair.quote
+                    )))
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn security_details(&self) -> Result<Vec<SecurityDetails>, BrokerError> {
