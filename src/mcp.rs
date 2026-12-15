@@ -19,6 +19,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use crate::broker::Broker;
+use crate::opportunities;
 use crate::prices;
 
 /// The name pi registers the server under; tools arrive as `mcp__fire__<tool>`.
@@ -61,6 +62,28 @@ fn tools() -> Value {
                 },
                 "required": ["pipeline_id"]
             }
+        },
+        {
+            "name": "save_opportunity_score",
+            "description": "Store the opportunity judgment for a security fire knows: is NOW a good time to buy, or is it too high? The score is 0..1 (above 0.5 leans buy, 0.8+ screaming buy, below 0.3 too high), perishable — it is about this moment. Carries the full dimension breakdown and the prose reasoning. Refused (with a reason) for unknown conids, scores outside 0..=1, empty reasoning, or an incomplete dimension breakdown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conid": { "type": "integer", "description": "fire's stable contract id for the security" },
+                    "score": { "type": "number", "description": "the overall opportunity score, 0..1" },
+                    "reasoning": { "type": "string", "description": "one or two sentences of prose: why this score, now" },
+                    "dimensions": {
+                        "type": "object",
+                        "description": "the breakdown behind the score: an object with the keys fair_value, peers, own_history, fundamental_momentum, tailwind, entry_timing, each {\"score\": 0..1, \"reasoning\": one sentence}"
+                    }
+                },
+                "required": ["conid", "score", "reasoning", "dimensions"]
+            }
+        },
+        {
+            "name": "get_opportunities",
+            "description": "Every stored opportunity judgment: conid, score, reasoning, dimensions, and the moment each was learned.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }
     ])
 }
@@ -120,6 +143,8 @@ pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
             Err(e) => (e, true),
         },
         "put_price" => put_price(args, db_path),
+        "save_opportunity_score" => save_opportunity_score(args, db_path),
+        "get_opportunities" => get_opportunities(db_path),
         "call_pipeline" => call_pipeline(args),
         other => (format!("unknown tool: {other}"), true),
     }
@@ -145,6 +170,58 @@ fn put_price(args: &Value, db_path: &Path) -> (String, bool) {
     match prices::store_price(&mut conn, conid, price, currency) {
         Ok(ts) => (
             format!("stored price {price} {currency} for conid {conid} at {ts}"),
+            false,
+        ),
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+fn get_opportunities(db_path: &Path) -> (String, bool) {
+    match open(db_path) {
+        Ok(conn) => match opportunities::load_opportunities(&conn) {
+            Ok(rows) => (serde_json::to_string(&rows).unwrap_or_default(), false),
+            Err(e) => (format!("could not read opportunities: {e}"), true),
+        },
+        Err(e) => (e, true),
+    }
+}
+
+/// Store one opportunity judgment; the same validation the pipeline's write
+/// door enforces, surfaced to the calling agent as a refusal it can act on.
+fn save_opportunity_score(args: &Value, db_path: &Path) -> (String, bool) {
+    let conid = match args.get("conid").and_then(Value::as_i64) {
+        Some(c) => c as i32,
+        None => return ("save_opportunity_score needs an integer conid".into(), true),
+    };
+    let score = match args.get("score").and_then(Value::as_f64) {
+        Some(s) => s,
+        None => return ("save_opportunity_score needs a numeric score".into(), true),
+    };
+    let reasoning = match args.get("reasoning").and_then(Value::as_str) {
+        Some(r) => r,
+        None => {
+            return (
+                "save_opportunity_score needs a reasoning string".into(),
+                true,
+            )
+        }
+    };
+    let dimensions = match args.get("dimensions") {
+        Some(d) => d.clone(),
+        None => {
+            return (
+                "save_opportunity_score needs a dimensions object".into(),
+                true,
+            )
+        }
+    };
+    let mut conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
+    match opportunities::store_opportunity(&mut conn, conid, score, reasoning, &dimensions) {
+        Ok(ts) => (
+            format!("stored opportunity score {score} for conid {conid} at {ts}"),
             false,
         ),
         Err(e) => (e.to_string(), true),
@@ -223,6 +300,8 @@ pub fn call_pipeline(args: &Value) -> (String, bool) {
 fn open(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| format!("could not open database: {e}"))?;
     prices::ensure_schema(&conn).map_err(|e| format!("could not prepare prices table: {e}"))?;
+    opportunities::ensure_schema(&conn)
+        .map_err(|e| format!("could not prepare opportunities table: {e}"))?;
     Ok(conn)
 }
 
@@ -340,7 +419,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["get_fire_securities", "put_price", "call_pipeline"]
+            vec![
+                "get_fire_securities",
+                "put_price",
+                "call_pipeline",
+                "save_opportunity_score",
+                "get_opportunities"
+            ]
         );
     }
 
@@ -386,6 +471,70 @@ mod tests {
 
         let rows = prices::universe(&Connection::open(&path).unwrap()).unwrap();
         assert_eq!(rows[0].price, Some(12.5));
+    }
+
+    #[test]
+    fn save_opportunity_tool_round_trips_and_refuses() {
+        let (_db, path) = fictional_db("save_opportunity");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::upsert(
+            &mut conn,
+            &[crate::broker::SecurityDetails {
+                conid: 424242,
+                symbol: "FAKE".into(),
+                isin: "TESTNOTREAL".into(),
+                cusip: None,
+                long_name: "Fictional Holdings".into(),
+                security_type: "STK".into(),
+                industry: "Test".into(),
+                category: "Test".into(),
+                subcategory: "Test".into(),
+                stock_type: "Common".into(),
+                exchange: "TEST".into(),
+                currency: "EUR".into(),
+                time_zone_id: "Europe/Test".into(),
+            }],
+        )
+        .unwrap();
+
+        let dimensions = json!({
+            "fair_value": {"score": 0.65, "reasoning": "below DCF and consensus"},
+            "peers": {"score": 0.7, "reasoning": "discount to peers"},
+            "own_history": {"score": 0.35, "reasoning": "re-rated vs its own past"},
+            "fundamental_momentum": {"score": 0.8, "reasoning": "growth accelerating"},
+            "tailwind": {"score": 0.7, "reasoning": "sector driver intact"},
+            "entry_timing": {"score": 0.5, "reasoning": "no fresh dip"}
+        });
+
+        let ok = call(
+            "save_opportunity_score",
+            &json!({"conid": 424242, "score": 0.65, "reasoning": "modestly undervalued", "dimensions": dimensions}),
+            &path,
+        );
+        assert!(!ok.1, "{}", ok.0);
+
+        let hot = call(
+            "save_opportunity_score",
+            &json!({"conid": 424242, "score": 1.4, "reasoning": "why", "dimensions": dimensions}),
+            &path,
+        );
+        assert!(hot.1);
+        assert!(hot.0.contains("not a score"), "{}", hot.0);
+
+        let thin = call(
+            "save_opportunity_score",
+            &json!({"conid": 424242, "score": 0.5, "reasoning": "why",
+                    "dimensions": {"fair_value": {"score": 0.5, "reasoning": "x"}}}),
+            &path,
+        );
+        assert!(thin.1);
+        assert!(thin.0.contains("missing"), "{}", thin.0);
+
+        let rows: Value =
+            serde_json::from_str(&call("get_opportunities", &json!({}), &path).0).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["score"], json!(0.65));
     }
 
     #[test]

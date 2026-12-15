@@ -2,11 +2,15 @@
 //!
 //! - `fire-mcp serve`               speak MCP over stdio (pi and any MCP
 //!   client spawn this and get `get_fire_securities`, `put_price`,
-//!   `call_pipeline` as tools).
+//!   `call_pipeline`, `save_opportunity_score` as tools).
 //! - `fire-mcp get-securities`      print the universe as JSON (scripts read
 //!   it and parse it — no protocol involved).
 //! - `fire-mcp put-price '<json>'`  store a price; prints the refusal reason
 //!   and exits non-zero when the write did not land.
+//! - `fire-mcp save-opportunity '<json>'`
+//!   store an opportunity judgment; prints the refusal reason and exits
+//!   non-zero when the write did not land.
+//! - `fire-mcp get-opportunities`   print the stored judgments as JSON.
 //! - `fire-mcp call-pipeline <id> [args-json]`
 //!   start a pipeline run detached; prints its log.
 //! - `fire-mcp live-prices`         print the securities the broker can price
@@ -25,31 +29,40 @@ fn db_path() -> String {
     std::env::var("FIRE_DB").unwrap_or_else(|_| "../fire.sqlite".to_string())
 }
 
+/// One CLI door for the read tools: call, print, exit by error-ness.
+fn read_arm(tool: &str) -> ! {
+    let (text, is_error) = mcp::call(
+        tool,
+        &serde_json::json!({}),
+        std::path::Path::new(&db_path()),
+    );
+    println!("{text}");
+    std::process::exit(if is_error { 1 } else { 0 });
+}
+
+/// One CLI door for the write tools: parse the JSON argument, call, print,
+/// exit by error-ness — a refusal lands as a non-zero exit the script can act
+/// on.
+fn write_arm(raw: Option<String>, tool: &str, label: &str) -> ! {
+    let raw = raw.unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+        eprintln!("{label}: argument is not JSON: {e}");
+        serde_json::json!({})
+    });
+    let (text, is_error) = mcp::call(tool, &parsed, std::path::Path::new(&db_path()));
+    println!("{text}");
+    std::process::exit(if is_error { 1 } else { 0 });
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "serve".to_string());
     match command.as_str() {
         "serve" => serve(),
-        "get-securities" => {
-            let (text, is_error) = mcp::call(
-                "get_fire_securities",
-                &serde_json::json!({}),
-                std::path::Path::new(&db_path()),
-            );
-            println!("{text}");
-            std::process::exit(if is_error { 1 } else { 0 });
-        }
-        "put-price" => {
-            let raw = args.next().unwrap_or_default();
-            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
-                eprintln!("put-price: argument is not JSON: {e}");
-                serde_json::json!({})
-            });
-            let (text, is_error) =
-                mcp::call("put_price", &parsed, std::path::Path::new(&db_path()));
-            println!("{text}");
-            std::process::exit(if is_error { 1 } else { 0 });
-        }
+        "get-securities" => read_arm("get_fire_securities"),
+        "put-price" => write_arm(args.next(), "put_price", "put-price"),
+        "save-opportunity" => write_arm(args.next(), "save_opportunity_score", "save-opportunity"),
+        "get-opportunities" => read_arm("get_opportunities"),
         "live-prices" => match fire::mcp::live_prices(std::path::Path::new(&db_path())) {
             Ok(rows) => {
                 println!("{}", serde_json::to_string(&rows).unwrap_or_default());
@@ -73,7 +86,7 @@ fn main() {
             std::process::exit(if is_error { 1 } else { 0 });
         }
         other => {
-            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | call-pipeline | live-prices");
+            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | save-opportunity | get-opportunities | call-pipeline | live-prices");
             std::process::exit(2);
         }
     }
