@@ -80,16 +80,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sched.register(pipelines::script_job(
         "price_pipeline",
         Duration::from_secs(30 * 60),
-        python,
+        python.clone(),
         pipelines_dir.join("price.py"),
         vec![
             ("FIRE_DB".to_string(), db_path.clone()),
-            ("FIRE_WORK".to_string(), work_root),
+            ("FIRE_WORK".to_string(), work_root.clone()),
             (
                 "FIRE_MCP".to_string(),
                 fire_mcp.to_string_lossy().into_owned(),
             ),
-            ("FIRE_AGENT".to_string(), agent_binary),
+            ("FIRE_AGENT".to_string(), agent_binary.clone()),
+        ],
+    ))?;
+    // The opportunity pipeline judges every stale security once every three
+    // days (the script's own freshness window); the interval is how often fire
+    // looks, not how often it acts — restart-safe and staggered by staleness.
+    sched.register(pipelines::script_job(
+        "opportunity_pipeline",
+        Duration::from_secs(6 * 3600),
+        python.clone(),
+        pipelines_dir.join("opportunity.py"),
+        vec![
+            ("FIRE_DB".to_string(), db_path.clone()),
+            ("FIRE_WORK".to_string(), work_root.clone()),
+            (
+                "FIRE_MCP".to_string(),
+                fire_mcp.to_string_lossy().into_owned(),
+            ),
+            ("FIRE_AGENT".to_string(), agent_binary.clone()),
         ],
     ))?;
 
@@ -97,7 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&web_addr).await?;
     println!("fire · web UI at http://{web_addr}");
     println!(
-        "fire · heartbeat running — jobs: securities_sync (30m), fx_sync (1h), price_pipeline (30m). Ctrl-C to stop."
+        "fire · heartbeat running — jobs: securities_sync (30m), fx_sync (1h), price_pipeline (30m), opportunity_pipeline (6h). Ctrl-C to stop."
     );
     tokio::spawn(web::serve(listener, db_path, addr));
 
