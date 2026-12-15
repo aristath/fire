@@ -35,6 +35,7 @@ use tokio::net::TcpListener;
 
 use crate::broker::{Broker, IbkrBroker, SearchHit};
 use crate::fx;
+use crate::opportunities;
 use crate::prices;
 use crate::securities;
 use crate::watchlist;
@@ -93,6 +94,13 @@ struct UiRow {
     price_source: Option<&'static str>,
     /// Unix seconds when a stored price was learned; null otherwise.
     price_as_of: Option<i64>,
+    /// The current opportunity judgment's score, 0..1; null when fire has not
+    /// judged this security yet.
+    opportunity_score: Option<f64>,
+    /// When the judgment was learned (unix seconds); null with the score.
+    opportunity_as_of: Option<i64>,
+    /// The judgment's prose why; null with the score.
+    opportunity_reasoning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -172,7 +180,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
     // can never create or modify files. A missing or unreadable DB yields no
     // rows; the sync jobs create and fill the tables within seconds of
     // startup.
-    let (reference, rates, stored, mut rates_error) =
+    let (reference, rates, stored, opportunity_rows, mut rates_error) =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => {
                 let reference = securities::load_all(&conn).unwrap_or_else(|e| {
@@ -183,14 +191,20 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                     eprintln!("web: could not load prices table: {e}");
                     Vec::new()
                 });
+                let opportunity_rows =
+                    opportunities::load_opportunities(&conn).unwrap_or_else(|e| {
+                        eprintln!("web: could not load opportunities table: {e}");
+                        Vec::new()
+                    });
                 match fx::load_rates(&conn) {
-                    Ok(rates) => (reference, rates, stored, None),
+                    Ok(rates) => (reference, rates, stored, opportunity_rows, None),
                     Err(e) => {
                         eprintln!("web: could not load fx_rates table: {e}");
                         (
                             reference,
                             HashMap::new(),
                             stored,
+                            opportunity_rows,
                             Some(format!("fx rates unavailable: {e}")),
                         )
                     }
@@ -198,7 +212,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
             }
             Err(e) => {
                 eprintln!("web: could not open database: {e}");
-                (Vec::new(), HashMap::new(), Vec::new(), None)
+                (Vec::new(), HashMap::new(), Vec::new(), Vec::new(), None)
             }
         };
 
@@ -221,6 +235,8 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
     let mut missing: Vec<String> = Vec::new();
     let stored_by_conid: HashMap<i32, &prices::StoredPrice> =
         stored.iter().map(|s| (s.conid, s)).collect();
+    let opportunities_by_conid: HashMap<i32, &opportunities::StoredOpportunity> =
+        opportunity_rows.iter().map(|o| (o.conid, o)).collect();
     let rows = reference
         .into_iter()
         .map(|d| {
@@ -247,6 +263,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 &rates,
                 &mut missing,
             );
+            let opp = opportunities_by_conid.get(&d.conid).copied();
             UiRow {
                 conid: d.conid,
                 symbol: d.symbol,
@@ -258,6 +275,9 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 unrealized_pnl: pos.and_then(|p| to_eur(p.unrealized_pnl, &d.currency, &rates)),
                 price_source,
                 price_as_of,
+                opportunity_score: opp.map(|o| o.score),
+                opportunity_as_of: opp.map(|o| o.fetched_at),
+                opportunity_reasoning: opp.map(|o| o.reasoning.clone()),
             }
         })
         .collect();

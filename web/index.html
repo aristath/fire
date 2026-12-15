@@ -209,11 +209,12 @@
             <th class="num">Price</th>
             <th class="num">Mkt value</th>
             <th class="num">Unrealized P/L</th>
+            <th class="num">Opportunity</th>
           </tr>
         </thead>
         <tbody>
           <template x-if="!rows.length && !loading">
-            <tr><td colspan="7" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
+            <tr><td colspan="8" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
           </template>
           <template x-for="r in rows" :key="r.conid">
             <tr>
@@ -226,6 +227,9 @@
                   x-text="money(r.market_price)"></td>
               <td class="num" x-text="money(r.market_value)"></td>
               <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
+              <td class="num"
+                  :title="r.opportunity_score != null ? 'opportunity judgment, as of ' + new Date(r.opportunity_as_of * 1000).toLocaleString() + ' — ' + r.opportunity_reasoning : 'fire has not judged this security yet'"
+                  x-text="score(r.opportunity_score)"></td>
             </tr>
           </template>
         </tbody>
@@ -389,6 +393,12 @@
             minimumFractionDigits: 0,
             maximumFractionDigits: digits,
           });
+        },
+        // Scores: fixed two decimals, no currency — 0.65 reads as a score,
+        // not as a price. Nullish becomes a bare em dash.
+        score(n) {
+          if (n === null || n === undefined) return "—";
+          return Number(n).toFixed(2);
         },
         // Money: fixed 2 decimals in the display currency — every value
         // arrives converted from the server — euro symbol prepended after the
