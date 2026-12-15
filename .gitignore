@@ -2,6 +2,9 @@
 .ergon.studio/
 .ruff_cache/
 
+# Working transcripts with portfolio context — never commit
+TEST.md
+
 # Python
 __pycache__/
 *.py[cod]
