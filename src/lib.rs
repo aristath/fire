@@ -15,6 +15,10 @@
 //!   the `pi` CLI.
 //! - [`pipeline`] — the AI pipeline mechanism: chains of agent sessions linked
 //!   by files, defined as JSON data, driven by the scheduler.
+//! - [`prices`] — the `prices` table: each security's current price and the
+//!   moment fire learned it.
+//! - [`watchlist`] — the `watchlist` table: the curated half of fire's
+//!   universe, added through the web UI.
 //! - [`web`] — the web UI: a tiny Axum server exposing the securities table
 //!   (reference data from SQLite, positions and P&L live from the broker) to an
 //!   Alpine.js front end styled with Catppuccin.
@@ -23,6 +27,8 @@ pub mod agent;
 pub mod broker;
 pub mod fx;
 pub mod pipeline;
+pub mod prices;
 pub mod scheduler;
 pub mod securities;
+pub mod watchlist;
 pub mod web;

@@ -19,7 +19,7 @@ use crate::scheduler::Job;
 
 /// The `securities` schema: one row per held security, stable reference data
 /// only. Position, price, and P&L live in the broker, not here.
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS securities (
     conid         INTEGER PRIMARY KEY,
     symbol        TEXT    NOT NULL,
@@ -47,6 +47,18 @@ const CLIENT_ID: i32 = 108;
 /// or none do. Returns the number of rows written.
 pub fn upsert(conn: &mut Connection, rows: &[SecurityDetails]) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
+    let n = upsert_in_tx(&tx, rows)?;
+    tx.commit()?;
+    Ok(n)
+}
+
+/// The upsert body, usable inside a larger transaction — the watchlist add
+/// writes its own row and the reference data atomically, so the two tables
+/// never disagree about what fire knows.
+pub fn upsert_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rows: &[SecurityDetails],
+) -> rusqlite::Result<usize> {
     for r in rows {
         tx.execute(
             "INSERT INTO securities
@@ -83,7 +95,6 @@ pub fn upsert(conn: &mut Connection, rows: &[SecurityDetails]) -> rusqlite::Resu
             ],
         )?;
     }
-    tx.commit()?;
     Ok(rows.len())
 }
 
