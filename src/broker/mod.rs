@@ -38,7 +38,7 @@
 /// more specific.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Security {
-    /// Ticker as fire knows it, e.g. `"ZZZ"` or `"ZZZ"`.
+    /// Ticker as fire knows it, e.g. `"ACME"` or `"9999"`.
     pub symbol: String,
     /// The exchange it trades on, e.g. `"SMART"`, `"SEHK"`, `"IBIS"`.
     pub exchange: String,
@@ -74,7 +74,7 @@ pub struct Position {
 pub struct SecurityDetails {
     /// The broker's stable contract id — fire's key for this security.
     pub conid: i32,
-    /// Ticker as fire knows it, e.g. `"ZZZ"` or `"ZZZ"`.
+    /// Ticker as fire knows it, e.g. `"ACME"` or `"9999"`.
     pub symbol: String,
     /// International Securities Identifying Number, where the venue reports one.
     pub isin: String,
@@ -132,6 +132,27 @@ pub struct FxPair {
     pub base: String,
     /// The currency it is priced in, e.g. `"HKD"`.
     pub quote: String,
+}
+
+/// One candidate from a security search — what a human picks from when adding
+/// a security to fire's universe.
+///
+/// Thin on purpose: the identity fields the add flow needs. Full reference
+/// data is fetched by [`SearchHit::conid`] once a candidate is picked (see
+/// [`Broker::lookup_security`]), so a search never carries more than the
+/// list display and the pick require.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SearchHit {
+    /// The broker's stable contract id — fire's key for this security.
+    pub conid: i32,
+    /// Ticker as fire knows it, e.g. `"ACME"` or `"IBM"`.
+    pub symbol: String,
+    /// Company / instrument name as the venue reports it.
+    pub name: String,
+    /// Primary listing venue, e.g. `"SBF"`, `"NYSE"`.
+    pub exchange: String,
+    /// Trading currency, e.g. `"EUR"`.
+    pub currency: String,
 }
 
 /// One fetched FX rate: `rate` units of [`FxPair::quote`] per one unit of
@@ -196,6 +217,13 @@ pub trait Broker {
     /// The current price of one security.
     async fn current_price(&self, security: &Security) -> Result<Quote, BrokerError>;
 
+    /// The current price from the broker's free delayed feed — what it offers
+    /// without a market-data subscription. For securities fire does not hold,
+    /// the position feed has nothing and this is the cheapest read that exists;
+    /// venues the free tier does not cover fail here, which is itself the
+    /// answer: not priceable without an agent or a subscription.
+    async fn delayed_price(&self, security: &Security) -> Result<Quote, BrokerError>;
+
     /// Stable reference data for everything fire currently holds — identity,
     /// description, classification, and venue, sourced from the broker's
     /// contract details. Position size, price, and P&L are not included; read
@@ -209,6 +237,21 @@ pub trait Broker {
     /// itself are fire's business, not the adapter's — callers derive the
     /// reciprocals (see `src/fx.rs`).
     async fn fx_rates(&self, pairs: &[FxPair]) -> Result<Vec<FxRate>, BrokerError>;
+
+    /// Search for securities by ticker prefix or company-name word — e.g.
+    /// `"IBM"` or `"Renault"` — or by ISIN when the pattern is shaped like
+    /// one.
+    ///
+    /// Returns resolvable listings only. The adapter owns IBKR's search
+    /// quirks: placeholder hits with no contract behind them, one-row-per-
+    /// venue duplicates on identifier lookups, and the vendor's one-second
+    /// pacing rule between symbol searches.
+    async fn search(&self, pattern: &str) -> Result<Vec<SearchHit>, BrokerError>;
+
+    /// Stable reference data for one security, looked up by its conid — the
+    /// add-to-watchlist flow: a [`SearchHit`] identifies the listing, this
+    /// fetches everything fire persists about it.
+    async fn lookup_security(&self, conid: i32) -> Result<SecurityDetails, BrokerError>;
 }
 
 mod ibkr;
