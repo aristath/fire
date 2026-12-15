@@ -87,6 +87,38 @@ pub fn upsert(conn: &mut Connection, rows: &[SecurityDetails]) -> rusqlite::Resu
     Ok(rows.len())
 }
 
+/// Load every row of the `securities` table, ordered by symbol.
+pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
+    let mut stmt = conn.prepare(
+        "SELECT conid, symbol, isin, cusip, long_name, security_type, industry,
+                category, subcategory, stock_type, exchange, currency, time_zone_id
+         FROM securities
+         ORDER BY symbol",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(SecurityDetails {
+            conid: row.get(0)?,
+            symbol: row.get(1)?,
+            isin: row.get(2)?,
+            cusip: row.get(3)?,
+            long_name: row.get(4)?,
+            security_type: row.get(5)?,
+            industry: row.get(6)?,
+            category: row.get(7)?,
+            subcategory: row.get(8)?,
+            stock_type: row.get(9)?,
+            exchange: row.get(10)?,
+            currency: row.get(11)?,
+            time_zone_id: row.get(12)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// Build fire's first heartbeat job: every [`INTERVAL`], connect to the broker,
 /// read the reference data for everything held, and upsert it into the
 /// `securities` table at `db_path`.
@@ -117,5 +149,44 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 Ok(())
             })
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Upsert and load must round-trip every column, including the nullable
+    /// CUSIP, and a second upsert must update rather than duplicate. The test
+    /// data is deliberately fictional.
+    #[test]
+    fn upsert_then_load_round_trips() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+
+        let rows = vec![SecurityDetails {
+            conid: 424242,
+            symbol: "FAKE".into(),
+            isin: "TESTNOTREAL".into(),
+            cusip: None,
+            long_name: "Fictional Holdings".into(),
+            security_type: "STK".into(),
+            industry: "Test".into(),
+            category: "Test".into(),
+            subcategory: "Test".into(),
+            stock_type: "Common".into(),
+            exchange: "TEST".into(),
+            currency: "EUR".into(),
+            time_zone_id: "Europe/Test".into(),
+        }];
+        assert_eq!(upsert(&mut conn, &rows).unwrap(), 1);
+        assert_eq!(load_all(&conn).unwrap(), rows);
+
+        let mut changed = rows[0].clone();
+        changed.long_name = "Fictional Holdings II".into();
+        upsert(&mut conn, &[changed]).unwrap();
+        let loaded = load_all(&conn).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].long_name, "Fictional Holdings II");
     }
 }

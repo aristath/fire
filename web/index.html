@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fire · securities</title>
+  <script>
+    // Apply the persisted (or system-preferred) theme before anything paints.
+    (function () {
+      var t = localStorage.getItem("fire-theme");
+      if (t !== "latte" && t !== "mocha") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "mocha" : "latte";
+      }
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <style>
+    /* Catppuccin — official palette values from @catppuccin/palette.
+       Latte (light) is the default; Mocha (dark) overrides it.
+       The page background is crust by deliberate choice — mantle is the layer
+       above it, reserved for chrome (header, thead, banners). */
+    :root, :root[data-theme="latte"] {
+      color-scheme: light;
+      --crust: #dce0e8; --mantle: #e6e9ef; --base: #eff1f5;
+      --text: #4c4f69; --subtext1: #5c5f77; --subtext0: #6c6f85;
+      --overlay0: #9ca0b0; --surface0: #ccd0da; --surface1: #bcc0cc;
+      --green: #40a02b; --red: #d20f39; --blue: #1e66f5;
+      --lavender: #7287fd; --teal: #179299; --peach: #fe640b;
+      --yellow: #df8e1d; --maroon: #e64553;
+    }
+    :root[data-theme="mocha"] {
+      color-scheme: dark;
+      --crust: #11111b; --mantle: #181825; --base: #1e1e2e;
+      --text: #cdd6f4; --subtext1: #bac2de; --subtext0: #a6adc8;
+      --overlay0: #6c7086; --surface0: #313244; --surface1: #45475a;
+      --green: #a6e3a1; --red: #f38ba8; --blue: #89b4fa;
+      --lavender: #b4befe; --teal: #94e2d5; --peach: #fab387;
+      --yellow: #f9e2af; --maroon: #eba0ac;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--crust);
+      color: var(--text);
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+
+    header {
+      display: flex; align-items: center; gap: 12px;
+      padding: 10px 16px;
+      background: var(--mantle);
+      border-bottom: 1px solid var(--surface0);
+      position: sticky; top: 0; z-index: 10;
+    }
+    header h1 { font-size: 16px; margin: 0; font-weight: 650; white-space: nowrap; }
+    header h1 .fire { color: var(--peach); }
+    .meta { color: var(--subtext0); font-size: 12.5px; white-space: nowrap; }
+    .spacer { flex: 1; }
+
+    button {
+      background: var(--surface0);
+      color: var(--text);
+      border: 1px solid var(--surface1);
+      border-radius: 7px;
+      padding: 5px 12px;
+      font: inherit; font-size: 13px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover:not(:disabled) { background: var(--surface1); }
+    button:disabled { opacity: 0.55; cursor: default; }
+
+    .banner {
+      margin: 12px 16px 0;
+      padding: 8px 12px;
+      background: var(--mantle);
+      border: 1px solid var(--surface0);
+      border-left: 3px solid var(--peach);
+      border-radius: 8px;
+      color: var(--subtext1);
+      font-size: 13px;
+    }
+
+    main { padding: 16px; }
+    .card {
+      background: var(--base);
+      border: 1px solid var(--surface0);
+      border-radius: 10px;
+      overflow-x: auto;
+    }
+    table { border-collapse: collapse; width: 100%; }
+    th, td {
+      padding: 6px 10px;
+      text-align: left;
+      white-space: nowrap;
+    }
+    thead th {
+      background: var(--mantle);
+      border-bottom: 1px solid var(--surface1);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--subtext1);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    tbody td { border-bottom: 1px solid var(--surface0); }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
+
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .sym { font-weight: 650; color: var(--lavender); }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .empty { text-align: center; color: var(--subtext0); padding: 28px; }
+  </style>
+  <script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
+</head>
+<body x-data="fire()" x-init="refresh()">
+  <header>
+    <h1><span class="fire">fire</span> · securities</h1>
+    <span class="meta" x-show="rows.length" x-text="rows.length + ' securities'"></span>
+    <span class="meta" x-show="lastUpdated" x-text="'updated ' + lastUpdated"></span>
+    <span class="spacer"></span>
+    <button @click="refresh()" :disabled="loading" x-text="loading ? 'Loading…' : 'Refresh'"></button>
+    <button @click="toggleTheme()" x-text="theme === 'mocha' ? '🌻 Latte' : '🌿 Mocha'"></button>
+  </header>
+
+  <template x-if="liveError">
+    <div class="banner">
+      Live position data unavailable — showing reference data only.
+      (<span x-text="liveError"></span>)
+    </div>
+  </template>
+
+  <template x-if="ratesError">
+    <div class="banner">
+      Some values could not be converted to EUR.
+      (<span x-text="ratesError"></span>)
+    </div>
+  </template>
+
+  <main>
+    <div class="card">
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Name</th>
+            <th class="num">Qty</th>
+            <th class="num">Avg cost</th>
+            <th class="num">Price</th>
+            <th class="num">Mkt value</th>
+            <th class="num">Unrealized P/L</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-if="!rows.length && !loading">
+            <tr><td colspan="7" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
+          </template>
+          <template x-for="r in rows" :key="r.conid">
+            <tr>
+              <td class="sym" x-text="r.symbol"></td>
+              <td x-text="r.long_name"></td>
+              <td class="num" x-text="fmt(r.quantity, 4)"></td>
+              <td class="num" x-text="money(r.average_cost)"></td>
+              <td class="num" x-text="money(r.market_price)"></td>
+              <td class="num" x-text="money(r.market_value)"></td>
+              <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <script>
+    function fire() {
+      return {
+        theme: document.documentElement.dataset.theme || "latte",
+        rows: [],
+        liveError: null,
+        ratesError: null,
+        loading: false,
+        lastUpdated: null,
+
+        toggleTheme() {
+          this.setTheme(this.theme === "mocha" ? "latte" : "mocha");
+        },
+        setTheme(t) {
+          this.theme = t;
+          document.documentElement.dataset.theme = t;
+          localStorage.setItem("fire-theme", t);
+        },
+
+        async refresh() {
+          this.loading = true;
+          try {
+            const res = await fetch("/api/securities");
+            const data = await res.json();
+            this.rows = data.rows;
+            this.liveError = data.live_error;
+            this.ratesError = data.rates_error;
+            this.lastUpdated = new Date().toLocaleTimeString();
+          } catch (err) {
+            this.liveError = String(err);
+          } finally {
+            this.loading = false;
+          }
+        },
+
+        // Plain number for display (qty); nullish values become an em dash.
+        fmt(n, digits) {
+          if (n === null || n === undefined) return "—";
+          return Number(n).toLocaleString(undefined, {
+            minimumFractionDigits: 0,
+            maximumFractionDigits: digits,
+          });
+        },
+        // Money: fixed 2 decimals in the display currency — every value
+        // arrives converted from the server — euro symbol prepended after the
+        // sign ("-€3.88", "+€195.71"), so the minus never lands after the
+        // symbol. Nullish becomes a bare em dash.
+        money(n, signed) {
+          if (n === null || n === undefined) return "—";
+          const sign = n < 0 ? "-" : signed && n > 0 ? "+" : "";
+          const s = Math.abs(n).toLocaleString(undefined, {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          });
+          return sign + "€" + s;
+        },
+        pnlClass(n) {
+          if (n === null || n === undefined || n === 0) return "";
+          return n > 0 ? "pos" : "neg";
+        },
+      };
+    }
+  </script>
+</body>
+</html>
