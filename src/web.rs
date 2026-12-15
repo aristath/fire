@@ -1,10 +1,14 @@
 //! The web UI server.
 //!
-//! A tiny Axum app with two routes:
+//! A tiny Axum app with four routes:
 //!
-//! - `GET /`                the Alpine.js page (embedded at compile time, so
+//! - `GET /`                 the Alpine.js page (embedded at compile time, so
 //!   the binary has no runtime file dependencies)
-//! - `GET /api/securities`  everything fire knows about its holdings, as JSON
+//! - `GET /api/securities`   everything fire knows about its holdings, as JSON
+//! - `GET /api/search?q=`    security search (ticker prefix, company name, or
+//!   ISIN) for the add-security modal
+//! - `GET/POST /api/watchlist` the curated universe: list conids, or add one
+//!   (fetching its full reference data from the broker on the way in)
 //!
 //! The API joins two sources: *reference data* from the `securities` table
 //! (kept current by `securities_sync`) and the *live position picture* from the
@@ -14,23 +18,25 @@
 //! fields null and an explanation in `live_error`. Monetary values are all
 //! converted to [`DISPLAY_CURRENCY`] server-side from the `fx_rates` table;
 //! if a rate is missing, the affected fields are null and `rates_error`
-//! explains, rather than a wrong number reaching the screen.
+//! explains, rather than a wrong number reaching the screen. Reads open the
+//! database read-only; only the watchlist add writes.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::Html;
 use axum::routing::get;
 use axum::{Json, Router};
 use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
-use crate::broker::{Broker, IbkrBroker};
+use crate::broker::{Broker, IbkrBroker, SearchHit};
 use crate::fx;
 use crate::securities;
+use crate::watchlist;
 
 /// The single-page UI, embedded at compile time.
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -104,6 +110,8 @@ pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) 
     let app = Router::new()
         .route("/", get(index))
         .route("/api/securities", get(securities_api))
+        .route("/api/search", get(search_api))
+        .route("/api/watchlist", get(watchlist_api).post(add_to_watchlist))
         .with_state(state);
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("web: server error: {e}");
@@ -156,25 +164,11 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         Err(e) => (None, Some(e.to_string())),
     };
 
-    // Currencies held but missing a stored rate: the UI banner explains that
-    // those rows could not be converted, instead of showing wrong numbers.
-    if rates_error.is_none() {
-        let mut missing: Vec<&str> = reference
-            .iter()
-            .map(|d| d.currency.as_str())
-            .filter(|c| *c != DISPLAY_CURRENCY)
-            .filter(|c| !rates.contains_key(&((*c).to_string(), DISPLAY_CURRENCY.to_string())))
-            .collect();
-        missing.sort_unstable();
-        missing.dedup();
-        if !missing.is_empty() {
-            rates_error = Some(format!(
-                "no stored FX rate for {} -> {DISPLAY_CURRENCY}",
-                missing.join(", ")
-            ));
-        }
-    }
-
+    // Currencies actually held but missing a stored rate: the UI banner
+    // explains that those rows could not be converted, instead of showing
+    // wrong numbers. Watchlist-only entries (no live position) are excluded —
+    // nothing about them needs converting.
+    let mut missing: Vec<String> = Vec::new();
     let rows = reference
         .into_iter()
         .map(|d| {
@@ -183,6 +177,12 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                     .iter()
                     .find(|p| p.security.symbol == d.symbol && p.security.exchange == d.exchange)
             });
+            if pos.is_some() && d.currency != DISPLAY_CURRENCY {
+                let key = (d.currency.clone(), DISPLAY_CURRENCY.to_string());
+                if !rates.contains_key(&key) {
+                    missing.push(d.currency.clone());
+                }
+            }
             UiRow {
                 conid: d.conid,
                 symbol: d.symbol,
@@ -196,9 +196,153 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         })
         .collect();
 
+    if rates_error.is_none() {
+        missing.sort_unstable();
+        missing.dedup();
+        if !missing.is_empty() {
+            rates_error = Some(format!(
+                "no stored FX rate for {} -> {DISPLAY_CURRENCY}",
+                missing.join(", ")
+            ));
+        }
+    }
+
     Json(SecuritiesResponse {
         rows,
         live_error,
         rates_error,
     })
+}
+
+/// Open a broker connection on the next round-robin client-id slot.
+async fn connect_broker(state: &AppState) -> Result<IbkrBroker, String> {
+    let slot = state.next_slot.fetch_add(1, Ordering::Relaxed) % CLIENT_ID_SLOTS;
+    let client_id = CLIENT_ID_BASE + slot as i32;
+    IbkrBroker::connect(&state.broker_addr, client_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+#[derive(Serialize)]
+struct SearchResponse {
+    hits: Vec<SearchHit>,
+    error: Option<String>,
+}
+
+/// Security search for the add modal. One character is too few to mean
+/// anything (and IBKR's search is noisy on short prefixes), so shorter input
+/// returns no hits without touching the broker.
+async fn search_api(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Json<SearchResponse> {
+    let pattern = q.q.trim();
+    if pattern.chars().count() < 2 {
+        return Json(SearchResponse {
+            hits: Vec::new(),
+            error: None,
+        });
+    }
+    match connect_broker(&state).await {
+        Ok(broker) => match broker.search(pattern).await {
+            Ok(hits) => Json(SearchResponse { hits, error: None }),
+            Err(e) => Json(SearchResponse {
+                hits: Vec::new(),
+                error: Some(e.to_string()),
+            }),
+        },
+        Err(e) => Json(SearchResponse {
+            hits: Vec::new(),
+            error: Some(e),
+        }),
+    }
+}
+
+#[derive(Serialize)]
+struct WatchlistResponse {
+    conids: Vec<i32>,
+    error: Option<String>,
+}
+
+/// The curated universe: which conids are on the watchlist. Read-only — a
+/// missing table reads as empty, never as an error.
+async fn watchlist_api(State(state): State<AppState>) -> Json<WatchlistResponse> {
+    let opened = Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    match opened {
+        Ok(conn) => match watchlist::list(&conn) {
+            Ok(conids) => Json(WatchlistResponse {
+                conids,
+                error: None,
+            }),
+            Err(e) => Json(WatchlistResponse {
+                conids: Vec::new(),
+                error: Some(e.to_string()),
+            }),
+        },
+        Err(e) => Json(WatchlistResponse {
+            conids: Vec::new(),
+            error: Some(e.to_string()),
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddRequest {
+    conid: i32,
+}
+
+#[derive(Serialize)]
+struct AddResponse {
+    added: bool,
+    error: Option<String>,
+}
+
+/// Add a security to the watchlist. The conid alone identifies the listing;
+/// fire fetches the full reference data from the broker and persists it with
+/// the watchlist row in one transaction, so the entry is a first-class citizen
+/// of the `securities` table from the moment it is added.
+async fn add_to_watchlist(
+    State(state): State<AppState>,
+    Json(req): Json<AddRequest>,
+) -> Json<AddResponse> {
+    let broker = match connect_broker(&state).await {
+        Ok(b) => b,
+        Err(e) => {
+            return Json(AddResponse {
+                added: false,
+                error: Some(e),
+            })
+        }
+    };
+    let details = match broker.lookup_security(req.conid).await {
+        Ok(d) => d,
+        Err(e) => {
+            return Json(AddResponse {
+                added: false,
+                error: Some(e.to_string()),
+            })
+        }
+    };
+    // The only write path in the web layer: opened read-write on purpose.
+    let mut conn = match Connection::open(&state.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            return Json(AddResponse {
+                added: false,
+                error: Some(e.to_string()),
+            })
+        }
+    };
+    match watchlist::add(&mut conn, &details) {
+        Ok(added) => Json(AddResponse { added, error: None }),
+        Err(e) => Json(AddResponse {
+            added: false,
+            error: Some(e.to_string()),
+        }),
+    }
 }

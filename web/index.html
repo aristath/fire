@@ -113,6 +113,61 @@
     .pos { color: var(--green); }
     .neg { color: var(--red); }
     .empty { text-align: center; color: var(--subtext0); padding: 28px; }
+
+    /* Add-security modal */
+    .modal-overlay {
+      position: fixed; inset: 0; z-index: 50;
+      background: color-mix(in srgb, var(--crust) 72%, transparent);
+      display: flex; align-items: flex-start; justify-content: center;
+      padding: 12vh 16px 16px;
+    }
+    .modal {
+      background: var(--base);
+      border: 1px solid var(--surface0);
+      border-radius: 10px;
+      width: min(540px, 100%);
+      max-height: 72vh;
+      display: flex; flex-direction: column;
+      box-shadow: 0 12px 32px color-mix(in srgb, var(--crust) 55%, transparent);
+    }
+    .modal-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 9px 14px;
+      background: var(--mantle);
+      border-bottom: 1px solid var(--surface0);
+      border-radius: 10px 10px 0 0;
+    }
+    .modal-head button { padding: 2px 9px; }
+    .modal input {
+      margin: 12px 14px 2px;
+      padding: 8px 10px;
+      background: var(--crust);
+      color: var(--text);
+      border: 1px solid var(--surface1);
+      border-radius: 7px;
+      font: inherit;
+    }
+    .modal input:focus { outline: 2px solid var(--lavender); outline-offset: -1px; }
+    .modal-note { padding: 5px 14px 0; font-size: 12.5px; color: var(--subtext0); }
+    .modal-note.err { color: var(--red); }
+    .modal-note.ok { color: var(--green); }
+    .modal-hits {
+      overflow-y: auto;
+      padding: 8px;
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .hit {
+      display: flex; align-items: baseline; gap: 8px;
+      width: 100%; text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 6px 8px;
+    }
+    .hit:hover:not(:disabled) { background: var(--surface0); }
+    .hit-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+    .hit-venue { color: var(--subtext0); font-size: 12px; }
+    .hit-added { color: var(--green); font-size: 12px; }
   </style>
   <script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
 </head>
@@ -122,6 +177,7 @@
     <span class="meta" x-show="rows.length" x-text="rows.length + ' securities'"></span>
     <span class="meta" x-show="lastUpdated" x-text="'updated ' + lastUpdated"></span>
     <span class="spacer"></span>
+    <button @click="openAdd()">+ Add security</button>
     <button @click="refresh()" :disabled="loading" x-text="loading ? 'Loading…' : 'Refresh'"></button>
     <button @click="toggleTheme()" x-text="theme === 'mocha' ? '🌻 Latte' : '🌿 Mocha'"></button>
   </header>
@@ -174,6 +230,41 @@
     </div>
   </main>
 
+  <template x-if="addOpen">
+    <div class="modal-overlay" @click.self="closeAdd()" @keydown.escape.window="closeAdd()">
+      <div class="modal">
+        <div class="modal-head">
+          <strong>Add security</strong>
+          <button @click="closeAdd()" aria-label="Close">✕</button>
+        </div>
+        <input
+          x-ref="addInput"
+          x-model="addQuery"
+          @input.debounce.500ms="onAddInput()"
+          placeholder="Ticker or company name — e.g. IBM, Renault"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <template x-if="addSearching"><div class="modal-note">Searching…</div></template>
+        <template x-if="addError"><div class="modal-note err" x-text="addError"></div></template>
+        <template x-if="addMsg"><div class="modal-note ok" x-text="addMsg"></div></template>
+        <div class="modal-hits">
+          <template x-if="!addHits.length && !addSearching && !addError && addQuery.trim().length >= 2">
+            <div class="modal-note">No matches.</div>
+          </template>
+          <template x-for="h in addHits" :key="h.conid">
+            <button class="hit" @click="addSecurity(h)" :disabled="isAdded(h.conid)">
+              <span class="sym" x-text="h.symbol"></span>
+              <span class="hit-name" x-text="h.name"></span>
+              <span class="hit-venue" x-text="h.exchange + ' · ' + h.currency"></span>
+              <span class="hit-added" x-show="isAdded(h.conid)">✓ added</span>
+            </button>
+          </template>
+        </div>
+      </div>
+    </div>
+  </template>
+
   <script>
     function fire() {
       return {
@@ -184,6 +275,18 @@
         loading: false,
         lastUpdated: null,
 
+        // Add-security modal state. `_searchSeq` guards against out-of-order
+        // responses: a slow reply to an older query must not overwrite the
+        // results of a newer one.
+        addOpen: false,
+        addQuery: "",
+        addHits: [],
+        addSearching: false,
+        addError: null,
+        addMsg: null,
+        added: [],
+        _searchSeq: 0,
+
         toggleTheme() {
           this.setTheme(this.theme === "mocha" ? "latte" : "mocha");
         },
@@ -191,6 +294,73 @@
           this.theme = t;
           document.documentElement.dataset.theme = t;
           localStorage.setItem("fire-theme", t);
+        },
+
+        openAdd() {
+          this.addOpen = true;
+          this.addQuery = "";
+          this.addHits = [];
+          this.addSearching = false;
+          this.addError = null;
+          this.addMsg = null;
+          // Mark what is already curated so re-adding is impossible.
+          fetch("/api/watchlist")
+            .then((r) => r.json())
+            .then((d) => { this.added = d.conids || []; })
+            .catch(() => {});
+          this.$nextTick(() => this.$refs.addInput && this.$refs.addInput.focus());
+        },
+        closeAdd() {
+          this.addOpen = false;
+        },
+        onAddInput() {
+          const q = this.addQuery.trim();
+          if (q.length < 2) {
+            this.addHits = [];
+            this.addError = null;
+            return;
+          }
+          this.runAddSearch(q);
+        },
+        async runAddSearch(q) {
+          this.addSearching = true;
+          this.addError = null;
+          const seq = ++this._searchSeq;
+          try {
+            const res = await fetch("/api/search?q=" + encodeURIComponent(q));
+            const data = await res.json();
+            if (seq !== this._searchSeq) return; // stale — a newer query won
+            this.addHits = data.hits || [];
+            if (data.error) this.addError = data.error;
+          } catch (err) {
+            if (seq === this._searchSeq) this.addError = String(err);
+          } finally {
+            if (seq === this._searchSeq) this.addSearching = false;
+          }
+        },
+        isAdded(conid) {
+          return this.added.includes(conid);
+        },
+        async addSecurity(hit) {
+          if (this.isAdded(hit.conid)) return;
+          try {
+            const res = await fetch("/api/watchlist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ conid: hit.conid }),
+            });
+            const data = await res.json();
+            if (data.error) {
+              this.addError = data.error;
+              return;
+            }
+            this.added.push(hit.conid);
+            this.addMsg = "Added " + hit.symbol + " — " + hit.name;
+            // The new reference row shows in the table on the next read.
+            this.refresh();
+          } catch (err) {
+            this.addError = String(err);
+          }
         },
 
         async refresh() {
