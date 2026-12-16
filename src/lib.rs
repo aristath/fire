@@ -41,6 +41,7 @@ pub mod convictions;
 pub mod fire;
 pub mod ideal;
 pub mod nav;
+pub mod planner;
 pub mod settings;
 pub mod sync;
 pub mod web;
