@@ -346,6 +346,7 @@
             <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('opportunity')">Opportunity<span class="arrow" x-text="sort.key === 'opportunity' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('contrarian')">Contrarian<span class="arrow" x-text="sort.key === 'contrarian' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('conviction')">Conviction<span class="arrow" x-text="sort.key === 'conviction' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num" title="allow buying this security">Buy</th>
             <th class="num" title="allow selling this security">Sell</th>
@@ -356,7 +357,7 @@
         </thead>
         <tbody>
           <template x-if="!rows.length && !loading">
-            <tr><td colspan="13" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
+            <tr><td colspan="14" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
           </template>
           <template x-for="r in sortedRows()" :key="r.conid">
             <tr>
@@ -372,6 +373,9 @@
               <td class="num"
                   :title="r.opportunity_score != null ? 'opportunity judgment, as of ' + new Date(r.opportunity_as_of * 1000).toLocaleString() + ' — ' + r.opportunity_reasoning : 'fire has not judged this security yet'"
                   x-text="score(r.opportunity_score)"></td>
+              <td class="num"
+                  :title="r.contrarian_score != null ? 'deterministic contrarian signal from price history, computed ' + new Date(r.contrarian_as_of * 1000).toLocaleString() : 'no synced price history for this security yet'"
+                  x-text="score(r.contrarian_score)"></td>
               <td class="num"
                   :title="r.conviction_score != null ? '10-year conviction, as of ' + new Date(r.conviction_as_of * 1000).toLocaleString() + ' — ' + r.conviction_reasoning : 'fire has not rated this security yet'"
                   x-text="score(r.conviction_score)"></td>
@@ -577,6 +581,8 @@
               return row.unrealized_pnl;
             case "opportunity":
               return row.opportunity_score;
+            case "contrarian":
+              return row.contrarian_score;
             case "conviction":
               return row.conviction_score;
             case "weight": {

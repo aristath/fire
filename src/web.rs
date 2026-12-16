@@ -94,6 +94,11 @@ struct UiRow {
     /// The current opportunity judgment's score, 0..1; null when fire has not
     /// judged this security yet.
     opportunity_score: Option<f64>,
+    /// The deterministic contrarian score, 0..1, from the synced price
+    /// history; null when history has not been synced for this security.
+    contrarian_score: Option<f64>,
+    /// When the contrarian signal was computed (unix seconds); null with the score.
+    contrarian_as_of: Option<i64>,
     /// The step fire trades this name in right now.
     step: f64,
     /// The per-security trade switches (Sentinel's allow_buy / allow_sell).
@@ -388,6 +393,13 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
             Ok(conn) => securities::load_switches(&conn).unwrap_or_default(),
             Err(_) => HashMap::new(),
         };
+    let signals_by_conid: HashMap<i32, crate::history::StoredSignal> =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => crate::history::load_all_signals(&conn)
+                .map(|v| v.into_iter().map(|s| (s.conid, s)).collect())
+                .unwrap_or_default(),
+            Err(_) => HashMap::new(),
+        };
     let rows = reference
         .into_iter()
         .map(|d| {
@@ -426,6 +438,8 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 price_source,
                 price_as_of,
                 opportunity_score: opp.map(|o| o.score),
+                contrarian_score: signals_by_conid.get(&d.conid).map(|s| s.score),
+                contrarian_as_of: signals_by_conid.get(&d.conid).map(|s| s.computed_at),
                 opportunity_as_of: opp.map(|o| o.fetched_at),
                 opportunity_reasoning: opp.map(|o| o.reasoning.clone()),
                 conviction_score: conv.map(|c| c.score),
