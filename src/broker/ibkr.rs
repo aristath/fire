@@ -235,6 +235,19 @@ fn security_from_contract(c: &Contract) -> Security {
     }
 }
 
+/// Round a limit price to the contract's minimum tick. Buys round *down*
+/// (never above the intended limit), sells round *up* (never below it), and
+/// the result is cleaned of float dust — vendor fact: TWS refuses a price off
+/// the minimum tick with error 110.
+fn round_to_tick(price: f64, tick: f64, action: OrderAction) -> f64 {
+    let tick = if tick > 0.0 { tick } else { 0.01 };
+    let rounded = match action {
+        OrderAction::Buy => (price / tick).floor() * tick,
+        _ => (price / tick).ceil() * tick,
+    };
+    (rounded * 1e8).round() / 1e8
+}
+
 /// The kill switch, checked before any order-mutating call reaches the wire:
 /// only `live` may trade; everything else (including a missing value) is
 /// research and refuses.
@@ -905,7 +918,23 @@ impl Broker for IbkrBroker {
         // Orders need the currency spelled out (vendor error 200 on an
         // ambiguous SMART contract), so resolve like the read paths do.
         let contract = self.stock_contract_resolved(&order.security).await?;
-        let ib_order = ib_order(order);
+        let mut ib_order = ib_order(order);
+        // Vendor fact: a limit price off the contract's minimum tick is
+        // rejected (error 110), so round it — one details call per order,
+        // and orders are rare by design.
+        if ib_order.limit_price.is_some() {
+            let tick = self
+                .client
+                .contract_details(&contract)
+                .fetch()
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().next().map(|d| d.min_tick))
+                .unwrap_or(0.0);
+            if let Some(lp) = ib_order.limit_price {
+                ib_order.limit_price = Some(round_to_tick(lp, tick, order.action));
+            }
+        }
         let mut stream = self
             .client
             .place_order(order_id, &contract, &ib_order)
@@ -1202,6 +1231,21 @@ impl IbkrBroker {
 mod tests {
     use super::*;
     use time::macros::{date, datetime};
+
+    /// Limit prices land exactly on the tick, toward the market: buys never
+    /// above the intended limit, sells never below it.
+    #[test]
+    fn limit_price_rounds_to_the_tick() {
+        assert_eq!(round_to_tick(124.8612, 0.01, OrderAction::Buy), 124.86);
+        assert_eq!(round_to_tick(124.8612, 0.01, OrderAction::Sell), 124.87);
+        // HKD-style 0.5 tick
+        assert_eq!(round_to_tick(55.56, 0.5, OrderAction::Buy), 55.5);
+        assert_eq!(round_to_tick(55.56, 0.5, OrderAction::Sell), 56.0);
+        // a missing tick falls back to cents
+        assert_eq!(round_to_tick(124.8612, 0.0, OrderAction::Buy), 124.86);
+        // exact multiples stay put, without float dust
+        assert_eq!(round_to_tick(100.0, 0.01, OrderAction::Buy), 100.0);
+    }
 
     /// The kill switch refuses every mode but live, and parsing fails safe:
     /// anything unknown reads as research.
