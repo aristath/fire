@@ -57,6 +57,21 @@
     header h1 .fire { color: var(--peach); }
     .meta { color: var(--subtext0); font-size: 12.5px; white-space: nowrap; }
     .spacer { flex: 1; }
+    .stats { display: flex; gap: 0.5rem; align-items: baseline; margin-bottom: 1rem; flex-wrap: wrap; }
+    .stats .sep { opacity: 0.4; }
+    .fire-grid { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 0.6rem; }
+    .fire-grid label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.8rem; }
+    .fire-grid input { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
+    .fire-grid input[type="range"] { width: 10rem; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
+    .fire-grid select { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
+    .cash-row { display: flex; gap: 0.3rem; align-items: center; }
+    .cash-row select { width: 4.5rem; }
+    .cash-row input { width: 6rem; }
+    .fire-grid label span { color: var(--subtext); }
+    th.sortable { cursor: pointer; user-select: none; }
+    th.sortable:hover { color: var(--accent); }
+    th.sortable .arrow { opacity: 0.8; }
+    .fire-out { font-size: 0.95rem; }
 
     button {
       background: var(--surface0);
@@ -172,7 +187,7 @@
   </style>
   <script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
 </head>
-<body x-data="fire()" x-init="refresh()">
+<body x-data="fire()" x-init="refresh(); loadFire(); loadIdeal(); loadSync(); loadPlannerInterval()">
   <header>
     <h1><span class="fire">fire</span> · securities</h1>
     <span class="meta" x-show="rows.length" x-text="rows.length + ' securities'"></span>
@@ -198,25 +213,109 @@
   </template>
 
   <main>
+    <div class="card stats">
+      <span>Cash on hand</span>
+      <strong :title="cashCurrency && cashCurrency !== 'EUR' ? 'in ' + cashCurrency + ', converted' : ''" x-text="money(cash)"></strong>
+      <span class="sep">·</span>
+      <span>Unrealized P/L</span>
+      <strong x-text="money(perf ? perf.unrealized_eur : null, true)"></strong>
+      <span class="sep">·</span>
+      <span>Return/yr</span>
+      <strong :title="perf && perf.since_day ? 'money-weighted, since ' + perf.since_day : 'needs a recorded history'" x-text="perf && perf.return_per_year != null ? (perf.return_per_year * 100).toFixed(2) + '%' : '—'"></strong>
+      <span class="sep">·</span>
+      <span x-text="syncedLabel()"></span>
+    </div>
+    <div class="card fire">
+      <div class="fire-grid">
+        <label>Monthly deposit (€)<input type="number" step="any" x-model="fire.deposit"></label>
+        <label>Retirement expenses / month (€)<input type="number" step="any" x-model="fire.expenses"></label>
+        <label>Inflation (%/yr)<input type="number" step="any" x-model="fire.inflation"></label>
+        <label>Return (%/yr)<input type="number" step="any" x-model="fire.return"></label>
+        <button @click="saveFire()">Save</button>
+      </div>
+      <template x-if="fireView">
+        <div class="fire-out" x-text="fireLine()"></div>
+      </template>
+    </div>
+    <div class="card fire">
+      <div class="fire-grid">
+        <label>Broker sync every (min)<input type="number" min="1" step="1" x-model="syncInterval"></label>
+        <button @click="saveSync()">Save</button>
+      </div>
+    </div>
+    <div class="card fire">
+      <div class="fire-grid">
+        <label>Conviction gate <span x-text="ideal.threshold"></span>
+          <input type="range" min="0" max="1" step="0.01" x-model.number="ideal.threshold" @input="previewIdeal()"></label>
+        <label>Spread <span x-text="ideal.strength"></span>
+          <input type="range" min="0" max="50" step="0.5" x-model.number="ideal.strength" @input="previewIdeal()"></label>
+        <label>Max per name % <span x-text="ideal.maxCap"></span>
+          <input type="range" min="0" max="100" step="1" x-model.number="ideal.maxCap" @input="previewIdeal()"></label>
+        <label>Cash hold
+          <span class="cash-row">
+            <select x-model="ideal.cashMode" @input="previewIdeal()">
+              <option value="pct">%</option>
+              <option value="eur">€</option>
+            </select>
+            <input type="number" step="any" min="0" x-model.number="ideal.cashValue" @input="previewIdeal()">
+          </span></label>
+        <button @click="saveIdeal()">Save</button>
+      </div>
+    </div>
+    <div class="card fire">
+      <div class="fire-grid">
+        <span x-text="planLabel()"></span>
+        <label>Replan every<input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"></label>
+        <label>Unit<select x-model="plannerInterval.unit">
+          <option value="seconds">seconds</option>
+          <option value="minutes">minutes</option>
+          <option value="hours">hours</option>
+        </select></label>
+        <label>Min trade €<input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></label>
+        <button @click="savePlannerInterval()">Save</button>
+      </div>
+      <table x-show="plan.length">
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th class="num">Amount</th>
+            <th class="num">Why</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-for="b in plan" :key="b.conid">
+            <tr>
+              <td x-text="b.symbol"></td>
+              <td class="num" x-text="money(b.amount_eur)"></td>
+              <td class="num" x-text="b.fallback ? 'fallback' : 'gap'"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
     <div class="card">
       <table>
         <thead>
           <tr>
-            <th>Symbol</th>
-            <th>Name</th>
-            <th class="num">Qty</th>
-            <th class="num">Avg cost</th>
-            <th class="num">Price</th>
-            <th class="num">Mkt value</th>
-            <th class="num">Unrealized P/L</th>
-            <th class="num">Opportunity</th>
+            <th class="sortable" @click="sortBy('symbol')">Symbol<span class="arrow" x-text="sort.key === 'symbol' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="sortable" @click="sortBy('name')">Name<span class="arrow" x-text="sort.key === 'name' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('qty')">Qty<span class="arrow" x-text="sort.key === 'qty' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('avg_cost')">Avg cost<span class="arrow" x-text="sort.key === 'avg_cost' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('price')">Price<span class="arrow" x-text="sort.key === 'price' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('opportunity')">Opportunity<span class="arrow" x-text="sort.key === 'opportunity' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('conviction')">Conviction<span class="arrow" x-text="sort.key === 'conviction' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num">Step</th>
+            <th class="num sortable" @click="sortBy('weight')">Weight<span class="arrow" x-text="sort.key === 'weight' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('diff')">Diff<span class="arrow" x-text="sort.key === 'diff' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
           </tr>
         </thead>
         <tbody>
           <template x-if="!rows.length && !loading">
-            <tr><td colspan="8" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
+            <tr><td colspan="11" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
           </template>
-          <template x-for="r in rows" :key="r.conid">
+          <template x-for="r in sortedRows()" :key="r.conid">
             <tr>
               <td class="sym" x-text="r.symbol"></td>
               <td x-text="r.long_name"></td>
@@ -230,6 +329,12 @@
               <td class="num"
                   :title="r.opportunity_score != null ? 'opportunity judgment, as of ' + new Date(r.opportunity_as_of * 1000).toLocaleString() + ' — ' + r.opportunity_reasoning : 'fire has not judged this security yet'"
                   x-text="score(r.opportunity_score)"></td>
+              <td class="num"
+                  :title="r.conviction_score != null ? '10-year conviction, as of ' + new Date(r.conviction_as_of * 1000).toLocaleString() + ' — ' + r.conviction_reasoning : 'fire has not rated this security yet'"
+                  x-text="score(r.conviction_score)"></td>
+              <td class="num" x-text="r.step"></td>
+              <td class="num" x-text="idealWeight(r.symbol)"></td>
+              <td class="num"><span x-show="weightDiff(r) !== null" :class="pnlClass(weightDiff(r))" x-text="weightDiffLabel(r)"></span></td>
             </tr>
           </template>
         </tbody>
@@ -279,6 +384,19 @@
         rows: [],
         liveError: null,
         ratesError: null,
+        cash: null,
+        cashCurrency: null,
+        perf: null,
+        ideal: { threshold: 0.65, strength: 10, maxCap: 25, cashMode: "pct", cashValue: 0 },
+        idealWeights: [],
+        idealTimer: null,
+        sort: { key: null, dir: 1 },
+        syncedAt: null,
+        syncInterval: 5,
+        plan: [],
+        plannerInterval: { value: 24, unit: "hours", min_trade_value: 300 },
+        fire: { deposit: "", expenses: "", inflation: "", return: "" },
+        fireView: null,
         loading: false,
         lastUpdated: null,
 
@@ -370,6 +488,237 @@
           }
         },
 
+        // Sorting: click a heading to sort by that column, click again to flip.
+        // Numbers start descending (the top of the ranking first), text
+        // ascending; missing values always sink to the bottom.
+        sortBy(key) {
+          if (this.sort.key === key) {
+            this.sort.dir = -this.sort.dir;
+          } else {
+            this.sort.key = key;
+            this.sort.dir = key === "symbol" || key === "name" ? 1 : -1;
+          }
+        },
+        sortValue(row, key) {
+          switch (key) {
+            case "symbol":
+              return row.symbol;
+            case "name":
+              return row.long_name;
+            case "qty":
+              return row.quantity;
+            case "avg_cost":
+              return row.average_cost;
+            case "price":
+              return row.market_price;
+            case "mkt_value":
+              return row.market_value;
+            case "pnl":
+              return row.unrealized_pnl;
+            case "opportunity":
+              return row.opportunity_score;
+            case "conviction":
+              return row.conviction_score;
+            case "weight": {
+              const w = this.idealWeights.find((w) => w.symbol === row.symbol);
+              return w ? w.weight : null;
+            }
+            case "diff":
+              return this.weightDiff(row);
+            default:
+              return null;
+          }
+        },
+        sortedRows() {
+          if (!this.sort.key) return this.rows;
+          const key = this.sort.key;
+          const dir = this.sort.dir;
+          return [...this.rows].sort((a, b) => {
+            const av = this.sortValue(a, key);
+            const bv = this.sortValue(b, key);
+            if (av === null && bv === null) return 0;
+            if (av === null) return 1;
+            if (bv === null) return -1;
+            const cmp = typeof av === "string" ? av.localeCompare(bv) : av - bv;
+            return cmp * dir;
+          });
+        },
+        planLabel() {
+          if (!this.plan.length) return "Plan: no buys this cycle";
+          const total = this.plan.reduce((sum, b) => sum + b.amount_eur, 0);
+          return `Plan: deploy ${this.money(total)} across ${this.plan.length} names`;
+        },
+        syncedLabel() {
+          if (!this.syncedAt) return "no broker picture yet";
+          return "updated " + new Date(this.syncedAt * 1000).toLocaleTimeString();
+        },
+        idealWeight(symbol) {
+          const w = this.idealWeights.find((w) => w.symbol === symbol);
+          return w ? (w.weight * 100).toFixed(2) + "%" : "—";
+        },
+        // The whole portfolio the goal is measured against: every position
+        // plus the cash on hand, all already in the display currency.
+        portfolioTotal() {
+          return (
+            this.rows.reduce((sum, r) => sum + (r.market_value || 0), 0) + (this.cash || 0)
+          );
+        },
+        currentAlloc(r) {
+          const total = this.portfolioTotal();
+          if (!total || r.market_value == null) return 0;
+          return r.market_value / total;
+        },
+        // How far the goal sits from what is held right now: positive means
+        // the goal wants more than the position carries.
+        weightDiff(r) {
+          const w = this.idealWeights.find((w) => w.symbol === r.symbol);
+          if (!w) return null;
+          return w.weight - this.currentAlloc(r);
+        },
+        weightDiffLabel(r) {
+          const d = this.weightDiff(r);
+          if (d === null) return "";
+          return (d >= 0 ? "+" : "") + (d * 100).toFixed(2) + "%";
+        },
+        async loadPlannerInterval() {
+          try {
+            const res = await fetch("/api/planner");
+            this.plannerInterval = await res.json();
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
+        async savePlannerInterval() {
+          try {
+            await fetch("/api/planner", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(this.plannerInterval),
+            });
+            this.loadPlannerInterval();
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
+        async loadSync() {
+          try {
+            const res = await fetch("/api/sync");
+            const data = await res.json();
+            this.syncInterval = data.interval_minutes;
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
+        async saveSync() {
+          try {
+            await fetch("/api/sync", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ interval_minutes: Number(this.syncInterval) }),
+            });
+            this.loadSync();
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
+        async loadIdeal() {
+          try {
+            const res = await fetch("/api/ideal");
+            const data = await res.json();
+            this.ideal.threshold = data.params.threshold;
+            this.ideal.strength = data.params.strength;
+            this.ideal.maxCap = data.params.max_cap_pct;
+            this.ideal.cashMode = data.params.cash_mode;
+            this.ideal.cashValue = data.params.cash_value;
+            this.idealWeights = data.weights;
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
+        previewIdeal() {
+          clearTimeout(this.idealTimer);
+          this.idealTimer = setTimeout(async () => {
+            try {
+              const q = new URLSearchParams({
+                threshold: this.ideal.threshold,
+                strength: this.ideal.strength,
+                max_cap_pct: this.ideal.maxCap,
+                cash_mode: this.ideal.cashMode,
+                cash_value: this.ideal.cashValue,
+              });
+              const res = await fetch("/api/ideal?" + q.toString());
+              this.idealWeights = (await res.json()).weights;
+            } catch (e) {
+              /* the next drag retries */
+            }
+          }, 250);
+        },
+        async saveIdeal() {
+          try {
+            await fetch("/api/ideal", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                threshold: this.ideal.threshold,
+                strength: this.ideal.strength,
+                max_cap_pct: this.ideal.maxCap,
+                cash_mode: this.ideal.cashMode,
+                cash_value: this.ideal.cashValue,
+              }),
+            });
+            this.loadIdeal();
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
+        async loadFire() {
+          try {
+            const res = await fetch("/api/fire");
+            const data = await res.json();
+            this.fireView = data;
+            const num = (v) => (v === null || v === undefined ? "" : String(v));
+            this.fire.deposit = num(data.inputs.monthly_deposit_eur);
+            this.fire.expenses = num(data.inputs.monthly_expenses_eur);
+            this.fire.inflation = num(data.inputs.inflation_pct);
+            this.fire.return = num(data.inputs.return_pct);
+          } catch (e) {
+            this.fireView = null;
+          }
+        },
+        async saveFire() {
+          const num = (s) => (s === "" ? null : Number(s));
+          try {
+            const res = await fetch("/api/fire", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                monthly_deposit_eur: num(this.fire.deposit),
+                monthly_expenses_eur: num(this.fire.expenses),
+                inflation_pct: num(this.fire.inflation),
+                return_pct: num(this.fire.return),
+              }),
+            });
+            this.fireView = await res.json();
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
+        fireLine() {
+          const v = this.fireView;
+          const i = v.inputs;
+          if (i.monthly_deposit_eur === null || i.monthly_expenses_eur === null || i.inflation_pct === null || i.return_pct === null) {
+            return "Set the four assumptions to compute a plan.";
+          }
+          if (!v.plan) return "Not reached under current assumptions.";
+          const p = v.plan;
+          if (p.months_ahead === 0) {
+            return `Funded now — target today ${this.money(p.current_target_eur)}, monthly income ${this.money(p.monthly_withdrawal_eur)}.`;
+          }
+          const months = p.months_ahead;
+          const years = Math.ceil(months / 12);
+          const date = new Date(Date.now() + months * 30.4375 * 86400000);
+          return `Target today ${this.money(p.current_target_eur)} · Reached ${date.getFullYear()} (${years} years) · Monthly income then ${this.money(p.monthly_withdrawal_eur)} (${this.money(p.monthly_income_today_eur)} in today's money).`;
+        },
         async refresh() {
           this.loading = true;
           try {
@@ -377,6 +726,11 @@
             const data = await res.json();
             this.rows = data.rows;
             this.liveError = data.live_error;
+            this.cash = data.cash;
+            this.cashCurrency = data.cash_currency;
+            this.perf = await (await fetch("/api/performance")).json();
+            this.syncedAt = data.synced_at;
+            this.plan = (await (await fetch("/api/plan")).json()).buys;
             this.ratesError = data.rates_error;
             this.lastUpdated = new Date().toLocaleTimeString();
           } catch (err) {

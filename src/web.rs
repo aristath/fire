@@ -34,10 +34,18 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
 use crate::broker::{Broker, IbkrBroker, SearchHit};
+use crate::convictions;
+use crate::fire::{self, FireInputs, FirePlan};
 use crate::fx;
+use crate::fx::to_eur;
+use crate::ideal::{self, IdealParams, IdealWeight};
+use crate::nav;
 use crate::opportunities;
+use crate::planner;
 use crate::prices;
 use crate::securities;
+use crate::settings;
+use crate::sync;
 use crate::watchlist;
 
 /// The single-page UI, embedded at compile time.
@@ -52,18 +60,6 @@ const CLIENT_ID_SLOTS: usize = 10;
 /// The currency every monetary value in the API is expressed in: the account's
 /// base, and the one currency fire plans and displays in.
 const DISPLAY_CURRENCY: &str = "EUR";
-
-/// Convert a monetary amount from the position's currency into the display
-/// currency using the stored rates. `None` when no rate exists for the pair —
-/// the UI shows a dash rather than a wrong number.
-fn to_eur(value: f64, currency: &str, rates: &HashMap<(String, String), f64>) -> Option<f64> {
-    if currency == DISPLAY_CURRENCY {
-        return Some(value);
-    }
-    rates
-        .get(&(currency.to_string(), DISPLAY_CURRENCY.to_string()))
-        .map(|rate| value * rate)
-}
 
 #[derive(Clone)]
 struct AppState {
@@ -97,10 +93,19 @@ struct UiRow {
     /// The current opportunity judgment's score, 0..1; null when fire has not
     /// judged this security yet.
     opportunity_score: Option<f64>,
+    /// The step fire trades this name in right now.
+    step: f64,
     /// When the judgment was learned (unix seconds); null with the score.
     opportunity_as_of: Option<i64>,
     /// The judgment's prose why; null with the score.
     opportunity_reasoning: Option<String>,
+    /// The current 10-year conviction's score, 0..1; null when fire has not
+    /// rated this security yet.
+    conviction_score: Option<f64>,
+    /// When the conviction was learned (unix seconds); null with the score.
+    conviction_as_of: Option<i64>,
+    /// The conviction's prose why; null with the score.
+    conviction_reasoning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -112,6 +117,13 @@ struct SecuritiesResponse {
     /// Set when a position's currency has no stored FX rate, so its monetary
     /// fields could not be converted to the display currency.
     rates_error: Option<String>,
+    /// Cash on hand, converted to the display currency; null when the
+    /// account could not be read or its base currency has no stored rate.
+    cash: Option<f64>,
+    /// The account's base currency, as the broker states it.
+    cash_currency: Option<String>,
+    /// When the sync job last stored a broker picture; null before the first.
+    synced_at: Option<i64>,
 }
 
 /// Serve the UI until the process exits.
@@ -126,14 +138,30 @@ pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) 
         .route("/api/securities", get(securities_api))
         .route("/api/search", get(search_api))
         .route("/api/watchlist", get(watchlist_api).post(add_to_watchlist))
+        .route("/api/fire", get(fire_api).put(set_fire_api))
+        .route("/api/performance", get(perf_api))
+        .route("/api/sync", get(sync_api).put(set_sync_api))
+        .route("/api/plan", get(plan_api))
+        .route(
+            "/api/planner",
+            get(planner_interval_api).put(set_planner_interval_api),
+        )
+        .route("/api/ideal", get(ideal_api).put(set_ideal_api))
         .with_state(state);
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("web: server error: {e}");
     }
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index() -> impl axum::response::IntoResponse {
+    // The page is embedded at compile time and changes often; never let a
+    // browser keep a stale copy of it.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    (headers, Html(INDEX_HTML))
 }
 
 /// The price a row shows, and where it came from: the broker's live feed when
@@ -180,52 +208,103 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
     // can never create or modify files. A missing or unreadable DB yields no
     // rows; the sync jobs create and fill the tables within seconds of
     // startup.
-    let (reference, rates, stored, opportunity_rows, mut rates_error) =
-        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => {
-                let reference = securities::load_all(&conn).unwrap_or_else(|e| {
-                    eprintln!("web: could not load securities table: {e}");
-                    Vec::new()
-                });
-                let stored = prices::load_prices(&conn).unwrap_or_else(|e| {
-                    eprintln!("web: could not load prices table: {e}");
-                    Vec::new()
-                });
-                let opportunity_rows =
-                    opportunities::load_opportunities(&conn).unwrap_or_else(|e| {
-                        eprintln!("web: could not load opportunities table: {e}");
-                        Vec::new()
-                    });
-                match fx::load_rates(&conn) {
-                    Ok(rates) => (reference, rates, stored, opportunity_rows, None),
-                    Err(e) => {
-                        eprintln!("web: could not load fx_rates table: {e}");
-                        (
-                            reference,
-                            HashMap::new(),
-                            stored,
-                            opportunity_rows,
-                            Some(format!("fx rates unavailable: {e}")),
-                        )
-                    }
+    let (
+        reference,
+        rates,
+        stored,
+        opportunity_rows,
+        conviction_rows,
+        positions,
+        account,
+        interval,
+        mut rates_error,
+    ) = match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => {
+            let reference = securities::load_all(&conn).unwrap_or_else(|e| {
+                eprintln!("web: could not load securities table: {e}");
+                Vec::new()
+            });
+            let stored = prices::load_prices(&conn).unwrap_or_else(|e| {
+                eprintln!("web: could not load prices table: {e}");
+                Vec::new()
+            });
+            let opportunity_rows = opportunities::load_opportunities(&conn).unwrap_or_else(|e| {
+                eprintln!("web: could not load opportunities table: {e}");
+                Vec::new()
+            });
+            let conviction_rows = convictions::load_convictions(&conn).unwrap_or_else(|e| {
+                eprintln!("web: could not load convictions table: {e}");
+                Vec::new()
+            });
+            let positions = sync::load_positions(&conn).unwrap_or_else(|e| {
+                eprintln!("web: could not load positions table: {e}");
+                Vec::new()
+            });
+            let account = sync::load_account(&conn).unwrap_or_else(|e| {
+                eprintln!("web: could not load account snapshot: {e}");
+                None
+            });
+            let interval = sync::interval_secs(&conn);
+            match fx::load_rates(&conn) {
+                Ok(rates) => (
+                    reference,
+                    rates,
+                    stored,
+                    opportunity_rows,
+                    conviction_rows,
+                    positions,
+                    account,
+                    interval,
+                    None,
+                ),
+                Err(e) => {
+                    eprintln!("web: could not load fx_rates table: {e}");
+                    (
+                        reference,
+                        HashMap::new(),
+                        stored,
+                        opportunity_rows,
+                        conviction_rows,
+                        positions,
+                        account,
+                        interval,
+                        Some(format!("fx rates unavailable: {e}")),
+                    )
                 }
             }
-            Err(e) => {
-                eprintln!("web: could not open database: {e}");
-                (Vec::new(), HashMap::new(), Vec::new(), Vec::new(), None)
-            }
-        };
+        }
+        Err(e) => {
+            eprintln!("web: could not open database: {e}");
+            (
+                Vec::new(),
+                HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                sync::DEFAULT_INTERVAL_MINUTES * 60,
+                None,
+            )
+        }
+    };
 
-    // Live position picture: a fresh broker connection per request, on a
-    // round-robin client id so concurrent requests do not collide.
-    let slot = state.next_slot.fetch_add(1, Ordering::Relaxed) % CLIENT_ID_SLOTS;
-    let client_id = CLIENT_ID_BASE + slot as i32;
-    let (live, live_error) = match IbkrBroker::connect(&state.broker_addr, client_id).await {
-        Ok(broker) => match broker.holdings().await {
-            Ok(holdings) => (Some(holdings), None),
-            Err(e) => (None, Some(e.to_string())),
-        },
-        Err(e) => (None, Some(e.to_string())),
+    // The picture is whatever the sync job stored; nothing here touches the
+    // broker. A picture older than twice the heartbeat says so in the banner
+    // instead of failing or spinning.
+    let positions_by_conid: HashMap<i32, &sync::StoredPosition> =
+        positions.iter().map(|p| (p.conid, p)).collect();
+    let synced_at = account.as_ref().map(|a| a.synced_at);
+    let live_error = match synced_at {
+        None => Some("no broker picture stored yet".to_string()),
+        Some(t) => {
+            let age = unix_now() - t;
+            if age > 2 * interval {
+                Some(format!("broker picture is {} minutes old", age / 60))
+            } else {
+                None
+            }
+        }
     };
 
     // Currencies actually held but missing a stored rate: the UI banner
@@ -237,47 +316,52 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         stored.iter().map(|s| (s.conid, s)).collect();
     let opportunities_by_conid: HashMap<i32, &opportunities::StoredOpportunity> =
         opportunity_rows.iter().map(|o| (o.conid, o)).collect();
+    let convictions_by_conid: HashMap<i32, &convictions::StoredConviction> =
+        conviction_rows.iter().map(|c| (c.conid, c)).collect();
     let rows = reference
         .into_iter()
         .map(|d| {
-            let pos = live.as_ref().and_then(|holdings| {
-                holdings
-                    .iter()
-                    .find(|p| p.security.symbol == d.symbol && p.security.exchange == d.exchange)
-            });
-            if pos.is_some() && d.currency != DISPLAY_CURRENCY {
-                let key = (d.currency.clone(), DISPLAY_CURRENCY.to_string());
+            let step = securities::effective_step(&d);
+            let pos = positions_by_conid.get(&d.conid).copied();
+            let pos_currency = pos.map(|p| p.currency.as_str()).unwrap_or(&d.currency);
+            if pos.is_some() && pos_currency != DISPLAY_CURRENCY {
+                let key = (pos_currency.to_string(), DISPLAY_CURRENCY.to_string());
                 if !rates.contains_key(&key) {
-                    missing.push(d.currency.clone());
+                    missing.push(pos_currency.to_string());
                 }
             }
-            // Price: the broker's live feed when it has one, otherwise the
-            // stored price the agent pipeline found, converted to the display
-            // currency like every other monetary field here.
+            // Price: the stored broker picture when the sync job has one,
+            // otherwise the stored price the agent pipeline found, converted
+            // to the display currency like every other monetary field here.
             let (market_price, price_source, price_as_of) = resolve_price(
                 pos.is_some(),
                 pos.map(|p| p.market_price),
-                &d.currency,
+                pos_currency,
                 d.conid,
                 &stored_by_conid,
                 &rates,
                 &mut missing,
             );
             let opp = opportunities_by_conid.get(&d.conid).copied();
+            let conv = convictions_by_conid.get(&d.conid).copied();
             UiRow {
                 conid: d.conid,
                 symbol: d.symbol,
                 long_name: d.long_name,
                 quantity: pos.map(|p| p.quantity),
-                average_cost: pos.and_then(|p| to_eur(p.average_cost, &d.currency, &rates)),
+                average_cost: pos.and_then(|p| to_eur(p.average_cost, &p.currency, &rates)),
                 market_price,
-                market_value: pos.and_then(|p| to_eur(p.market_value, &d.currency, &rates)),
-                unrealized_pnl: pos.and_then(|p| to_eur(p.unrealized_pnl, &d.currency, &rates)),
+                market_value: pos.and_then(|p| to_eur(p.market_value, &p.currency, &rates)),
+                unrealized_pnl: pos.and_then(|p| to_eur(p.unrealized_pnl, &p.currency, &rates)),
                 price_source,
                 price_as_of,
                 opportunity_score: opp.map(|o| o.score),
                 opportunity_as_of: opp.map(|o| o.fetched_at),
                 opportunity_reasoning: opp.map(|o| o.reasoning.clone()),
+                conviction_score: conv.map(|c| c.score),
+                conviction_as_of: conv.map(|c| c.updated_at),
+                conviction_reasoning: conv.map(|c| c.rationale.clone()),
+                step,
             }
         })
         .collect();
@@ -293,11 +377,32 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         }
     }
 
+    // Cash: the account's base-currency total, converted like every other
+    // monetary field; null when the account could not be read.
+    let cash_eur = account
+        .as_ref()
+        .and_then(|a| to_eur(a.cash, &a.currency, &rates));
+    let cash_currency = account
+        .as_ref()
+        .map(|a| a.currency.clone())
+        .filter(|c| !c.is_empty());
+
     Json(SecuritiesResponse {
         rows,
         live_error,
         rates_error,
+        cash: cash_eur,
+        cash_currency,
+        synced_at,
     })
+}
+
+/// Unix seconds now.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Open a broker connection on the next round-robin client-id slot.
@@ -431,4 +536,528 @@ async fn add_to_watchlist(
             error: Some(e.to_string()),
         }),
     }
+}
+
+/// The FIRE feasibility picture: today's value, the stated assumptions, and
+/// the plan computed from them. When the assumptions are incomplete there is
+/// no plan — the UI says so instead of guessing.
+#[derive(Serialize)]
+struct FireResponse {
+    /// Today's portfolio value (base-currency net liquidation); null when the
+    /// broker could not be reached.
+    current_value_eur: Option<f64>,
+    /// Set when the live picture could not be fetched.
+    live_error: Option<String>,
+    /// The four stated assumptions, as stored.
+    inputs: FireInputsView,
+    /// The computed plan; null while assumptions are incomplete.
+    plan: Option<FirePlan>,
+}
+
+/// The four stated assumptions, as stored (null when unset or unparseable).
+#[derive(Serialize)]
+struct FireInputsView {
+    monthly_deposit_eur: Option<f64>,
+    monthly_expenses_eur: Option<f64>,
+    inflation_pct: Option<f64>,
+    return_pct: Option<f64>,
+}
+
+/// The PUT body: any subset of the four assumptions.
+#[derive(Deserialize)]
+struct FireRequest {
+    monthly_deposit_eur: Option<f64>,
+    monthly_expenses_eur: Option<f64>,
+    inflation_pct: Option<f64>,
+    return_pct: Option<f64>,
+}
+
+/// Read the four stated assumptions from the settings table.
+fn fire_inputs(conn: &Connection) -> FireInputsView {
+    let parse = |key: &str| settings::get(conn, key).and_then(|v| v.parse::<f64>().ok());
+    FireInputsView {
+        monthly_deposit_eur: parse(settings::MONTHLY_DEPOSIT_EUR),
+        monthly_expenses_eur: parse(settings::MONTHLY_EXPENSES_EUR),
+        inflation_pct: parse(settings::INFLATION_PCT),
+        return_pct: parse(settings::RETURN_PCT),
+    }
+}
+
+/// Today's value plus the stated assumptions, run through the pure plan.
+async fn fire_view(state: &AppState) -> FireResponse {
+    // Today's value is the stored account snapshot, not a live broker call.
+    let (current_value, live_error) =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => {
+                let rates = fx::load_rates(&conn).unwrap_or_default();
+                let interval = sync::interval_secs(&conn);
+                match sync::load_account(&conn).unwrap_or_default() {
+                    Some(account) => {
+                        let age = unix_now() - account.synced_at;
+                        let stale = (age > 2 * interval)
+                            .then(|| format!("broker picture is {} minutes old", age / 60));
+                        (
+                            to_eur(account.net_liquidation, &account.currency, &rates),
+                            stale,
+                        )
+                    }
+                    None => (None, Some("no broker picture stored yet".to_string())),
+                }
+            }
+            Err(e) => (None, Some(e.to_string())),
+        };
+
+    let inputs = match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    {
+        Ok(conn) => fire_inputs(&conn),
+        Err(e) => {
+            eprintln!("web: could not open database for fire inputs: {e}");
+            FireInputsView {
+                monthly_deposit_eur: None,
+                monthly_expenses_eur: None,
+                inflation_pct: None,
+                return_pct: None,
+            }
+        }
+    };
+
+    let plan = match (
+        current_value,
+        inputs.monthly_deposit_eur,
+        inputs.monthly_expenses_eur,
+        inputs.inflation_pct,
+        inputs.return_pct,
+    ) {
+        (Some(value), Some(deposit), Some(expenses), Some(inflation), Some(return_pct))
+            if expenses > 0.0 =>
+        {
+            Some(fire::fire_plan(&FireInputs {
+                current_value_eur: value,
+                monthly_deposit_eur: deposit,
+                monthly_expenses_eur: expenses,
+                inflation_pct: inflation,
+                return_pct,
+            }))
+        }
+        _ => None,
+    };
+
+    FireResponse {
+        current_value_eur: current_value,
+        live_error,
+        inputs,
+        plan,
+    }
+}
+
+async fn fire_api(State(state): State<AppState>) -> Json<FireResponse> {
+    Json(fire_view(&state).await)
+}
+
+async fn set_fire_api(
+    State(state): State<AppState>,
+    Json(req): Json<FireRequest>,
+) -> Json<FireResponse> {
+    // Store the stated numbers; non-finite or negative values are refused per
+    // key so one bad field cannot poison the rest.
+    let mut conn = match Connection::open(&state.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("web: could not open database for fire settings: {e}");
+            return Json(fire_view(&state).await);
+        }
+    };
+    let stated = [
+        (settings::MONTHLY_DEPOSIT_EUR, req.monthly_deposit_eur),
+        (settings::MONTHLY_EXPENSES_EUR, req.monthly_expenses_eur),
+        (settings::INFLATION_PCT, req.inflation_pct),
+        (settings::RETURN_PCT, req.return_pct),
+    ];
+    for (key, value) in stated {
+        if let Some(v) = value.filter(|v| v.is_finite() && *v >= 0.0) {
+            if let Err(e) = settings::set(&mut conn, key, &v.to_string()) {
+                eprintln!("web: could not store {key}: {e}");
+            }
+        }
+    }
+    Json(fire_view(&state).await)
+}
+
+/// The global picture: unrealized and realized P&L summed across positions in
+/// the display currency, plus the money-weighted annual return solved from
+/// fire's own recorded NAV history.
+#[derive(Serialize)]
+struct PerfResponse {
+    unrealized_eur: Option<f64>,
+    realized_eur: Option<f64>,
+    return_per_year: Option<f64>,
+    /// The first recorded day (YYYYMMDD); null when nothing is recorded yet.
+    since_day: Option<i64>,
+    live_error: Option<String>,
+}
+
+async fn perf_api(State(state): State<AppState>) -> Json<PerfResponse> {
+    let (rates, positions, account, interval) =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => (
+                fx::load_rates(&conn).unwrap_or_default(),
+                sync::load_positions(&conn).unwrap_or_default(),
+                sync::load_account(&conn).unwrap_or_default(),
+                sync::interval_secs(&conn),
+            ),
+            Err(e) => {
+                eprintln!("web: could not open database for perf: {e}");
+                (
+                    HashMap::new(),
+                    Vec::new(),
+                    None,
+                    sync::DEFAULT_INTERVAL_MINUTES * 60,
+                )
+            }
+        };
+    // The P&L picture is the stored one; the broker is not asked for anything.
+    let (unrealized, realized) = {
+        let mut unrealized = 0.0;
+        let mut realized = 0.0;
+        let mut complete = true;
+        for p in &positions {
+            match (
+                to_eur(p.unrealized_pnl, &p.currency, &rates),
+                to_eur(p.realized_pnl, &p.currency, &rates),
+            ) {
+                (Some(u), Some(r)) => {
+                    unrealized += u;
+                    realized += r;
+                }
+                _ => complete = false,
+            }
+        }
+        (complete.then_some(unrealized), complete.then_some(realized))
+    };
+    let live_error = match account.as_ref().map(|a| a.synced_at) {
+        None => Some("no broker picture stored yet".to_string()),
+        Some(t) => {
+            let age = unix_now() - t;
+            if age > 2 * interval {
+                Some(format!("broker picture is {} minutes old", age / 60))
+            } else {
+                None
+            }
+        }
+    };
+    let (return_per_year, since_day) =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => {
+                let series = nav::load_series(&conn).unwrap_or_default();
+                let deposit = settings::get(&conn, settings::MONTHLY_DEPOSIT_EUR)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                (
+                    nav::money_weighted_annual_return(&series, deposit),
+                    series.first().map(|p| p.day),
+                )
+            }
+            Err(e) => {
+                eprintln!("web: could not open database for nav history: {e}");
+                (None, None)
+            }
+        };
+    Json(PerfResponse {
+        unrealized_eur: unrealized,
+        realized_eur: realized,
+        return_per_year,
+        since_day,
+        live_error,
+    })
+}
+
+/// The ideal portfolio: the stored knobs and the goal weights they produce.
+#[derive(Serialize)]
+struct IdealResponse {
+    params: IdealParams,
+    weights: Vec<IdealWeight>,
+}
+
+/// Live preview: slider positions that are not stored yet.
+#[derive(Deserialize)]
+struct IdealQuery {
+    threshold: Option<f64>,
+    strength: Option<f64>,
+    max_cap_pct: Option<f64>,
+    cash_mode: Option<String>,
+    cash_value: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct IdealRequest {
+    threshold: f64,
+    strength: f64,
+    max_cap_pct: f64,
+    cash_mode: String,
+    cash_value: f64,
+}
+
+async fn ideal_api(
+    State(state): State<AppState>,
+    Query(q): Query<IdealQuery>,
+) -> Json<IdealResponse> {
+    let (params, weights) =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => {
+                let mut params = ideal::params_from(&conn);
+                // Preview overrides: the sliders' unsaved positions win over the
+                // stored ones, so dragging shows the shape before saving.
+                if let Some(v) = q.threshold {
+                    params.threshold = v;
+                }
+                if let Some(v) = q.strength {
+                    params.strength = v;
+                }
+                if let Some(v) = q.max_cap_pct {
+                    params.max_cap_pct = v;
+                }
+                if let Some(v) = q.cash_mode.as_deref() {
+                    params.cash_mode = if v == "eur" {
+                        ideal::CashMode::Eur
+                    } else {
+                        ideal::CashMode::Pct
+                    };
+                }
+                if let Some(v) = q.cash_value {
+                    params.cash_value = v;
+                }
+                let symbols: std::collections::HashMap<i32, String> = securities::load_all(&conn)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.conid, d.symbol))
+                    .collect();
+                let scores: Vec<(String, f64)> = convictions::load_convictions(&conn)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|c| {
+                        symbols
+                            .get(&c.conid)
+                            .map(|symbol| (symbol.clone(), c.score))
+                    })
+                    .collect();
+                let total = ideal::portfolio_total(&conn).unwrap_or(0.0);
+                (params, ideal::ideal_weights(&scores, &params, total))
+            }
+            Err(e) => {
+                eprintln!("web: could not open database for ideal portfolio: {e}");
+                (IdealParams::default(), Vec::new())
+            }
+        };
+    Json(IdealResponse { params, weights })
+}
+
+async fn set_ideal_api(
+    State(state): State<AppState>,
+    Json(req): Json<IdealRequest>,
+) -> Json<IdealResponse> {
+    // Every knob is finite and inside its own range; an out-of-range value is
+    // refused per key so the rest of the card still stores.
+    let mut conn = match Connection::open(&state.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("web: could not open database for ideal settings: {e}");
+            return Json(
+                ideal_api(State(state), Query(IdealQuery::preview_none()))
+                    .await
+                    .0,
+            );
+        }
+    };
+    let stated = [
+        (settings::IDEAL_THRESHOLD, req.threshold, (0.0, 1.0)),
+        (settings::IDEAL_STRENGTH, req.strength, (0.0, 20.0)),
+        (settings::IDEAL_MAX_CAP_PCT, req.max_cap_pct, (0.0, 100.0)),
+    ];
+    // The cash hold is a mode plus a value: a percent at most 100, or a fixed
+    // euro amount; an invalid pair is refused as a pair.
+    let mode_ok = matches!(req.cash_mode.as_str(), "pct" | "eur");
+    let value_ok = req.cash_value.is_finite()
+        && req.cash_value >= 0.0
+        && (req.cash_mode != "pct" || req.cash_value <= 100.0);
+    if mode_ok && value_ok {
+        let _ = settings::set(&mut conn, settings::IDEAL_CASH_MODE, &req.cash_mode);
+        let _ = settings::set(
+            &mut conn,
+            settings::IDEAL_CASH_VALUE,
+            &req.cash_value.to_string(),
+        );
+    }
+    for (key, value, (lo, hi)) in stated {
+        if value.is_finite() && value >= lo && value <= hi {
+            if let Err(e) = settings::set(&mut conn, key, &value.to_string()) {
+                eprintln!("web: could not store {key}: {e}");
+            }
+        }
+    }
+    // Knobs changed: the stored goal weights follow immediately.
+    if let Err(e) = ideal::refresh(&mut conn) {
+        eprintln!("web: could not refresh goal weights: {e}");
+    }
+    drop(conn);
+    Json(
+        ideal_api(State(state), Query(IdealQuery::preview_none()))
+            .await
+            .0,
+    )
+}
+
+impl IdealQuery {
+    /// No overrides: the stored knobs, as after a save.
+    fn preview_none() -> IdealQuery {
+        IdealQuery {
+            threshold: None,
+            strength: None,
+            max_cap_pct: None,
+            cash_mode: None,
+            cash_value: None,
+        }
+    }
+}
+
+/// The sync heartbeat: how often the broker picture is refreshed, and when it
+/// was last refreshed.
+#[derive(Serialize)]
+struct SyncResponse {
+    interval_minutes: i64,
+    synced_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SyncRequest {
+    interval_minutes: i64,
+}
+
+async fn sync_api(State(state): State<AppState>) -> Json<SyncResponse> {
+    match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => Json(SyncResponse {
+            interval_minutes: sync::interval_secs(&conn) / 60,
+            synced_at: sync::load_account(&conn)
+                .unwrap_or_default()
+                .map(|a| a.synced_at),
+        }),
+        Err(e) => {
+            eprintln!("web: could not open database for sync settings: {e}");
+            Json(SyncResponse {
+                interval_minutes: sync::DEFAULT_INTERVAL_MINUTES,
+                synced_at: None,
+            })
+        }
+    }
+}
+
+async fn set_sync_api(
+    State(state): State<AppState>,
+    Json(req): Json<SyncRequest>,
+) -> Json<SyncResponse> {
+    // A heartbeat of zero or less would mean "never sync"; refuse it.
+    if req.interval_minutes >= 1 {
+        match Connection::open(&state.db_path) {
+            Ok(mut conn) => {
+                if let Err(e) = settings::set(
+                    &mut conn,
+                    sync::INTERVAL_MINUTES,
+                    &req.interval_minutes.to_string(),
+                ) {
+                    eprintln!("web: could not store sync interval: {e}");
+                }
+            }
+            Err(e) => eprintln!("web: could not open database for sync settings: {e}"),
+        }
+    }
+    Json(sync_api(State(state)).await.0)
+}
+
+/// The planner's current plan: what the incoming money would buy this cycle.
+#[derive(Serialize)]
+struct PlanResponse {
+    buys: Vec<planner::StoredPlanBuy>,
+    /// Cash on hand, in the display currency — the budget the plan spends.
+    cash_eur: Option<f64>,
+}
+
+async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
+    let (buys, cash_eur) =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => {
+                let buys = planner::load_plan(&conn).unwrap_or_default();
+                let cash = sync::load_account(&conn).unwrap_or_default().and_then(|a| {
+                    let rates = fx::load_rates(&conn).unwrap_or_default();
+                    to_eur(a.cash, &a.currency, &rates)
+                });
+                (buys, cash)
+            }
+            Err(e) => {
+                eprintln!("web: could not open database for plan: {e}");
+                (Vec::new(), None)
+            }
+        };
+    Json(PlanResponse { buys, cash_eur })
+}
+
+/// The planner's clock: how often a new plan is computed, as a number and a
+/// unit the UI offers as a dropdown.
+#[derive(Serialize)]
+struct PlannerInterval {
+    value: i64,
+    unit: String,
+    min_trade_value: f64,
+}
+
+#[derive(Deserialize)]
+struct PlannerIntervalRequest {
+    value: i64,
+    unit: String,
+    min_trade_value: Option<f64>,
+}
+
+async fn planner_interval_api(State(state): State<AppState>) -> Json<PlannerInterval> {
+    match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => Json(PlannerInterval {
+            value: settings::get(&conn, planner::INTERVAL_VALUE)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(planner::DEFAULT_INTERVAL_VALUE),
+            unit: settings::get(&conn, planner::INTERVAL_UNIT)
+                .unwrap_or_else(|| planner::DEFAULT_INTERVAL_UNIT.to_string()),
+            min_trade_value: settings::get(&conn, settings::PLANNER_MIN_TRADE)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(settings::DEFAULT_MIN_TRADE),
+        }),
+        Err(e) => {
+            eprintln!("web: could not open database for planner interval: {e}");
+            Json(PlannerInterval {
+                value: planner::DEFAULT_INTERVAL_VALUE,
+                unit: planner::DEFAULT_INTERVAL_UNIT.to_string(),
+                min_trade_value: settings::DEFAULT_MIN_TRADE,
+            })
+        }
+    }
+}
+
+async fn set_planner_interval_api(
+    State(state): State<AppState>,
+    Json(req): Json<PlannerIntervalRequest>,
+) -> Json<PlannerInterval> {
+    // Unknown units or out-of-range numbers are refused; the stored clock is
+    // whatever the last valid save said.
+    let unit_ok = matches!(req.unit.as_str(), "seconds" | "minutes" | "hours");
+    if unit_ok && (0..=360).contains(&req.value) {
+        match Connection::open(&state.db_path) {
+            Ok(mut conn) => {
+                let _ = settings::set(&mut conn, planner::INTERVAL_VALUE, &req.value.to_string());
+                let _ = settings::set(&mut conn, planner::INTERVAL_UNIT, &req.unit);
+                if let Some(min) = req.min_trade_value {
+                    if min.is_finite() && min >= 0.0 {
+                        let _ = settings::set(&mut conn, settings::PLANNER_MIN_TRADE, &min.to_string());
+                    }
+                }
+            }
+            Err(e) => eprintln!("web: could not open database for planner interval: {e}"),
+        }
+    }
+    Json(planner_interval_api(State(state)).await.0)
 }

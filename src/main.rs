@@ -110,12 +110,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("FIRE_AGENT".to_string(), agent_binary.clone()),
         ],
     ))?;
+    // The conviction pipeline rates every stale security once a week (the
+    // script's own freshness window); the interval is how often fire looks.
+    sched.register(pipelines::script_job(
+        "conviction_pipeline",
+        Duration::from_secs(6 * 3600),
+        python.clone(),
+        pipelines_dir.join("conviction.py"),
+        vec![
+            ("FIRE_DB".to_string(), db_path.clone()),
+            ("FIRE_WORK".to_string(), work_root.clone()),
+            (
+                "FIRE_MCP".to_string(),
+                fire_mcp.to_string_lossy().into_owned(),
+            ),
+            ("FIRE_AGENT".to_string(), agent_binary.clone()),
+        ],
+    ))?;
+    // The broker picture, copied into the database on a configurable
+    // heartbeat. Every read path in the app reads the database, never the
+    // broker, so the app keeps working when IBKR is down or busy.
+    sched.register(fire::sync::sync_job(addr.clone(), db_path.clone()))?;
+    // The planner: what the incoming money would buy toward the ideal,
+    // recomputed daily from the stored picture.
+    sched.register(fire::planner::plan_job(db_path.clone()))?;
 
     // Bind first so a port clash fails fast instead of dying inside a task.
     let listener = TcpListener::bind(&web_addr).await?;
     println!("fire · web UI at http://{web_addr}");
     println!(
-        "fire · heartbeat running — jobs: securities_sync (30m), fx_sync (1h), price_pipeline (30m), opportunity_pipeline (6h). Ctrl-C to stop."
+        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), planner_plan (24h). Ctrl-C to stop."
     );
     tokio::spawn(web::serve(listener, db_path, addr));
 

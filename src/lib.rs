@@ -23,25 +23,38 @@
 //!   universe, added through the web UI.
 //! - [`opportunities`] — the `opportunities` table: each security's current
 //!   buy-now-or-too-high judgment, with the dimensions behind it.
+//! - [`convictions`] — the `convictions` table: each security's current
+//!   10-year verdict for a retirement portfolio, with its prose rationale.
+//! - [`fire`] — the FIRE feasibility computation: pure math over stated
+//!   assumptions (deposit, expenses, inflation, return) and today's value.
+//! - [`settings`] — the `settings` table: fire's editable assumptions.
+//! - [`nav`] — the `nav_history` table: one row per day of net liquidation,
+//!   fire's own return series, and the money-weighted return solved from it.
+//! - [`ideal`] — the ideal portfolio: conviction scores in, goal weights out,
+//!   through a mapping whose every knob is an editable setting.
+//! - [`sync`] — the broker picture copied into the database on a heartbeat:
+//!   positions and account totals, so the app never calls the broker to draw.
+//! - [`planner`] — how incoming money approaches the ideal portfolio: gaps,
+//!   the opportunity gate, and the patience fallback.
 //! - [`web`] — the web UI: a tiny Axum server exposing the securities table
 //!   (reference data from SQLite, positions and P&L live from the broker) to an
 //!   Alpine.js front end styled with Catppuccin.
 
 pub mod agent;
 pub mod broker;
+pub mod convictions;
+pub mod fire;
 pub mod fx;
+pub mod ideal;
 pub mod mcp;
+pub mod nav;
 pub mod opportunities;
 pub mod pipelines;
+pub mod planner;
 pub mod prices;
 pub mod scheduler;
 pub mod securities;
-pub mod watchlist;
-pub mod convictions;
-pub mod fire;
-pub mod ideal;
-pub mod nav;
-pub mod planner;
 pub mod settings;
 pub mod sync;
+pub mod watchlist;
 pub mod web;
