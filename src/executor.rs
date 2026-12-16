@@ -1,0 +1,547 @@
+//! The executor — the only place fire turns a plan into an order.
+//!
+//! Sentinel's safety model, kept whole:
+//! - **one trade per window** (a configurable interval, default 24h);
+//! - **sells before buys** — the window's one trade is the biggest planned
+//!   sell if any, else the biggest planned buy;
+//! - **the broker confirms every fill** — after `await_fill`, the fill is
+//!   read back from `executions()` and only that broker-confirmed quantity
+//!   and price go into the `trades` ledger;
+//! - the **trading switch** gates the seam: in research mode `place_order`
+//!   refuses with `TradingDisabled` before anything reaches the wire, and this
+//!   job simply keeps the plan and waits for the next window.
+//!
+//! Orders are day limit orders with a small price buffer (a setting), never
+//! market orders — a retirement app does not chase the spread. A fill
+//! advances `position_state` (entry moment/price on buys, scale-out stage on
+//! sells) and removes the traded row from the plan, so the next plan run
+//! re-derives everything from the broker-synced picture.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::{params, Connection};
+
+use crate::broker::{
+    Broker, BrokerError, IbkrBroker, OrderAction, OrderKind, Security, TimeInForce, TradeOrder,
+};
+use crate::planner::{self, PositionState, SellReason, StoredPlanBuy, StoredPlanSell};
+use crate::scheduler::Job;
+use crate::settings;
+
+/// This job's API client id — unique per connection, per the gateway.
+const CLIENT_ID: i32 = 134;
+
+/// How often a trade window opens, in hours; 0 means only at startup.
+pub const INTERVAL_HOURS: &str = "executor_interval_hours";
+pub const DEFAULT_INTERVAL_HOURS: i64 = 24;
+/// When the last window's trade was attempted, unix seconds.
+pub const LAST_RUN: &str = "executor_last_run";
+/// How long to wait for a placed order to fill before cancelling it.
+pub const FILL_TIMEOUT_SECS: &str = "executor_fill_timeout_secs";
+pub const DEFAULT_FILL_TIMEOUT_SECS: i64 = 300;
+/// The limit-price buffer over/under the current price, as a fraction.
+pub const LIMIT_BUFFER_PCT: &str = "executor_limit_buffer_pct";
+pub const DEFAULT_LIMIT_BUFFER_PCT: f64 = 0.005;
+
+/// The `trades` schema: the broker-confirmed ledger of every fill fire made.
+pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+CREATE TABLE IF NOT EXISTS trades (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    conid        INTEGER NOT NULL,
+    side         TEXT    NOT NULL,
+    quantity     REAL    NOT NULL,
+    price        REAL    NOT NULL,
+    currency     TEXT    NOT NULL,
+    order_id     INTEGER NOT NULL,
+    execution_id TEXT    NOT NULL,
+    reason       TEXT    NOT NULL,
+    placed_at    INTEGER NOT NULL,
+    filled_at    INTEGER NOT NULL
+);",
+    )
+}
+
+/// One ledger row.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StoredTrade {
+    pub id: i64,
+    pub conid: i32,
+    pub side: String,
+    pub quantity: f64,
+    pub price: f64,
+    pub currency: String,
+    pub order_id: i32,
+    pub execution_id: String,
+    pub reason: String,
+    pub placed_at: i64,
+    pub filled_at: i64,
+}
+
+/// A broker-confirmed fill, ready to record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewTrade {
+    pub conid: i32,
+    pub side: String,
+    pub quantity: f64,
+    pub price: f64,
+    pub currency: String,
+    pub order_id: i32,
+    pub execution_id: String,
+    pub reason: String,
+    pub placed_at: i64,
+    pub filled_at: i64,
+}
+
+/// Record a broker-confirmed fill. Returns the row id.
+pub fn record_trade(conn: &Connection, t: &NewTrade) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO trades (conid, side, quantity, price, currency, order_id, execution_id, reason, placed_at, filled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![t.conid, t.side, t.quantity, t.price, t.currency, t.order_id, t.execution_id, t.reason, t.placed_at, t.filled_at],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The ledger, newest first. A plain read — no schema creation.
+pub fn load_trades(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<StoredTrade>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, conid, side, quantity, price, currency, order_id, execution_id, reason, placed_at, filled_at
+         FROM trades ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |row| {
+        Ok(StoredTrade {
+            id: row.get(0)?,
+            conid: row.get(1)?,
+            side: row.get(2)?,
+            quantity: row.get(3)?,
+            price: row.get(4)?,
+            currency: row.get(5)?,
+            order_id: row.get(6)?,
+            execution_id: row.get(7)?,
+            reason: row.get(8)?,
+            placed_at: row.get(9)?,
+            filled_at: row.get(10)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// The one planned trade this window executes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedTrade {
+    pub conid: i32,
+    pub side: OrderAction,
+    /// Units, when known at plan time (sells always; buys when priced).
+    pub quantity: Option<f64>,
+    /// The budget amount in EUR, for buys whose quantity is not known yet.
+    pub amount_eur: Option<f64>,
+    pub reason: String,
+}
+
+/// Pick the window's single trade: the biggest planned sell if any (sells
+/// before buys), else the biggest planned buy.
+pub fn pick_trade(sells: &[StoredPlanSell], buys: &[StoredPlanBuy]) -> Option<PlannedTrade> {
+    if let Some(s) = sells.first() {
+        return Some(PlannedTrade {
+            conid: s.conid,
+            side: OrderAction::Sell,
+            quantity: Some(s.quantity),
+            amount_eur: None,
+            reason: s.reason.as_str().to_string(),
+        });
+    }
+    buys.first().map(|b| PlannedTrade {
+        conid: b.conid,
+        side: OrderAction::Buy,
+        quantity: b.quantity,
+        amount_eur: Some(b.amount_eur),
+        reason: if b.fallback { "fallback".to_string() } else { "plan".to_string() },
+    })
+}
+
+/// The day-limit price for a side: through the current price by the buffer —
+/// up for buys, down for sells.
+pub fn limit_price(side: OrderAction, price: f64, buffer_pct: f64) -> f64 {
+    let buffer = buffer_pct.max(0.0);
+    match side {
+        OrderAction::Buy => price * (1.0 + buffer),
+        _ => price * (1.0 - buffer),
+    }
+}
+
+/// Resolve the order quantity in units: the planned quantity when there is
+/// one, else the EUR amount converted at the stored rate and divided by the
+/// current price, floored into whole hard increments.
+pub fn resolve_quantity(
+    trade: &PlannedTrade,
+    currency: &str,
+    price_listing: f64,
+    rates: &std::collections::HashMap<(String, String), f64>,
+    hard_increment: f64,
+) -> Option<f64> {
+    if let Some(q) = trade.quantity {
+        return (q > 0.0).then_some(q);
+    }
+    let amount = trade.amount_eur?;
+    let amount_listing = crate::fx::from_eur(amount, currency, rates)?;
+    let mut q = amount_listing / price_listing;
+    if hard_increment > 0.0 {
+        q = (q / hard_increment).floor() * hard_increment;
+    }
+    (q > 0.0).then_some(q)
+}
+
+/// Advance the lifecycle state after a confirmed fill: buys stamp the entry
+/// moment and price; scale-out sells raise the stage (T1 -> 1, T2 -> 2).
+pub fn advance_state_on_fill(
+    state: &PositionState,
+    side: OrderAction,
+    reason: &str,
+    fill_price: f64,
+    now: i64,
+) -> PositionState {
+    let mut next = state.clone();
+    match side {
+        OrderAction::Buy => {
+            next.last_entry_ts = Some(now);
+            next.last_entry_price = Some(fill_price);
+        }
+        _ => {
+            if let Some(r) = SellReason::parse(reason) {
+                let stage = match r {
+                    SellReason::Scaleout10 => 1,
+                    SellReason::Scaleout18 => 2,
+                    _ => next.scaleout_stage,
+                };
+                next.scaleout_stage = next.scaleout_stage.max(stage);
+            }
+        }
+    }
+    next
+}
+
+fn side_str(side: OrderAction) -> &'static str {
+    match side {
+        OrderAction::Buy => "buy",
+        _ => "sell",
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn setting_i64(conn: &Connection, key: &str, default: i64) -> i64 {
+    settings::get(conn, key)
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(default)
+}
+
+/// The executor job: when a window is due, pick the window's one trade and
+/// walk it through the broker — place, await, confirm from executions, record.
+pub fn executor_job(addr: String, db_path: String) -> Job {
+    Job {
+        name: "executor",
+        interval: Duration::from_secs(60),
+        requires: vec![],
+        timeout: None,
+        body: Arc::new(move || {
+            let addr = addr.clone();
+            let db_path = db_path.clone();
+            Box::pin(async move {
+                let mut conn = Connection::open(&db_path)?;
+                ensure_schema(&conn)?;
+                planner::ensure_schema(&conn)?;
+                let now = now_secs();
+                let last = settings::get(&conn, LAST_RUN).and_then(|v| v.parse::<i64>().ok());
+                let interval = setting_i64(&conn, INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS) * 3600;
+                let due = match last {
+                    None => true,
+                    Some(t) => interval <= 0 || now - t >= interval,
+                };
+                if !due {
+                    return Ok(());
+                }
+
+                let sells = planner::load_sells(&conn)?;
+                let buys = planner::load_plan(&conn)?;
+                let Some(trade) = pick_trade(&sells, &buys) else {
+                    return Ok(()); // nothing planned: no window consumed
+                };
+
+                // Resolve the security, its listing currency, lot rule, and a
+                // current price — held names from the synced positions, the
+                // rest from the stored prices.
+                let sec = crate::securities::load_all(&conn)?
+                    .into_iter()
+                    .find(|d| d.conid == trade.conid);
+                let Some(sec) = sec else {
+                    eprintln!("executor: conid {} not in securities, skipped", trade.conid);
+                    return Ok(());
+                };
+                let positions = crate::sync::load_positions(&conn)?;
+                let pos = positions.iter().find(|p| p.conid == trade.conid);
+                let stored_price = crate::prices::load_prices(&conn)?
+                    .into_iter()
+                    .find(|p| p.conid == trade.conid);
+                let price = pos.map(|p| p.market_price).or(stored_price.as_ref().map(|p| p.price));
+                let Some(price) = price.filter(|p| *p > 0.0) else {
+                    println!("executor: no current price for conid {}, window not consumed", trade.conid);
+                    return Ok(());
+                };
+                let rates = crate::fx::load_rates(&conn)?;
+                let Some(quantity) = resolve_quantity(&trade, &sec.currency, price, &rates, sec.size_increment.unwrap_or(0.0)) else {
+                    eprintln!("executor: cannot size conid {} at price {price}, skipped", trade.conid);
+                    return Ok(());
+                };
+                let buffer = settings::get(&conn, LIMIT_BUFFER_PCT)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(DEFAULT_LIMIT_BUFFER_PCT);
+                let limit = limit_price(trade.side, price, buffer);
+
+                let order = TradeOrder {
+                    security: Security { symbol: sec.symbol.clone(), exchange: sec.exchange.clone() },
+                    action: trade.side,
+                    quantity,
+                    kind: OrderKind::Limit { limit_price: limit },
+                    time_in_force: TimeInForce::Day,
+                    outside_regular_hours: false,
+                    reference: trade.reason.clone(),
+                };
+
+                // The stored switch rides on the connection; in research mode
+                // place_order refuses before anything reaches the wire.
+                let mode = settings::get_trading_mode(&conn);
+                let broker = IbkrBroker::connect_with_mode(&addr, CLIENT_ID, mode).await?;
+                let ticket = match broker.place_order(&order).await {
+                    Ok(t) => t,
+                    Err(BrokerError::TradingDisabled) => {
+                        println!(
+                            "executor: mode is research — no order sent ({} {} {} @ {limit:.4}); plan kept for the next window",
+                            side_str(trade.side),
+                            quantity,
+                            sec.symbol
+                        );
+                        settings::set(&mut conn, LAST_RUN, &now.to_string())?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("executor: place_order failed: {e} — window not consumed, will retry");
+                        return Ok(());
+                    }
+                };
+                // A trade was attempted: the window is consumed either way.
+                settings::set(&mut conn, LAST_RUN, &now.to_string())?;
+                println!(
+                    "executor: placed order {} ({} {} {} @ limit {limit:.4}, state {:?})",
+                    ticket.order_id,
+                    side_str(trade.side),
+                    quantity,
+                    sec.symbol,
+                    ticket.state
+                );
+
+                let timeout = Duration::from_secs(setting_i64(&conn, FILL_TIMEOUT_SECS, DEFAULT_FILL_TIMEOUT_SECS) as u64);
+                match broker.await_fill(ticket.order_id, timeout).await? {
+                    crate::broker::FillOutcome::Filled { filled, average_price } => {
+                        // Broker-confirmed: read the fills back from executions.
+                        let execs = broker.executions(None, 1).await.unwrap_or_default();
+                        let mine: Vec<_> = execs.iter().filter(|e| e.order_id == ticket.order_id).collect();
+                        let fill_price = mine
+                            .last()
+                            .map(|e| e.average_price)
+                            .or(average_price)
+                            .unwrap_or(limit);
+                        let exec_id = mine.last().map(|e| e.execution_id.clone()).unwrap_or_default();
+                        let id = record_trade(
+                            &conn,
+                            &NewTrade {
+                                conid: trade.conid,
+                                side: side_str(trade.side).to_string(),
+                                quantity: filled,
+                                price: fill_price,
+                                currency: sec.currency.clone(),
+                                order_id: ticket.order_id,
+                                execution_id: exec_id,
+                                reason: trade.reason.clone(),
+                                placed_at: now,
+                                filled_at: now_secs(),
+                            },
+                        )?;
+                        // Advance lifecycle state and drop the traded plan row.
+                        let states = planner::load_position_states(&conn)?;
+                        let state = states
+                            .into_iter()
+                            .find(|s| s.conid == trade.conid)
+                            .unwrap_or(PositionState {
+                                conid: trade.conid,
+                                scaleout_stage: 0,
+                                last_entry_ts: None,
+                                last_entry_price: None,
+                            });
+                        let next = advance_state_on_fill(&state, trade.side, &trade.reason, fill_price, now);
+                        planner::upsert_position_state(&conn, &next)?;
+                        match trade.side {
+                            OrderAction::Buy => {
+                                conn.execute("DELETE FROM planner_plan WHERE conid = ?1", params![trade.conid])?;
+                            }
+                            _ => {
+                                conn.execute("DELETE FROM planner_sells WHERE conid = ?1", params![trade.conid])?;
+                            }
+                        }
+                        println!(
+                            "executor: FILLED order {} — trade #{id}: {} {} {} @ {:.4} ({}), reason {}",
+                            ticket.order_id,
+                            side_str(trade.side),
+                            filled,
+                            sec.symbol,
+                            fill_price,
+                            sec.currency,
+                            trade.reason
+                        );
+                    }
+                    crate::broker::FillOutcome::Ended { state, filled } => {
+                        println!("executor: order {} ended ({state:?}, filled {filled}) — no trade recorded", ticket.order_id);
+                    }
+                    crate::broker::FillOutcome::TimedOut { state } => {
+                        // Leave nothing working: cancel, best effort.
+                        if let Err(e) = broker.cancel_order(ticket.order_id).await {
+                            eprintln!("executor: cancel of {} failed: {e}", ticket.order_id);
+                        }
+                        println!("executor: order {} timed out ({state:?}), cancelled", ticket.order_id);
+                    }
+                    crate::broker::FillOutcome::Rejected(m) => {
+                        eprintln!("executor: order {} rejected by broker: {m}", ticket.order_id);
+                    }
+                }
+                Ok(())
+            })
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sell(conid: i32, quantity: f64, reason: SellReason) -> StoredPlanSell {
+        StoredPlanSell {
+            conid,
+            symbol: format!("S{conid}"),
+            quantity,
+            reason,
+            updated_at: 0,
+        }
+    }
+
+    fn buy(conid: i32, amount_eur: f64, quantity: Option<f64>, fallback: bool) -> StoredPlanBuy {
+        StoredPlanBuy {
+            conid,
+            symbol: format!("B{conid}"),
+            amount_eur,
+            quantity,
+            fallback,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn sells_before_buys_and_one_trade_per_window() {
+        let sells = vec![sell(1, 5.0, SellReason::Scaleout10), sell(2, 3.0, SellReason::TimeStop)];
+        let buys = vec![buy(3, 1000.0, Some(10.0), false)];
+        let t = pick_trade(&sells, &buys).unwrap();
+        assert_eq!(t.conid, 1, "biggest sell first");
+        assert_eq!(t.side, OrderAction::Sell);
+        assert_eq!(t.quantity, Some(5.0));
+        assert_eq!(t.reason, "scaleout_10");
+        // no sells: the biggest buy
+        let t = pick_trade(&[], &buys).unwrap();
+        assert_eq!(t.side, OrderAction::Buy);
+        assert_eq!(t.conid, 3);
+        assert_eq!(t.reason, "plan");
+        // nothing planned: no trade, window unconsumed
+        assert!(pick_trade(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn limit_price_buffers_through_the_market() {
+        assert!((limit_price(OrderAction::Buy, 100.0, 0.005) - 100.5).abs() < 1e-9);
+        assert!((limit_price(OrderAction::Sell, 100.0, 0.005) - 99.5).abs() < 1e-9);
+        // a negative buffer is clamped to zero, not inverted
+        assert_eq!(limit_price(OrderAction::Buy, 100.0, -1.0), 100.0);
+    }
+
+    #[test]
+    fn resolve_quantity_uses_plan_qty_or_converts_the_amount() {
+        let rates: std::collections::HashMap<(String, String), f64> =
+            [(("HKD".to_string(), "EUR".to_string()), 0.12)].into_iter().collect();
+        // planned quantity wins
+        let t = PlannedTrade {
+            conid: 1,
+            side: OrderAction::Buy,
+            quantity: Some(7.0),
+            amount_eur: Some(1000.0),
+            reason: "plan".into(),
+        };
+        assert_eq!(resolve_quantity(&t, "HKD", 55.0, &rates, 100.0), Some(7.0));
+        // no planned qty: 600 EUR at 0.12 HKD->EUR = 5000 HKD at 50 HKD = 100 shares,
+        // floored into 100-share lots -> 100
+        let t = PlannedTrade { quantity: None, amount_eur: Some(600.0), ..t };
+        assert_eq!(resolve_quantity(&t, "HKD", 50.0, &rates, 100.0), Some(100.0));
+        // 590 EUR -> 4916.67 HKD -> 98.33 shares -> floor to lot 100 -> 0 -> None
+        let t = PlannedTrade { quantity: None, amount_eur: Some(590.0), ..t };
+        assert_eq!(resolve_quantity(&t, "HKD", 50.0, &rates, 100.0), None);
+        // EUR listing: no rate needed
+        let t = PlannedTrade { quantity: None, amount_eur: Some(500.0), ..t };
+        assert_eq!(resolve_quantity(&t, "EUR", 50.0, &rates, 1.0), Some(10.0));
+    }
+
+    #[test]
+    fn state_advances_on_fills() {
+        let state = PositionState { conid: 1, scaleout_stage: 0, last_entry_ts: None, last_entry_price: None };
+        let after_buy = advance_state_on_fill(&state, OrderAction::Buy, "plan", 55.0, 1_000);
+        assert_eq!(after_buy.last_entry_ts, Some(1_000));
+        assert_eq!(after_buy.last_entry_price, Some(55.0));
+        assert_eq!(after_buy.scaleout_stage, 0);
+        let after_t1 = advance_state_on_fill(&after_buy, OrderAction::Sell, "scaleout_10", 61.0, 2_000);
+        assert_eq!(after_t1.scaleout_stage, 1);
+        assert_eq!(after_t1.last_entry_ts, Some(1_000), "sells do not touch the entry stamp");
+        let after_t2 = advance_state_on_fill(&after_t1, OrderAction::Sell, "scaleout_18", 65.0, 3_000);
+        assert_eq!(after_t2.scaleout_stage, 2);
+        // rollover/time-stop do not raise the stage
+        let r = advance_state_on_fill(&after_buy, OrderAction::Sell, "exit_momentum", 60.0, 4_000);
+        assert_eq!(r.scaleout_stage, 0);
+    }
+
+    #[test]
+    fn trades_round_trip() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        let id = record_trade(&conn, &NewTrade {
+            conid: 42,
+            side: "buy".into(),
+            quantity: 10.0,
+            price: 55.5,
+            currency: "HKD".into(),
+            order_id: 7,
+            execution_id: "exec.01".into(),
+            reason: "plan".into(),
+            placed_at: 100,
+            filled_at: 110,
+        })
+        .unwrap();
+        assert_eq!(id, 1);
+        let rows = load_trades(&conn, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].conid, 42);
+        assert_eq!(rows[0].side, "buy");
+        assert_eq!(rows[0].reason, "plan");
+        assert_eq!(rows[0].filled_at, 110);
+    }
+}

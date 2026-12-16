@@ -40,7 +40,10 @@
 //! - [`sync`] — the broker picture copied into the database on a heartbeat:
 //!   positions and account totals, so the app never calls the broker to draw.
 //! - [`planner`] — how incoming money approaches the ideal portfolio: gaps,
-//!   the opportunity gate, and the patience fallback.
+//!   the timing blend, the patience fallback, and the exit lifecycle's sells.
+//! - [`executor`] — the only place a plan becomes an order: one trade per
+//!   window, sells before buys, fills confirmed from broker executions, and
+//!   the research/live switch gating the broker seam.
 //! - [`web`] — the web UI: a tiny Axum server exposing the securities table
 //!   (reference data from SQLite, positions and P&L live from the broker) to an
 //!   Alpine.js front end styled with Catppuccin.
@@ -49,6 +52,7 @@ pub mod agent;
 pub mod broker;
 pub mod contrarian;
 pub mod convictions;
+pub mod executor;
 pub mod fire;
 pub mod fx;
 pub mod history;

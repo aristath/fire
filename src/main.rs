@@ -137,12 +137,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The planner: what the incoming money would buy toward the ideal,
     // recomputed daily from the stored picture.
     sched.register(fire::planner::plan_job(db_path.clone()))?;
+    // The executor: one trade per window from the plan, sells before buys,
+    // fills confirmed from the broker — and refused entirely in research mode.
+    sched.register(fire::executor::executor_job(addr.clone(), db_path.clone()))?;
 
     // Bind first so a port clash fails fast instead of dying inside a task.
     let listener = TcpListener::bind(&web_addr).await?;
     println!("fire · web UI at http://{web_addr}");
     println!(
-        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), planner_plan (24h). Ctrl-C to stop."
+        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), planner_plan (24h), executor (24h). Ctrl-C to stop."
     );
     tokio::spawn(web::serve(listener, db_path, addr));
 

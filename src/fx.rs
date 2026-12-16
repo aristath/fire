@@ -35,6 +35,20 @@ pub fn to_eur(
         .map(|rate| value * rate)
 }
 
+/// The inverse of [`to_eur`]: euros into `currency` at the stored rate.
+pub fn from_eur(
+    value_eur: f64,
+    currency: &str,
+    rates: &std::collections::HashMap<(String, String), f64>,
+) -> Option<f64> {
+    if currency == "EUR" {
+        return Some(value_eur);
+    }
+    rates
+        .get(&(currency.to_string(), "EUR".to_string()))
+        .and_then(|rate| (*rate > 0.0).then(|| value_eur / rate))
+}
+
 /// The `fx_rates` schema: one row per currency-pair direction. `rate` is the
 /// number of `quote` units per one `base` unit; `fetched_at` is Unix seconds,
 /// so the table can answer "how stale are these rates?" from one source.
