@@ -35,17 +35,78 @@ CREATE TABLE IF NOT EXISTS securities (
     currency      TEXT    NOT NULL,
     time_zone_id  TEXT    NOT NULL,
     size_increment REAL,
-    suggested_size_increment REAL
+    suggested_size_increment REAL,
+    allow_buy  INTEGER NOT NULL DEFAULT 1,
+    allow_sell INTEGER NOT NULL DEFAULT 1
 );";
 
 /// Databases written before the size-rule columns existed get them once; a
 /// fresh one already carries them above. The abandoned user-step column is
 /// dropped where an earlier build left it behind.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 5] = [
     "ALTER TABLE securities ADD COLUMN size_increment REAL",
     "ALTER TABLE securities ADD COLUMN suggested_size_increment REAL",
     "ALTER TABLE securities DROP COLUMN user_step",
+    "ALTER TABLE securities ADD COLUMN allow_buy INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE securities ADD COLUMN allow_sell INTEGER NOT NULL DEFAULT 1",
 ];
+
+/// The per-security trade switches — Sentinel's allow_buy / allow_sell. A
+/// name with allow_buy off is never bought; with allow_sell off it is never
+/// sold (neither by a lifecycle exit nor as a funding source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SecuritySwitches {
+    pub allow_buy: bool,
+    pub allow_sell: bool,
+}
+
+/// Every security's switches, keyed by conid.
+pub fn load_switches(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i32, SecuritySwitches>> {
+    let mut stmt =
+        conn.prepare("SELECT conid, allow_buy, allow_sell FROM securities")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i32>(0)?,
+            SecuritySwitches {
+                allow_buy: row.get::<_, i64>(1)? != 0,
+                allow_sell: row.get::<_, i64>(2)? != 0,
+            },
+        ))
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Set one or both switches for a conid. Returns `Ok(false)` when fire does
+/// not know the conid — a switch for an unknown security is refused, not
+/// stored against a row that does not exist.
+pub fn set_switches(
+    conn: &Connection,
+    conid: i32,
+    allow_buy: Option<bool>,
+    allow_sell: Option<bool>,
+) -> rusqlite::Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM securities WHERE conid = ?1",
+        params![conid],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    if let Some(v) = allow_buy {
+        conn.execute(
+            "UPDATE securities SET allow_buy = ?2 WHERE conid = ?1",
+            params![conid, v as i64],
+        )?;
+    }
+    if let Some(v) = allow_sell {
+        conn.execute(
+            "UPDATE securities SET allow_sell = ?2 WHERE conid = ?1",
+            params![conid, v as i64],
+        )?;
+    }
+    Ok(true)
+}
 
 /// Create the table where missing and add the later columns where absent.
 pub fn ensure(conn: &Connection) -> rusqlite::Result<()> {
@@ -244,5 +305,56 @@ mod tests {
         let loaded = load_all(&conn).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].long_name, "Fictional Holdings II");
+    }
+}
+
+#[cfg(test)]
+mod switches_tests {
+    use super::*;
+
+    fn conn_with_one_security() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+                category, subcategory, stock_type, exchange, currency, time_zone_id)
+             VALUES (1, 'ACME', 'XX0000000000', 'Acme Corp', 'STK', 'Tech', 'Software', '',
+                'COMMON', 'IBIS', 'EUR', 'MET')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn switches_default_to_allowed() {
+        let conn = conn_with_one_security();
+        let sw = load_switches(&conn).unwrap();
+        assert_eq!(
+            sw.get(&1),
+            Some(&SecuritySwitches { allow_buy: true, allow_sell: true })
+        );
+    }
+
+    #[test]
+    fn switches_round_trip_and_partial_update() {
+        let conn = conn_with_one_security();
+        assert!(set_switches(&conn, 1, Some(false), None).unwrap());
+        let sw = load_switches(&conn).unwrap();
+        assert!(!sw.get(&1).unwrap().allow_buy);
+        assert!(sw.get(&1).unwrap().allow_sell, "untouched switch stays");
+        assert!(set_switches(&conn, 1, None, Some(false)).unwrap());
+        let sw = load_switches(&conn).unwrap();
+        assert_eq!(
+            sw.get(&1),
+            Some(&SecuritySwitches { allow_buy: false, allow_sell: false })
+        );
+    }
+
+    #[test]
+    fn unknown_conid_is_refused_not_stored() {
+        let conn = conn_with_one_security();
+        assert!(!set_switches(&conn, 999, Some(false), Some(false)).unwrap());
+        assert!(!load_switches(&conn).unwrap().contains_key(&999));
     }
 }

@@ -22,6 +22,7 @@ use crate::broker::Broker;
 use crate::convictions;
 use crate::opportunities;
 use crate::prices;
+use crate::securities;
 
 /// The name pi registers the server under; tools arrive as `mcp__fire__<tool>`.
 pub const SERVER_NAME: &str = "fire";
@@ -50,6 +51,19 @@ fn tools() -> Value {
                     "currency": { "type": "string", "description": "the listing currency, e.g. EUR" }
                 },
                 "required": ["conid", "price", "currency"]
+            }
+        },
+        {
+            "name": "set_security_switches",
+            "description": "Set the per-security trade switches for a security fire knows: allow_buy false forbids buying it, allow_sell false forbids selling it (lifecycle exits and funding sales included). Refused for unknown conids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conid": { "type": "integer", "description": "fire's stable contract id for the security" },
+                    "allow_buy": { "type": "boolean", "description": "allow buy orders for this security" },
+                    "allow_sell": { "type": "boolean", "description": "allow sell orders for this security" }
+                },
+                "required": ["conid"]
             }
         },
         {
@@ -162,6 +176,7 @@ pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
             Err(e) => (e, true),
         },
         "put_price" => put_price(args, db_path),
+        "set_security_switches" => set_security_switches(args, db_path),
         "save_opportunity_score" => save_opportunity_score(args, db_path),
         "get_opportunities" => get_opportunities(db_path),
         "save_conviction" => save_conviction(args, db_path),
@@ -193,6 +208,42 @@ fn put_price(args: &Value, db_path: &Path) -> (String, bool) {
             format!("stored price {price} {currency} for conid {conid} at {ts}"),
             false,
         ),
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+/// Set one or both trade switches for a known conid; the planner reads them
+/// on its next cycle.
+fn set_security_switches(args: &Value, db_path: &Path) -> (String, bool) {
+    let conid = match args.get("conid").and_then(Value::as_i64) {
+        Some(c) => c as i32,
+        None => return ("set_security_switches needs an integer conid".into(), true),
+    };
+    let allow_buy = args.get("allow_buy").and_then(Value::as_bool);
+    let allow_sell = args.get("allow_sell").and_then(Value::as_bool);
+    if allow_buy.is_none() && allow_sell.is_none() {
+        return ("set_security_switches needs allow_buy and/or allow_sell".into(), true);
+    }
+    // A present-but-wrong-typed field is a refusal, not a silent skip.
+    for (k, v) in [("allow_buy", allow_buy), ("allow_sell", allow_sell)] {
+        if args.get(k).is_some() && v.is_none() {
+            return (format!("set_security_switches: {k} must be a boolean"), true);
+        }
+    }
+    let conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
+    match securities::set_switches(&conn, conid, allow_buy, allow_sell) {
+        Ok(true) => (
+            format!(
+                "switches for conid {conid}: allow_buy={}, allow_sell={}",
+                allow_buy.map(|v| v.to_string()).unwrap_or_else(|| "unchanged".into()),
+                allow_sell.map(|v| v.to_string()).unwrap_or_else(|| "unchanged".into())
+            ),
+            false,
+        ),
+        Ok(false) => (format!("unknown conid {conid}: not in the securities table"), true),
         Err(e) => (e.to_string(), true),
     }
 }
@@ -363,6 +414,7 @@ fn open(db_path: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("could not prepare opportunities table: {e}"))?;
     convictions::ensure_schema(&conn)
         .map_err(|e| format!("could not prepare convictions table: {e}"))?;
+    securities::ensure(&conn).map_err(|e| format!("could not prepare securities table: {e}"))?;
     Ok(conn)
 }
 
@@ -485,6 +537,7 @@ mod tests {
             vec![
                 "get_fire_securities",
                 "put_price",
+                "set_security_switches",
                 "call_pipeline",
                 "save_opportunity_score",
                 "get_opportunities",

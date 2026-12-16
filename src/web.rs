@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::Html;
-use axum::routing::get;
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,9 @@ struct UiRow {
     opportunity_score: Option<f64>,
     /// The step fire trades this name in right now.
     step: f64,
+    /// The per-security trade switches (Sentinel's allow_buy / allow_sell).
+    allow_buy: bool,
+    allow_sell: bool,
     /// When the judgment was learned (unix seconds); null with the score.
     opportunity_as_of: Option<i64>,
     /// The judgment's prose why; null with the score.
@@ -137,6 +140,7 @@ pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) 
     let app = Router::new()
         .route("/", get(index))
         .route("/api/securities", get(securities_api))
+        .route("/api/securities/{conid}/switches", put(set_switches_api))
         .route("/api/search", get(search_api))
         .route("/api/watchlist", get(watchlist_api).post(add_to_watchlist))
         .route("/api/fire", get(fire_api).put(set_fire_api))
@@ -206,6 +210,60 @@ fn resolve_price(
         }
         None => (None, None, None),
     }
+}
+
+/// One security's trade switches, as stored.
+#[derive(serde::Serialize)]
+struct SwitchesResponse {
+    conid: i32,
+    allow_buy: bool,
+    allow_sell: bool,
+}
+
+/// Set the per-security trade switches: `{"allow_buy": false}` forbids buys,
+/// `{"allow_sell": false}` forbids sells. Unknown conids are a 404, wrong
+/// types a 422 — never a silent store.
+async fn set_switches_api(
+    State(state): State<AppState>,
+    axum::extract::Path(conid): axum::extract::Path<i32>,
+    Json(req): Json<SwitchesRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    if req.allow_buy.is_none() && req.allow_sell.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "nothing to set: pass allow_buy and/or allow_sell"})),
+        )
+            .into_response();
+    }
+    let conn = match Connection::open(&state.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("web: could not open database for switches: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database unavailable"}))).into_response();
+        }
+    };
+    let known = match securities::set_switches(&conn, conid, req.allow_buy, req.allow_sell) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("web: could not store switches for {conid}: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"}))).into_response();
+        }
+    };
+    if !known {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": format!("unknown conid {conid}")}))).into_response();
+    }
+    let sw = securities::load_switches(&conn)
+        .ok()
+        .and_then(|m| m.get(&conid).copied())
+        .unwrap_or(securities::SecuritySwitches { allow_buy: true, allow_sell: true });
+    (StatusCode::OK, Json(SwitchesResponse { conid, allow_buy: sw.allow_buy, allow_sell: sw.allow_sell })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct SwitchesRequest {
+    allow_buy: Option<bool>,
+    allow_sell: Option<bool>,
 }
 
 async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesResponse> {
@@ -323,6 +381,13 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         opportunity_rows.iter().map(|o| (o.conid, o)).collect();
     let convictions_by_conid: HashMap<i32, &convictions::StoredConviction> =
         conviction_rows.iter().map(|c| (c.conid, c)).collect();
+    // The per-security trade switches, read with their own read-only handle so
+    // the big tuple above stays untouched.
+    let switches_by_conid: HashMap<i32, securities::SecuritySwitches> =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => securities::load_switches(&conn).unwrap_or_default(),
+            Err(_) => HashMap::new(),
+        };
     let rows = reference
         .into_iter()
         .map(|d| {
@@ -367,6 +432,8 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 conviction_as_of: conv.map(|c| c.updated_at),
                 conviction_reasoning: conv.map(|c| c.rationale.clone()),
                 step,
+                allow_buy: switches_by_conid.get(&d.conid).map(|s| s.allow_buy).unwrap_or(true),
+                allow_sell: switches_by_conid.get(&d.conid).map(|s| s.allow_sell).unwrap_or(true),
             }
         })
         .collect();

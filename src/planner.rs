@@ -322,6 +322,10 @@ pub struct Entry {
     /// A live price far above the recent closes is an anomaly, not a dip —
     /// Sentinel's check_trade_blocking blocks the trade.
     pub anomaly_blocked: bool,
+    /// The per-security switches: allow_buy off means no buy recommendation;
+    /// allow_sell off means no lifecycle exit and no funding sale.
+    pub allow_buy: bool,
+    pub allow_sell: bool,
 }
 
 impl Entry {
@@ -548,6 +552,10 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
     let delta = if total > 0.0 { raw_delta / total } else { e.ideal_weight };
     // No significant change needed — and overweight is never a standalone sell.
     if delta.abs() < 0.0001 || raw_delta <= 0.0 {
+        return None;
+    }
+    // The security's own switch: no buys when allow_buy is off.
+    if !e.allow_buy {
         return None;
     }
     let price = e.price_eur.filter(|p| *p > 0.0)?;
@@ -801,8 +809,9 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
         if e.quantity <= 0.0 {
             continue;
         }
-        // Forced exits are an opportunity-sleeve lifecycle.
-        if e.sleeve(p) != Sleeve::Opportunity {
+        // Forced exits are an opportunity-sleeve lifecycle, and the
+        // security's own switch can forbid selling it.
+        if e.sleeve(p) != Sleeve::Opportunity || !e.allow_sell {
             continue;
         }
         let price = match e.price_eur {
@@ -897,6 +906,7 @@ fn funding_sells(
             e.quantity > 0.0
                 && !existing_conids.contains(&e.conid)
                 && e.conviction() <= conviction_cap
+                && e.allow_sell
                 && e.price_eur.map(|pr| pr > 0.0).unwrap_or(false)
         })
         .collect();
@@ -972,7 +982,7 @@ fn deficit_sells(input: &PlanInput, deficit_eur: f64) -> Vec<PlanSell> {
     let mut cands: Vec<&Entry> = input
         .entries
         .iter()
-        .filter(|e| e.quantity > 0.0 && e.price_eur.map(|pr| pr > 0.0).unwrap_or(false))
+        .filter(|e| e.allow_sell && e.quantity > 0.0 && e.price_eur.map(|pr| pr > 0.0).unwrap_or(false))
         .collect();
     cands.sort_by(|a, b| {
         let key = |e: &Entry| (e.timing(p.timing_contrarian_weight), e.current_value_eur);
@@ -1500,6 +1510,7 @@ pub fn plan_job(db_path: String) -> Job {
                         .into_iter()
                         .map(|p| (p.conid, p))
                         .collect();
+                let switches = crate::securities::load_switches(&conn).unwrap_or_default();
 
                 // Every name the plan knows: the goal's names plus the holdings.
                 let mut conids: std::collections::BTreeSet<i32> =
@@ -1582,6 +1593,8 @@ pub fn plan_job(db_path: String) -> Job {
                         }),
                         last_trade: last_trades.get(&conid).copied(),
                         anomaly_blocked,
+                        allow_buy: switches.get(&conid).map(|s| s.allow_buy).unwrap_or(true),
+                        allow_sell: switches.get(&conid).map(|s| s.allow_sell).unwrap_or(true),
                     });
                 }
                 total += cash_eur;
@@ -1677,7 +1690,7 @@ pub fn plan_job(db_path: String) -> Job {
 mod tests {
     use super::*;
 
-    fn entry(conid: i32, value: f64, weight: f64, opp: Option<f64>) -> Entry {
+    pub(super) fn entry(conid: i32, value: f64, weight: f64, opp: Option<f64>) -> Entry {
         Entry {
             conid,
             symbol: format!("S{conid}"),
@@ -1699,10 +1712,12 @@ mod tests {
             },
             last_trade: None,
             anomaly_blocked: false,
+            allow_buy: true,
+            allow_sell: true,
         }
     }
 
-    fn input(entries: Vec<Entry>, cash: f64) -> PlanInput {
+    pub(super) fn input(entries: Vec<Entry>, cash: f64) -> PlanInput {
         PlanInput {
             total_eur: 10_000.0,
             cash_eur: cash,
@@ -2032,5 +2047,48 @@ mod tests {
         assert!((calculate_priority(true, 1000.0, 0.0, 25.0) - 750.0).abs() < 1e-9);
         assert!((calculate_priority(false, 1000.0, 0.0, 25.0) - 1250.0).abs() < 1e-9);
         assert!((calculate_priority(false, 1000.0, 1.0, 25.0) - 750.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use super::tests::{entry, input};
+
+    #[test]
+    fn allow_buy_off_blocks_the_buy() {
+        let mut e = entry(1, 0.0, 0.5, Some(0.9));
+        let mut s = crate::contrarian::neutral_signal();
+        s.dd252 = -0.12;
+        e.signal = Some(s);
+        e.contrarian = Some(0.9);
+        e.allow_buy = false;
+        let mut plan = input(vec![e], 5_000.0);
+        plan.params.min_trade_eur = 0.0;
+        assert!(plan_cycle(&plan).buys.is_empty());
+    }
+
+    #[test]
+    fn allow_sell_off_blocks_exits_and_funding() {
+        // Opportunity sleeve, +10%: the scale-out would fire — unless selling
+        // is switched off.
+        let mut e = entry(1, 1_000.0, 0.1, Some(0.9));
+        e.average_cost_eur = 100.0;
+        e.price_eur = Some(110.0);
+        e.quantity = 10.0;
+        e.allow_sell = false;
+        assert!(plan_cycle(&input(vec![e], 0.0)).sells.is_empty());
+        // And an overweight holding is not sold as a funding source either.
+        let mut buy = entry(2, 0.0, 0.5, Some(0.2));
+        buy.contrarian = Some(0.8);
+        let mut sb = crate::contrarian::neutral_signal();
+        sb.dip_score = 0.5;
+        buy.signal = Some(sb);
+        let mut hold = entry(3, 8_000.0, 0.1, Some(0.1));
+        hold.allow_sell = false;
+        let mut plan = input(vec![buy, hold], 1_000.0);
+        plan.params.min_trade_eur = 0.0;
+        let out = plan_cycle(&plan);
+        assert!(out.sells.is_empty(), "no funding sell when allow_sell is off: {out:?}");
     }
 }

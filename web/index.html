@@ -300,7 +300,7 @@
             <tr>
               <td x-text="b.symbol"></td>
               <td class="num" x-text="money(b.amount_eur)"></td>
-              <td class="num" x-text="b.fallback ? 'fallback' : 'gap'"></td>
+              <td class="num" x-text="b.reason || (b.fallback ? 'fallback' : 'gap')"></td>
             </tr>
           </template>
         </tbody>
@@ -361,6 +361,8 @@
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('opportunity')">Opportunity<span class="arrow" x-text="sort.key === 'opportunity' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('conviction')">Conviction<span class="arrow" x-text="sort.key === 'conviction' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num" title="allow buying this security">Buy</th>
+            <th class="num" title="allow selling this security">Sell</th>
             <th class="num">Step</th>
             <th class="num sortable" @click="sortBy('weight')">Weight<span class="arrow" x-text="sort.key === 'weight' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('diff')">Diff<span class="arrow" x-text="sort.key === 'diff' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
@@ -368,7 +370,7 @@
         </thead>
         <tbody>
           <template x-if="!rows.length && !loading">
-            <tr><td colspan="11" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
+            <tr><td colspan="13" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
           </template>
           <template x-for="r in sortedRows()" :key="r.conid">
             <tr>
@@ -387,6 +389,8 @@
               <td class="num"
                   :title="r.conviction_score != null ? '10-year conviction, as of ' + new Date(r.conviction_as_of * 1000).toLocaleString() + ' — ' + r.conviction_reasoning : 'fire has not rated this security yet'"
                   x-text="score(r.conviction_score)"></td>
+              <td class="num"><input type="checkbox" :checked="r.allow_buy" @change="setSwitch(r, 'allow_buy', $event.target.checked)" title="allow buying this security"></td>
+              <td class="num"><input type="checkbox" :checked="r.allow_sell" @change="setSwitch(r, 'allow_sell', $event.target.checked)" title="allow selling this security"></td>
               <td class="num" x-text="r.step"></td>
               <td class="num" x-text="idealWeight(r.symbol)"></td>
               <td class="num"><span x-show="weightDiff(r) !== null" :class="pnlClass(weightDiff(r))" x-text="weightDiffLabel(r)"></span></td>
@@ -687,6 +691,27 @@
             const r = await fetch("/api/trading-mode");
             if (r.ok) this.tradingMode = (await r.json()).mode;
           } catch (e) { /* the footer keeps the safe default */ }
+        },
+        async setSwitch(row, field, value) {
+          try {
+            const r = await fetch(`/api/securities/${row.conid}/switches`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ [field]: value }),
+            });
+            if (!r.ok) {
+              const err = await r.json().catch(() => ({}));
+              alert(`could not set ${field} for ${row.symbol}: ${err.error || r.status}`);
+              row[field] = !value; // revert the checkbox
+            } else {
+              const body = await r.json();
+              row.allow_buy = body.allow_buy;
+              row.allow_sell = body.allow_sell;
+            }
+          } catch (e) {
+            alert(`could not set ${field} for ${row.symbol}: ${e}`);
+            row[field] = !value;
+          }
         },
         async toggleTradingMode() {
           const next = this.tradingMode === "live" ? "research" : "live";
