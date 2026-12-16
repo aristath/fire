@@ -276,6 +276,8 @@
     <div class="card fire">
       <div class="fire-grid">
         <span x-text="planLabel()"></span>
+        <span class="sep">·</span>
+        <span x-text="nextTradeLabel()"></span>
         <label>Replan every<input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"></label>
         <label>Unit<select x-model="plannerInterval.unit">
           <option value="seconds">seconds</option>
@@ -458,6 +460,10 @@
         plan: [],
         sells: [],
         trades: [],
+        nextTrade: null,
+        budgetNow: null,
+        projectedDeposits: 0,
+        planTotal: 0,
         plannerInterval: { value: 24, unit: "hours", min_trade_value: 300 },
         fire: { deposit: "", expenses: "", inflation: "", return: "" },
         fireView: null,
@@ -608,12 +614,21 @@
           });
         },
         planLabel() {
+          // The plan is a 12-month projection: it includes future deposits,
+          // so the total is NOT money on hand. What is deployable now is
+          // budgetNow; what the executor does next is nextTrade.
           const total = this.plan.reduce((sum, b) => sum + b.amount_eur, 0);
           const buys = this.plan.length
-            ? `deploy ${this.money(total)} across ${this.plan.length} names`
+            ? `deploy ${this.money(total)} across ${this.plan.length} names (incl. ${this.money(this.projectedDeposits)} future deposits)`
             : "no buys this cycle";
           const sells = this.sells.length ? `, ${this.sells.length} sells pending` : "";
-          return `Plan: ${buys}${sells}`;
+          return `Plan: ${buys}${sells} · cash now ${this.money(this.budgetNow)}`;
+        },
+        nextTradeLabel() {
+          const t = this.nextTrade;
+          if (!t) return "Next trade: none planned";
+          const size = t.quantity != null ? `${this.fmt(t.quantity, 4)} units` : this.money(t.amount_eur);
+          return `Next trade (one per window, market): ${t.side.toUpperCase()} ${size} ${t.symbol} — ${t.reason}`;
         },
         syncedLabel() {
           if (!this.syncedAt) return "no broker picture yet";
@@ -822,6 +837,10 @@
             this.plan = planData.buys;
             this.sells = planData.sells;
             this.trades = planData.trades;
+            this.nextTrade = planData.next_trade;
+            this.budgetNow = planData.budget_now_eur;
+            this.projectedDeposits = planData.projected_deposits_eur;
+            this.planTotal = planData.plan_total_eur;
             this.ratesError = data.rates_error;
             this.lastUpdated = new Date().toLocaleTimeString();
           } catch (err) {

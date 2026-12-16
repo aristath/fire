@@ -1028,16 +1028,37 @@ async fn set_sync_api(
     Json(sync_api(State(state)).await.0)
 }
 
+/// What the executor will trade in the next window, if anything — the single
+/// most important row of the plan for "what happens if it goes live".
+#[derive(Serialize)]
+struct NextTrade {
+    conid: i32,
+    symbol: String,
+    side: String,
+    /// Units when known at plan time; the EUR amount otherwise.
+    quantity: Option<f64>,
+    amount_eur: Option<f64>,
+    reason: String,
+}
+
 /// The planner's current plan plus the trades ledger: what the incoming
-/// money would buy, what the exit lifecycle wants to sell, and what fire has
-/// actually traded.
+/// money would buy, what the exit lifecycle wants to sell, what fire has
+/// actually traded — and exactly what the executor would do next.
 #[derive(Serialize)]
 struct PlanResponse {
     buys: Vec<planner::StoredPlanBuy>,
     sells: Vec<planner::StoredPlanSell>,
     trades: Vec<crate::executor::StoredTrade>,
-    /// Cash on hand, in the display currency — the budget the plan spends.
+    /// Cash on hand, in the display currency.
     cash_eur: Option<f64>,
+    /// Cash deployable right now (cash minus the goal's cash hold) — what a
+    /// live executor could actually spend in one window.
+    budget_now_eur: Option<f64>,
+    /// The 12-month deposit projection the plan includes, in EUR.
+    projected_deposits_eur: f64,
+    /// The full plan's total, in EUR — a projection, not money on hand.
+    plan_total_eur: f64,
+    next_trade: Option<NextTrade>,
 }
 
 async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
@@ -1046,15 +1067,61 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
             let buys = planner::load_plan(&conn).unwrap_or_default();
             let sells = planner::load_sells(&conn).unwrap_or_default();
             let trades = crate::executor::load_trades(&conn, 50).unwrap_or_default();
+            let rates = fx::load_rates(&conn).unwrap_or_default();
             let cash = sync::load_account(&conn).unwrap_or_default().and_then(|a| {
-                let rates = fx::load_rates(&conn).unwrap_or_default();
                 to_eur(a.cash, &a.currency, &rates)
             });
-            Json(PlanResponse { buys, sells, trades, cash_eur: cash })
+            let params = ideal::params_from(&conn);
+            let total = ideal::portfolio_total(&conn).unwrap_or(0.0);
+            let hold = params.hold_eur(total);
+            let budget_now_eur = cash.map(|c| (c - hold).max(0.0));
+            let projected_deposits_eur = settings::get(&conn, settings::MONTHLY_DEPOSIT_EUR)
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(crate::fire::DEFAULT_MONTHLY_DEPOSIT_EUR)
+                * planner::HORIZON_MONTHS;
+            let plan_total_eur = buys.iter().map(|b| b.amount_eur).sum();
+            let next_trade = crate::executor::pick_trade(&sells, &buys).map(|t| {
+                let symbol = securities::load_all(&conn)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|d| d.conid == t.conid)
+                    .map(|d| d.symbol)
+                    .unwrap_or_else(|| format!("conid {}", t.conid));
+                NextTrade {
+                    conid: t.conid,
+                    symbol,
+                    side: match t.side {
+                        crate::broker::OrderAction::Buy => "buy".to_string(),
+                        _ => "sell".to_string(),
+                    },
+                    quantity: t.quantity,
+                    amount_eur: t.amount_eur,
+                    reason: t.reason,
+                }
+            });
+            Json(PlanResponse {
+                buys,
+                sells,
+                trades,
+                cash_eur: cash,
+                budget_now_eur,
+                projected_deposits_eur,
+                plan_total_eur,
+                next_trade,
+            })
         }
         Err(e) => {
             eprintln!("web: could not open database for plan: {e}");
-            Json(PlanResponse { buys: Vec::new(), sells: Vec::new(), trades: Vec::new(), cash_eur: None })
+            Json(PlanResponse {
+                buys: Vec::new(),
+                sells: Vec::new(),
+                trades: Vec::new(),
+                cash_eur: None,
+                budget_now_eur: None,
+                projected_deposits_eur: 0.0,
+                plan_total_eur: 0.0,
+                next_trade: None,
+            })
         }
     }
 }
