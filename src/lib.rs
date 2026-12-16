@@ -40,4 +40,5 @@ pub mod watchlist;
 pub mod fire;
 pub mod nav;
 pub mod settings;
+pub mod sync;
 pub mod web;
