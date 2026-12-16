@@ -11,11 +11,11 @@
 //!   refuses with `TradingDisabled` before anything reaches the wire, and this
 //!   job simply keeps the plan and waits for the next window.
 //!
-//! Orders are day limit orders with a small price buffer (a setting), never
-//! market orders — a retirement app does not chase the spread. A fill
-//! advances `position_state` (entry moment/price on buys, scale-out stage on
-//! sells) and removes the traded row from the plan, so the next plan run
-//! re-derives everything from the broker-synced picture.
+//! Orders are **market** orders, day TIF — no limit prices, for buys and
+//! sells alike (owner's decision). A fill advances `position_state` (entry
+//! moment/price on buys, scale-out stage on sells) and removes the traded
+//! row from the plan, so the next plan run re-derives everything from the
+//! broker-synced picture.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,9 +40,6 @@ pub const LAST_RUN: &str = "executor_last_run";
 /// How long to wait for a placed order to fill before cancelling it.
 pub const FILL_TIMEOUT_SECS: &str = "executor_fill_timeout_secs";
 pub const DEFAULT_FILL_TIMEOUT_SECS: i64 = 300;
-/// The limit-price buffer over/under the current price, as a fraction.
-pub const LIMIT_BUFFER_PCT: &str = "executor_limit_buffer_pct";
-pub const DEFAULT_LIMIT_BUFFER_PCT: f64 = 0.005;
 
 /// The `trades` schema: the broker-confirmed ledger of every fill fire made.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -62,22 +59,6 @@ CREATE TABLE IF NOT EXISTS trades (
     filled_at    INTEGER NOT NULL
 );",
     )
-}
-
-/// One ledger row.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct StoredTrade {
-    pub id: i64,
-    pub conid: i32,
-    pub side: String,
-    pub quantity: f64,
-    pub price: f64,
-    pub currency: String,
-    pub order_id: i32,
-    pub execution_id: String,
-    pub reason: String,
-    pub placed_at: i64,
-    pub filled_at: i64,
 }
 
 /// A broker-confirmed fill, ready to record.
@@ -103,30 +84,6 @@ pub fn record_trade(conn: &Connection, t: &NewTrade) -> rusqlite::Result<i64> {
         params![t.conid, t.side, t.quantity, t.price, t.currency, t.order_id, t.execution_id, t.reason, t.placed_at, t.filled_at],
     )?;
     Ok(conn.last_insert_rowid())
-}
-
-/// The ledger, newest first. A plain read — no schema creation.
-pub fn load_trades(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<StoredTrade>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, conid, side, quantity, price, currency, order_id, execution_id, reason, placed_at, filled_at
-         FROM trades ORDER BY id DESC LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(params![limit as i64], |row| {
-        Ok(StoredTrade {
-            id: row.get(0)?,
-            conid: row.get(1)?,
-            side: row.get(2)?,
-            quantity: row.get(3)?,
-            price: row.get(4)?,
-            currency: row.get(5)?,
-            order_id: row.get(6)?,
-            execution_id: row.get(7)?,
-            reason: row.get(8)?,
-            placed_at: row.get(9)?,
-            filled_at: row.get(10)?,
-        })
-    })?;
-    rows.collect()
 }
 
 /// The one planned trade this window executes.
@@ -160,16 +117,6 @@ pub fn pick_trade(sells: &[StoredPlanSell], buys: &[StoredPlanBuy]) -> Option<Pl
         amount_eur: Some(b.amount_eur),
         reason: if b.fallback { "fallback".to_string() } else { "plan".to_string() },
     })
-}
-
-/// The day-limit price for a side: through the current price by the buffer —
-/// up for buys, down for sells.
-pub fn limit_price(side: OrderAction, price: f64, buffer_pct: f64) -> f64 {
-    let buffer = buffer_pct.max(0.0);
-    match side {
-        OrderAction::Buy => price * (1.0 + buffer),
-        _ => price * (1.0 - buffer),
-    }
 }
 
 /// Resolve the order quantity in units: the planned quantity when there is
@@ -300,16 +247,12 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     eprintln!("executor: cannot size conid {} at price {price}, skipped", trade.conid);
                     return Ok(());
                 };
-                let buffer = settings::get(&conn, LIMIT_BUFFER_PCT)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(DEFAULT_LIMIT_BUFFER_PCT);
-                let limit = limit_price(trade.side, price, buffer);
-
+                // Market orders only, buys and sells alike — no limit price.
                 let order = TradeOrder {
                     security: Security { symbol: sec.symbol.clone(), exchange: sec.exchange.clone() },
                     action: trade.side,
                     quantity,
-                    kind: OrderKind::Limit { limit_price: limit },
+                    kind: OrderKind::Market,
                     time_in_force: TimeInForce::Day,
                     outside_regular_hours: false,
                     reference: trade.reason.clone(),
@@ -323,7 +266,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     Ok(t) => t,
                     Err(BrokerError::TradingDisabled) => {
                         println!(
-                            "executor: mode is research — no order sent ({} {} {} @ {limit:.4}); plan kept for the next window",
+                            "executor: mode is research — no order sent ({} {} {} market); plan kept for the next window",
                             side_str(trade.side),
                             quantity,
                             sec.symbol
@@ -339,7 +282,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                 // A trade was attempted: the window is consumed either way.
                 settings::set(&mut conn, LAST_RUN, &now.to_string())?;
                 println!(
-                    "executor: placed order {} ({} {} {} @ limit {limit:.4}, state {:?})",
+                    "executor: placed order {} ({} {} {} market, state {:?})",
                     ticket.order_id,
                     side_str(trade.side),
                     quantity,
@@ -357,7 +300,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                             .last()
                             .map(|e| e.average_price)
                             .or(average_price)
-                            .unwrap_or(limit);
+                            .unwrap_or(price);
                         let exec_id = mine.last().map(|e| e.execution_id.clone()).unwrap_or_default();
                         let id = record_trade(
                             &conn,
@@ -470,14 +413,6 @@ mod tests {
     }
 
     #[test]
-    fn limit_price_buffers_through_the_market() {
-        assert!((limit_price(OrderAction::Buy, 100.0, 0.005) - 100.5).abs() < 1e-9);
-        assert!((limit_price(OrderAction::Sell, 100.0, 0.005) - 99.5).abs() < 1e-9);
-        // a negative buffer is clamped to zero, not inverted
-        assert_eq!(limit_price(OrderAction::Buy, 100.0, -1.0), 100.0);
-    }
-
-    #[test]
     fn resolve_quantity_uses_plan_qty_or_converts_the_amount() {
         let rates: std::collections::HashMap<(String, String), f64> =
             [(("HKD".to_string(), "EUR".to_string()), 0.12)].into_iter().collect();
@@ -537,11 +472,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(id, 1);
-        let rows = load_trades(&conn, 10).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].conid, 42);
-        assert_eq!(rows[0].side, "buy");
-        assert_eq!(rows[0].reason, "plan");
-        assert_eq!(rows[0].filled_at, 110);
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM trades", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let (side, reason, filled_at): (String, String, i64) = conn
+            .query_row("SELECT side, reason, filled_at FROM trades WHERE conid = 42", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((side.as_str(), reason.as_str(), filled_at), ("buy", "plan", 110));
     }
 }

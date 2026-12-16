@@ -67,26 +67,6 @@ pub fn set_trading_mode(
     set(conn, TRADING_MODE, mode.as_str())
 }
 
-/// One stored setting.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Setting {
-    pub key: String,
-    pub value: String,
-}
-
-/// Every stored setting. A plain read — no schema creation — so a read-only
-/// connection against a database without the table degrades to "nothing set".
-pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<Setting>> {
-    let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
-    let rows = stmt.query_map([], |row| {
-        Ok(Setting {
-            key: row.get(0)?,
-            value: row.get(1)?,
-        })
-    })?;
-    rows.collect()
-}
-
 /// One setting's value, or None when unset.
 pub fn get(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row(
@@ -122,8 +102,6 @@ mod tests {
         assert_eq!(get(&conn, MONTHLY_DEPOSIT_EUR).as_deref(), Some("500"));
         set(&mut conn, MONTHLY_DEPOSIT_EUR, "750").unwrap();
         assert_eq!(get(&conn, MONTHLY_DEPOSIT_EUR).as_deref(), Some("750"));
-        let rows = load_all(&conn).unwrap();
-        assert_eq!(rows.len(), 1);
         std::fs::remove_file(path).ok();
     }
 

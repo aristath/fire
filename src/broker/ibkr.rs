@@ -1373,9 +1373,6 @@ mod tests {
             order_state_from(&OrderStatusKind::Unknown("Weird".into())),
             OrderState::Unknown("Weird".into())
         );
-        assert!(OrderState::Filled.is_terminal());
-        assert!(OrderState::Cancelled.is_terminal());
-        assert!(!OrderState::Submitted.is_terminal());
     }
 
     #[test]

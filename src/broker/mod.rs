@@ -409,28 +409,6 @@ pub enum OrderState {
     Unknown(String),
 }
 
-impl OrderState {
-    /// Working states. Note `is_active` and `is_terminal` do not partition
-    /// the variants — `ApiPending` and `Unknown` are neither.
-    pub fn is_active(&self) -> bool {
-        matches!(
-            self,
-            OrderState::PreSubmitted
-                | OrderState::PendingSubmit
-                | OrderState::PendingCancel
-                | OrderState::Submitted
-        )
-    }
-
-    /// Terminal states: the order will not change anymore on its own.
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            OrderState::ApiCancelled | OrderState::Cancelled | OrderState::Filled | OrderState::Inactive
-        )
-    }
-}
-
 /// Acknowledgement of a placed order: its id and last known state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderTicket {

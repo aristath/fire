@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 use crate::broker::{
     Bar, BarSize, Broker, HistoryRequest, HistorySpan, IbkrBroker, PriceSeries, Security,
@@ -70,19 +70,6 @@ CREATE TABLE IF NOT EXISTS contrarian_signals (
     )
 }
 
-/// One stored daily bar, keyed by (conid, day) where day is unix seconds at
-/// midnight UTC.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoredBar {
-    pub conid: i32,
-    pub day: i64,
-    pub open: f64,
-    pub high: f64,
-    pub low: f64,
-    pub close: f64,
-    pub volume: Option<f64>,
-}
-
 /// One stored contrarian signal: the score, the full bundle, its moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSignal {
@@ -132,15 +119,6 @@ pub fn store_signal(
     Ok(())
 }
 
-/// The stored closes for one security, oldest first — the input the
-/// contrarian signal eats.
-pub fn load_closes(conn: &Connection, conid: i32) -> rusqlite::Result<Vec<f64>> {
-    let mut stmt =
-        conn.prepare("SELECT close FROM price_history WHERE conid = ?1 ORDER BY day ASC")?;
-    let rows = stmt.query_map(params![conid], |row| row.get(0))?;
-    rows.collect()
-}
-
 fn signal_from_row(row: &rusqlite::Row) -> rusqlite::Result<StoredSignal> {
     let bundle: String = row.get(2)?;
     let parsed = serde_json::from_str(&bundle).map_err(|e| {
@@ -152,16 +130,6 @@ fn signal_from_row(row: &rusqlite::Row) -> rusqlite::Result<StoredSignal> {
         bundle: parsed,
         computed_at: row.get(3)?,
     })
-}
-
-/// The latest stored signal for one security, bundle parsed back.
-pub fn load_signal(conn: &Connection, conid: i32) -> rusqlite::Result<Option<StoredSignal>> {
-    conn.query_row(
-        "SELECT conid, score, bundle, computed_at FROM contrarian_signals WHERE conid = ?1",
-        params![conid],
-        signal_from_row,
-    )
-    .optional()
 }
 
 /// Every stored signal. A plain read — no schema creation.
@@ -304,8 +272,14 @@ mod tests {
         assert_eq!(upsert_bars(&conn, 424242, &bars).unwrap(), 5);
         // an upsert of the same days updates, not duplicates
         assert_eq!(upsert_bars(&conn, 424242, &bars).unwrap(), 5);
-        let closes = load_closes(&conn, 424242).unwrap();
-        assert_eq!(closes, vec![100.5, 101.5, 102.5, 103.5, 104.5]);
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM price_history WHERE conid = ?1", params![424242], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 5);
+        let last_close: f64 = conn
+            .query_row("SELECT close FROM price_history WHERE conid = ?1 ORDER BY day DESC LIMIT 1", params![424242], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last_close, 104.5);
     }
 
     #[test]
@@ -314,10 +288,10 @@ mod tests {
         ensure_schema(&conn).unwrap();
         let signal = neutral_signal();
         store_signal(&conn, 424242, &signal, 1_700_000_000).unwrap();
-        let loaded = load_signal(&conn, 424242).unwrap().unwrap();
-        assert_eq!(loaded.conid, 424242);
-        assert_eq!(loaded.bundle, signal);
-        assert_eq!(loaded.computed_at, 1_700_000_000);
-        assert!(load_signal(&conn, 999).unwrap().is_none());
+        let all = load_all_signals(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].conid, 424242);
+        assert_eq!(all[0].bundle, signal);
+        assert_eq!(all[0].computed_at, 1_700_000_000);
     }
 }
