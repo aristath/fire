@@ -42,7 +42,15 @@ AGENT = os.environ.get("FIRE_AGENT", "pi")
 # built-ins it needs to look things up. Everything else pi knows about (other
 # MCP servers included) stays connected but undeclared, so a pricing session
 # can only do pricing work.
-SESSION_TOOLS = os.environ.get("FIRE_SESSION_TOOLS", "mcp__fire__*,bash,read")
+SESSION_TOOLS = os.environ.get("FIRE_SESSION_TOOLS", "bash,read")
+
+# The fire-mcp binary a session invokes through bash. One-shot pi sessions
+# never see MCP tools: pi freezes the request's tool list before the
+# background connect finishes, so a single-request session cannot wait for a
+# server. The write contract is therefore the CLI, same door, same validation.
+FIRE_MCP_BIN = os.environ.get("FIRE_MCP") or str(
+    Path(__file__).resolve().parents[1] / "target" / "debug" / "fire-mcp"
+)
 
 
 # The prompt lives here, with the pipeline that uses it: one file, one thing.
@@ -56,9 +64,10 @@ PROMPT = """Find the current market price of this security, in its listing curre
 Prefer the price on its listing venue. Do not convert currencies.
 If no reliable price exists, save nothing.
 
-Save it with the tool mcp__fire__put_price(conid, price, currency):
-the conid and currency exactly as in the definition above, and the price
-you found in the listing currency.
+Save by writing the price as JSON to price.json in your working directory —
+keys: conid and currency exactly as in the definition, price the number you
+found in the listing currency. Then save it in bash:
+{{save_cmd}} put-price < price.json
 """
 
 
@@ -140,12 +149,13 @@ def build_prompt(row: dict) -> str:
         {
             "conid": row.get("conid"),
             "symbol": row.get("symbol"),
+            "name": row.get("long_name"),
             "isin": row.get("isin"),
             "venue": row.get("exchange"),
             "currency": row.get("currency"),
         }
     )
-    return PROMPT.replace("{{security}}", definition)
+    return PROMPT.replace("{{security}}", definition).replace("{{save_cmd}}", FIRE_MCP_BIN)
 
 
 def price_one(row: dict) -> None:

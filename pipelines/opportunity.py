@@ -47,7 +47,15 @@ AGENT = os.environ.get("FIRE_AGENT", "pi")
 # built-ins it needs to look things up. Everything else pi knows about (other
 # MCP servers included) stays connected but undeclared, so a judging session
 # can only do judging work.
-SESSION_TOOLS = os.environ.get("FIRE_SESSION_TOOLS", "mcp__fire__*,bash,read")
+SESSION_TOOLS = os.environ.get("FIRE_SESSION_TOOLS", "bash,read")
+
+# The fire-mcp binary a session invokes through bash. One-shot pi sessions
+# never see MCP tools: pi freezes the request's tool list before the
+# background connect finishes, so a single-request session cannot wait for a
+# server. The write contract is therefore the CLI, same door, same validation.
+FIRE_MCP_BIN = os.environ.get("FIRE_MCP") or str(
+    Path(__file__).resolve().parents[1] / "target" / "debug" / "fire-mcp"
+)
 
 
 # The prompt lives here, with the pipeline that uses it: one file, one thing.
@@ -70,7 +78,7 @@ Score each dimension 0..1 and weigh them into one overall score 0..1:
 
 Above 0.5 leans buy; 0.8+ screaming buy; below 0.3 too high. If no reliable data exists, save nothing.
 
-Save with the tool mcp__fire__save_opportunity_score(conid, score, reasoning, dimensions): conid exactly as in the definition; score the overall number; reasoning one or two sentences; dimensions an object with the six keys, each {"score": 0..1, "reasoning": one sentence}.
+Save by writing the judgment as JSON to judgment.json in your working directory — keys: conid (exactly as in the definition), score (the overall 0..1 number), reasoning (one or two sentences), dimensions (an object with the six keys, each {"score": 0..1, "reasoning": one sentence}). Then save it in bash: {{save_cmd}} save-opportunity < judgment.json
 """
 
 
@@ -151,12 +159,13 @@ def build_prompt(row: dict) -> str:
         {
             "conid": row.get("conid"),
             "symbol": row.get("symbol"),
+            "name": row.get("long_name"),
             "isin": row.get("isin"),
             "venue": row.get("exchange"),
             "currency": row.get("currency"),
         }
     )
-    return PROMPT.replace("{{security}}", definition)
+    return PROMPT.replace("{{security}}", definition).replace("{{save_cmd}}", FIRE_MCP_BIN)
 
 
 def judge_one(row: dict) -> None:
