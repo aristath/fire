@@ -19,6 +19,22 @@ use rusqlite::{params, Connection};
 use crate::broker::{Broker, FxPair, FxRate, IbkrBroker};
 use crate::scheduler::Job;
 
+/// Convert a monetary amount from one currency into the display currency
+/// (EUR) using stored rates. `None` when no rate exists for the pair — a
+/// missing rate must show as a dash, never as a wrong number.
+pub fn to_eur(
+    value: f64,
+    currency: &str,
+    rates: &std::collections::HashMap<(String, String), f64>,
+) -> Option<f64> {
+    if currency == "EUR" {
+        return Some(value);
+    }
+    rates
+        .get(&(currency.to_string(), "EUR".to_string()))
+        .map(|rate| value * rate)
+}
+
 /// The `fx_rates` schema: one row per currency-pair direction. `rate` is the
 /// number of `quote` units per one `base` unit; `fetched_at` is Unix seconds,
 /// so the table can answer "how stale are these rates?" from one source.

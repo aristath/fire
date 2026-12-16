@@ -37,4 +37,5 @@ pub mod prices;
 pub mod scheduler;
 pub mod securities;
 pub mod watchlist;
+pub mod nav;
 pub mod web;
