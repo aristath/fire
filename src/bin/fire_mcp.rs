@@ -11,6 +11,10 @@
 //!   store an opportunity judgment; prints the refusal reason and exits
 //!   non-zero when the write did not land.
 //! - `fire-mcp get-opportunities`   print the stored judgments as JSON.
+//! - `fire-mcp save-conviction '<json>'`
+//!   store a 10-year conviction; prints the refusal reason and exits
+//!   non-zero when the write did not land.
+//! - `fire-mcp get-convictions`     print the stored convictions as JSON.
 //! - `fire-mcp call-pipeline <id> [args-json]`
 //!   start a pipeline run detached; prints its log.
 //! - `fire-mcp live-prices`         print the securities the broker can price
@@ -21,7 +25,7 @@
 //! same functions in the `fire` library, so a tool and its CLI twin can never
 //! disagree about what validation means.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use fire::mcp;
 
@@ -42,9 +46,21 @@ fn read_arm(tool: &str) -> ! {
 
 /// One CLI door for the write tools: parse the JSON argument, call, print,
 /// exit by error-ness — a refusal lands as a non-zero exit the script can act
-/// on.
+/// on. With no argument (or `-`), the JSON is read from stdin: a pipeline
+/// session writes its judgment to a file and redirects it in, which keeps
+/// quotes and newlines out of the shell's way.
 fn write_arm(raw: Option<String>, tool: &str, label: &str) -> ! {
-    let raw = raw.unwrap_or_default();
+    let raw = match raw {
+        Some(r) if r != "-" => r,
+        _ => {
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("{label}: could not read stdin: {e}");
+                std::process::exit(2);
+            }
+            buf
+        }
+    };
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
         eprintln!("{label}: argument is not JSON: {e}");
         serde_json::json!({})
@@ -63,6 +79,8 @@ fn main() {
         "put-price" => write_arm(args.next(), "put_price", "put-price"),
         "save-opportunity" => write_arm(args.next(), "save_opportunity_score", "save-opportunity"),
         "get-opportunities" => read_arm("get_opportunities"),
+        "save-conviction" => write_arm(args.next(), "save_conviction", "save-conviction"),
+        "get-convictions" => read_arm("get_convictions"),
         "live-prices" => match fire::mcp::live_prices(std::path::Path::new(&db_path())) {
             Ok(rows) => {
                 println!("{}", serde_json::to_string(&rows).unwrap_or_default());
@@ -86,7 +104,7 @@ fn main() {
             std::process::exit(if is_error { 1 } else { 0 });
         }
         other => {
-            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | save-opportunity | get-opportunities | call-pipeline | live-prices");
+            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | save-opportunity | get-opportunities | save-conviction | get-convictions | call-pipeline | live-prices");
             std::process::exit(2);
         }
     }

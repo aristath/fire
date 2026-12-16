@@ -19,6 +19,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use crate::broker::Broker;
+use crate::convictions;
 use crate::opportunities;
 use crate::prices;
 
@@ -84,6 +85,24 @@ fn tools() -> Value {
             "name": "get_opportunities",
             "description": "Every stored opportunity judgment: conid, score, reasoning, dimensions, and the moment each was learned.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "save_conviction",
+            "description": "Store the 10-year verdict for a security fire knows: is it a good 10-year investment for a retirement portfolio? The score is 0..1 (0.5 neutral; above leans own; below leans avoid), with the prose why. Current pricing and quarterly results are not its subject. Refused (with a reason) for unknown conids, scores outside 0..=1, or empty rationales.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conid": { "type": "integer", "description": "fire's stable contract id for the security" },
+                    "score": { "type": "number", "description": "the 10-year verdict, 0..1" },
+                    "rationale": { "type": "string", "description": "a few sentences of prose: what earns the rating and what would move it" }
+                },
+                "required": ["conid", "score", "rationale"]
+            }
+        },
+        {
+            "name": "get_convictions",
+            "description": "Every stored 10-year conviction: conid, score, rationale, and the moment each was learned.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }
     ])
 }
@@ -145,6 +164,8 @@ pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
         "put_price" => put_price(args, db_path),
         "save_opportunity_score" => save_opportunity_score(args, db_path),
         "get_opportunities" => get_opportunities(db_path),
+        "save_conviction" => save_conviction(args, db_path),
+        "get_convictions" => get_convictions(db_path),
         "call_pipeline" => call_pipeline(args),
         other => (format!("unknown tool: {other}"), true),
     }
@@ -170,6 +191,44 @@ fn put_price(args: &Value, db_path: &Path) -> (String, bool) {
     match prices::store_price(&mut conn, conid, price, currency) {
         Ok(ts) => (
             format!("stored price {price} {currency} for conid {conid} at {ts}"),
+            false,
+        ),
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+fn get_convictions(db_path: &Path) -> (String, bool) {
+    match open(db_path) {
+        Ok(conn) => match convictions::load_convictions(&conn) {
+            Ok(rows) => (serde_json::to_string(&rows).unwrap_or_default(), false),
+            Err(e) => (format!("could not read convictions: {e}"), true),
+        },
+        Err(e) => (e, true),
+    }
+}
+
+/// Store one 10-year conviction; the same validation the pipeline's write
+/// door enforces, surfaced to the calling agent as a refusal it can act on.
+fn save_conviction(args: &Value, db_path: &Path) -> (String, bool) {
+    let conid = match args.get("conid").and_then(Value::as_i64) {
+        Some(c) => c as i32,
+        None => return ("save_conviction needs an integer conid".into(), true),
+    };
+    let score = match args.get("score").and_then(Value::as_f64) {
+        Some(s) => s,
+        None => return ("save_conviction needs a numeric score".into(), true),
+    };
+    let rationale = match args.get("rationale").and_then(Value::as_str) {
+        Some(r) => r,
+        None => return ("save_conviction needs a rationale string".into(), true),
+    };
+    let mut conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
+    match convictions::store_conviction(&mut conn, conid, score, rationale) {
+        Ok(ts) => (
+            format!("stored conviction {score} for conid {conid} at {ts}"),
             false,
         ),
         Err(e) => (e.to_string(), true),
@@ -302,6 +361,8 @@ fn open(db_path: &Path) -> Result<Connection, String> {
     prices::ensure_schema(&conn).map_err(|e| format!("could not prepare prices table: {e}"))?;
     opportunities::ensure_schema(&conn)
         .map_err(|e| format!("could not prepare opportunities table: {e}"))?;
+    convictions::ensure_schema(&conn)
+        .map_err(|e| format!("could not prepare convictions table: {e}"))?;
     Ok(conn)
 }
 
@@ -424,7 +485,9 @@ mod tests {
                 "put_price",
                 "call_pipeline",
                 "save_opportunity_score",
-                "get_opportunities"
+                "get_opportunities",
+                "save_conviction",
+                "get_convictions"
             ]
         );
     }
@@ -539,6 +602,61 @@ mod tests {
             serde_json::from_str(&call("get_opportunities", &json!({}), &path).0).unwrap();
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["score"], json!(0.65));
+    }
+
+    #[test]
+    fn save_conviction_tool_round_trips_and_refuses() {
+        let (_db, path) = fictional_db("save_conviction");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::upsert(
+            &mut conn,
+            &[crate::broker::SecurityDetails {
+                conid: 424242,
+                symbol: "FAKE".into(),
+                isin: "TESTNOTREAL".into(),
+                cusip: None,
+                long_name: "Fictional Holdings".into(),
+                security_type: "STK".into(),
+                industry: "Test".into(),
+                category: "Test".into(),
+                subcategory: "Test".into(),
+                stock_type: "Common".into(),
+                exchange: "TEST".into(),
+                currency: "EUR".into(),
+                time_zone_id: "Europe/Test".into(),
+                size_increment: None,
+                suggested_size_increment: None,
+                }],
+        )
+        .unwrap();
+
+        let ok = call(
+            "save_conviction",
+            &json!({"conid": 424242, "score": 0.75, "rationale": "structural tailwind"}),
+            &path,
+        );
+        assert!(!ok.1, "{}", ok.0);
+
+        let hot = call(
+            "save_conviction",
+            &json!({"conid": 424242, "score": 1.4, "rationale": "why"}),
+            &path,
+        );
+        assert!(hot.1);
+        assert!(hot.0.contains("not a score"), "{}", hot.0);
+
+        let empty = call(
+            "save_conviction",
+            &json!({"conid": 424242, "score": 0.5, "rationale": "  "}),
+            &path,
+        );
+        assert!(empty.1);
+
+        let rows: Value =
+            serde_json::from_str(&call("get_convictions", &json!({}), &path).0).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["score"], json!(0.75));
     }
 
     #[test]
