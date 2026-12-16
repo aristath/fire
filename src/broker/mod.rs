@@ -484,8 +484,11 @@ pub struct Execution {
     pub side: OrderAction,
     pub quantity: f64,
     pub price: f64,
-    /// When the fill happened, when the broker's time rendering is UTC.
+    /// When the fill happened, when the broker's time rendering resolves
+    /// to an instant (the gateway's zone-named renderings do not always).
     pub time: Option<time::OffsetDateTime>,
+    /// The broker's raw time text, always — the ledger never loses it.
+    pub time_raw: String,
     pub account: String,
     pub exchange: String,
     pub cumulative_quantity: f64,

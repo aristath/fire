@@ -515,7 +515,10 @@ fn execution_from(data: &ExecutionData) -> Execution {
         },
         quantity: e.shares,
         price: e.price,
-        time: e.time_utc(),
+        // time_parsed reads every rendering the gateway can produce (UTC and
+        // zone-named); utc() keeps only the ones that resolve to an instant.
+        time: e.time_parsed().and_then(|t| t.utc()),
+        time_raw: e.time.clone(),
         account: e.account.clone(),
         exchange: e.exchange.clone(),
         cumulative_quantity: e.cumulative_quantity,
