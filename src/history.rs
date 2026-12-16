@@ -141,25 +141,36 @@ pub fn load_closes(conn: &Connection, conid: i32) -> rusqlite::Result<Vec<f64>> 
     rows.collect()
 }
 
+fn signal_from_row(row: &rusqlite::Row) -> rusqlite::Result<StoredSignal> {
+    let bundle: String = row.get(2)?;
+    let parsed = serde_json::from_str(&bundle).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.to_string().into())
+    })?;
+    Ok(StoredSignal {
+        conid: row.get(0)?,
+        score: row.get(1)?,
+        bundle: parsed,
+        computed_at: row.get(3)?,
+    })
+}
+
 /// The latest stored signal for one security, bundle parsed back.
 pub fn load_signal(conn: &Connection, conid: i32) -> rusqlite::Result<Option<StoredSignal>> {
     conn.query_row(
         "SELECT conid, score, bundle, computed_at FROM contrarian_signals WHERE conid = ?1",
         params![conid],
-        |row| {
-            let bundle: String = row.get(2)?;
-            let parsed = serde_json::from_str(&bundle).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.to_string().into())
-            })?;
-            Ok(StoredSignal {
-                conid: row.get(0)?,
-                score: row.get(1)?,
-                bundle: parsed,
-                computed_at: row.get(3)?,
-            })
-        },
+        signal_from_row,
     )
     .optional()
+}
+
+/// Every stored signal. A plain read — no schema creation.
+pub fn load_all_signals(conn: &Connection) -> rusqlite::Result<Vec<StoredSignal>> {
+    let mut stmt = conn.prepare(
+        "SELECT conid, score, bundle, computed_at FROM contrarian_signals ORDER BY conid",
+    )?;
+    let rows = stmt.query_map([], signal_from_row)?;
+    rows.collect()
 }
 
 /// The newest computed_at across all signals — the sync's last-run stamp.

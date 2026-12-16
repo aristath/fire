@@ -72,6 +72,18 @@ CREATE TABLE IF NOT EXISTS planner_plan (
     fallback    INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
     quantity    REAL
+);
+CREATE TABLE IF NOT EXISTS planner_sells (
+    conid       INTEGER PRIMARY KEY,
+    quantity    REAL    NOT NULL,
+    reason      TEXT    NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS position_state (
+    conid            INTEGER PRIMARY KEY,
+    scaleout_stage   INTEGER NOT NULL DEFAULT 0,
+    last_entry_ts    INTEGER,
+    last_entry_price REAL
 );",
     )?;
     // Databases written before the quantity column existed get it once.
@@ -90,19 +102,51 @@ pub const FALLBACK_DAYS: &str = "planner_fallback_days";
 /// When the stuck stretch began, in unix seconds; cleared when a buy clears.
 pub const STUCK_SINCE: &str = "planner_stuck_since";
 
+/// The share of the timing score that comes from the deterministic contrarian
+/// signal (the rest comes from the agent-judged opportunity). 0.5 is an equal
+/// mix; 0 is opportunity only; 1 is contrarian only. Sentinel's priority blend
+/// used a contrarian weight of 25%.
+pub const TIMING_CONTRARIAN_WEIGHT: &str = "planner_timing_contrarian_weight";
+pub const DEFAULT_TIMING_CONTRARIAN_WEIGHT: f64 = 0.5;
+
+/// Days without progress after entry at which a holding is sold anyway
+/// (Sentinel's time-stop rotation). Default 90.
+pub const TIME_STOP_DAYS: &str = "planner_time_stop_days";
+pub const DEFAULT_TIME_STOP_DAYS: i64 = 90;
+
 /// One name the planner knows about: what it is worth now, what the goal
-/// wants it to be, and whether the opportunity says buy now.
+/// wants it to be, and the two timing scores — the agent-judged opportunity
+/// and the deterministic contrarian signal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanEntry {
     pub conid: i32,
     pub current_value_eur: f64,
     pub ideal_weight: f64,
     pub opportunity: Option<f64>,
+    /// The deterministic contrarian opp_score, when history was synced.
+    pub contrarian: Option<f64>,
     /// The name's price in the display currency, when fire knows one.
     pub price_eur: Option<f64>,
     /// The exchange's hard order-size increment: quantities are multiples of
     /// it, whatever the ladder picks.
     pub hard_increment: f64,
+}
+
+/// The timing score that orders buys: the opportunity and contrarian scores
+/// blended by the configured weight. When only one is known it stands alone;
+/// when neither is, the score is -1 so the name sorts after every real one.
+pub fn effective_timing(
+    opportunity: Option<f64>,
+    contrarian: Option<f64>,
+    contrarian_weight: f64,
+) -> f64 {
+    let w = contrarian_weight.clamp(0.0, 1.0);
+    match (opportunity, contrarian) {
+        (Some(o), Some(c)) => (1.0 - w) * o + w * c,
+        (Some(o), None) => o,
+        (None, Some(c)) => c,
+        (None, None) => -1.0,
+    }
 }
 
 /// One recommended buy: how much of the budget it takes.
@@ -135,6 +179,8 @@ pub struct PlanInput {
     pub projected_deposits_eur: f64,
     /// Whether the patience stretch has passed with nothing eligible.
     pub fallback_due: bool,
+    /// The contrarian share of the timing blend (0..1).
+    pub timing_contrarian_weight: f64,
     pub entries: Vec<PlanEntry>,
 }
 
@@ -148,10 +194,10 @@ pub struct PlanInput {
 /// Each loop the biggest squared-error improvement wins: among the names
 /// whose gap the money can cover at least to the minimum trade, the
 /// increment that closes the most of its gap squared wins and is taken;
-/// the loop repeats until nothing fits. Opportunity never gates a buy —
-/// the conviction gate lives in the weights — it only orders the ties the
-/// improvement leaves, which the sort before the loop keeps as the plan's
-/// reading order.
+/// the loop repeats until nothing fits. Timing never gates a buy —
+/// the conviction gate lives in the weights — the blended
+/// opportunity × contrarian score only orders the ties the improvement
+/// leaves, which the sort before the loop keeps as the plan's reading order.
 pub fn plan_buys(input: &PlanInput) -> Vec<PlanBuy> {
     let terminal = input.total_eur + input.projected_deposits_eur;
     let budget =
@@ -165,13 +211,19 @@ pub fn plan_buys(input: &PlanInput) -> Vec<PlanBuy> {
         .filter(|e| e.ideal_weight > 0.0)
         .filter_map(|e| {
             let gap = e.ideal_weight * terminal - e.current_value_eur;
-            (gap > 0.0).then(|| (e.conid, gap, e.opportunity.unwrap_or(-1.0)))
+            (gap > 0.0).then(|| {
+                (
+                    e.conid,
+                    gap,
+                    effective_timing(e.opportunity, e.contrarian, input.timing_contrarian_weight),
+                )
+            })
         })
         .collect();
     if gaps.is_empty() {
         return Vec::new();
     }
-    // Opportunity, then gap size: the reading order the improvement loop
+    // Timing score, then gap size: the reading order the improvement loop
     // breaks ties in.
     gaps.sort_by(|a, b| {
         b.2.partial_cmp(&a.2)
@@ -204,7 +256,7 @@ pub fn plan_buys(input: &PlanInput) -> Vec<PlanBuy> {
                 continue;
             }
             let improvement = gap * gap - (gap - amount) * (gap - amount);
-            if improvement > 1e-9 && best.map_or(true, |(b, _, _)| improvement > b) {
+            if improvement > 1e-9 && best.is_none_or(|(b, _, _)| improvement > b) {
                 best = Some((improvement, *conid, amount));
             }
         }
@@ -276,6 +328,145 @@ fn sized(entry: &PlanEntry, amount: f64) -> (f64, Option<f64>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The exit lifecycle — Sentinel's forced-opportunity exits, ported
+// ---------------------------------------------------------------------------
+
+/// Per-position lifecycle state the exits read and the executor advances:
+/// how many scale-out tranches have fired, and the last entry's moment/price.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionState {
+    pub conid: i32,
+    pub scaleout_stage: i64,
+    pub last_entry_ts: Option<i64>,
+    pub last_entry_price: Option<f64>,
+}
+
+/// Why a sell is recommended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SellReason {
+    /// +10% from entry, first scale-out tranche (30% of the holding).
+    Scaleout10,
+    /// +18% from entry, second tranche.
+    Scaleout18,
+    /// Gained since entry but short momentum rolled under the longer one —
+    /// exit the rest.
+    MomentumRollover,
+    /// Held past the time-stop with no progress — sell the rest.
+    TimeStop,
+}
+
+impl SellReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SellReason::Scaleout10 => "scaleout_10",
+            SellReason::Scaleout18 => "scaleout_18",
+            SellReason::MomentumRollover => "exit_momentum",
+            SellReason::TimeStop => "time_stop_rotation",
+        }
+    }
+
+    /// Parse a stored reason; unknown text is not a reason — refuse it.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "scaleout_10" => Some(SellReason::Scaleout10),
+            "scaleout_18" => Some(SellReason::Scaleout18),
+            "exit_momentum" => Some(SellReason::MomentumRollover),
+            "time_stop_rotation" => Some(SellReason::TimeStop),
+            _ => None,
+        }
+    }
+}
+
+/// One recommended sell.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PlanSell {
+    pub conid: i32,
+    pub quantity: f64,
+    pub reason: SellReason,
+}
+
+/// Everything the exit rules need to know about one holding.
+#[derive(Debug, Clone)]
+pub struct ExitEntry {
+    pub conid: i32,
+    /// Current holding, in units.
+    pub quantity: f64,
+    /// Average cost per unit, in the listing currency.
+    pub average_cost: f64,
+    /// Current price per unit, in the listing currency (gain needs no FX).
+    pub price: f64,
+    /// The exchange's hard order-size increment (the lot), when known.
+    pub hard_increment: f64,
+    /// The deterministic signal, when history was synced — the momentum
+    /// rollover rule reads it.
+    pub signal: Option<crate::contrarian::ContrarianSignal>,
+    pub state: PositionState,
+    /// Unix seconds now, for the time-stop age.
+    pub now: i64,
+    pub time_stop_days: i64,
+}
+
+/// The forced-opportunity exits, ported from Sentinel's
+/// `get_forced_opportunity_exit`: first match wins, in this order — scale-out
+/// T1 (+10%), scale-out T2 (+18%), momentum rollover after a recovery, time-stop.
+/// Scale-outs sell 30% of the holding (floored to whole lots, at least one
+/// lot); rollover and time-stop sell everything (floored to whole lots).
+pub fn plan_sells(entries: &[ExitEntry]) -> Vec<PlanSell> {
+    let mut out = Vec::new();
+    for e in entries {
+        if e.quantity <= 0.0 {
+            continue;
+        }
+        let entry_price = [e.average_cost, e.state.last_entry_price.unwrap_or(0.0), e.price]
+            .into_iter()
+            .find(|p| *p > 0.0)
+            .unwrap_or(0.0);
+        if entry_price <= 0.0 || e.price <= 0.0 {
+            continue;
+        }
+        let gain = e.price / entry_price - 1.0;
+        let lot = if e.hard_increment > 0.0 { e.hard_increment } else { 1.0 };
+        let tranche = |q: f64| ((q * 0.30 / lot).floor() * lot).max(lot);
+        let all = |q: f64| (q / lot).floor() * lot;
+        let stage = e.state.scaleout_stage;
+
+        if stage < 1 && gain >= 0.10 {
+            let q = tranche(e.quantity);
+            if q > 0.0 {
+                out.push(PlanSell { conid: e.conid, quantity: q, reason: SellReason::Scaleout10 });
+            }
+            continue;
+        }
+        if stage < 2 && gain >= 0.18 {
+            let q = tranche(e.quantity);
+            if q > 0.0 {
+                out.push(PlanSell { conid: e.conid, quantity: q, reason: SellReason::Scaleout18 });
+            }
+            continue;
+        }
+        if let Some(sig) = &e.signal {
+            if stage >= 1 && gain > 0.0 && sig.mom20 < sig.mom60 {
+                let q = all(e.quantity);
+                if q > 0.0 {
+                    out.push(PlanSell { conid: e.conid, quantity: q, reason: SellReason::MomentumRollover });
+                }
+                continue;
+            }
+        }
+        if let Some(ts) = e.state.last_entry_ts {
+            if (e.now - ts) / 86_400 >= e.time_stop_days && gain < 0.10 {
+                let q = all(e.quantity);
+                if q > 0.0 {
+                    out.push(PlanSell { conid: e.conid, quantity: q, reason: SellReason::TimeStop });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// One stored plan row, for the UI.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StoredPlanBuy {
@@ -306,6 +497,78 @@ pub fn load_plan(conn: &Connection) -> rusqlite::Result<Vec<StoredPlanBuy>> {
         })
     })?;
     rows.collect()
+}
+
+/// One stored sell row, for the UI.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StoredPlanSell {
+    pub conid: i32,
+    pub symbol: String,
+    pub quantity: f64,
+    pub reason: SellReason,
+    pub updated_at: i64,
+}
+
+/// The stored sells, joined to symbols. A plain read — no schema creation.
+pub fn load_sells(conn: &Connection) -> rusqlite::Result<Vec<StoredPlanSell>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.conid, s.symbol, p.quantity, p.reason, p.updated_at
+         FROM planner_sells p JOIN securities s ON s.conid = p.conid
+         ORDER BY p.quantity DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let reason: String = row.get(3)?;
+        let reason = SellReason::parse(&reason).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                format!("unknown sell reason {reason:?}").into(),
+            )
+        })?;
+        Ok(StoredPlanSell {
+            conid: row.get(0)?,
+            symbol: row.get(1)?,
+            quantity: row.get(2)?,
+            reason,
+            updated_at: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Every stored position state.
+pub fn load_position_states(conn: &Connection) -> rusqlite::Result<Vec<PositionState>> {
+    let mut stmt =
+        conn.prepare("SELECT conid, scaleout_stage, last_entry_ts, last_entry_price FROM position_state")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PositionState {
+            conid: row.get(0)?,
+            scaleout_stage: row.get(1)?,
+            last_entry_ts: row.get(2)?,
+            last_entry_price: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Upsert one position's lifecycle state (the executor advances it when a
+/// trade fills).
+pub fn upsert_position_state(conn: &Connection, state: &PositionState) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO position_state (conid, scaleout_stage, last_entry_ts, last_entry_price)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(conid) DO UPDATE SET
+            scaleout_stage=excluded.scaleout_stage,
+            last_entry_ts=excluded.last_entry_ts,
+            last_entry_price=excluded.last_entry_price",
+        params![
+            state.conid,
+            state.scaleout_stage,
+            state.last_entry_ts,
+            state.last_entry_price
+        ],
+    )?;
+    Ok(())
 }
 
 /// The planner job: gather from the database, compute, store. No broker call
@@ -360,7 +623,20 @@ pub fn plan_job(db_path: String) -> Job {
                         .into_iter()
                         .map(|o| (o.conid, o.score))
                         .collect();
+                let contrarian: std::collections::HashMap<i32, f64> =
+                    crate::history::load_all_signals(&conn)?
+                        .into_iter()
+                        .map(|s| (s.conid, s.bundle.opp_score))
+                        .collect();
+                let signals: std::collections::HashMap<i32, crate::contrarian::ContrarianSignal> =
+                    crate::history::load_all_signals(&conn)?
+                        .into_iter()
+                        .map(|s| (s.conid, s.bundle))
+                        .collect();
+                let states: std::collections::HashMap<i32, PositionState> =
+                    load_position_states(&conn)?.into_iter().map(|s| (s.conid, s)).collect();
                 let mut entries = Vec::new();
+                let mut exit_entries = Vec::new();
                 let mut total = 0.0;
                 for p in &positions {
                     let value = match crate::fx::to_eur(p.market_value, &p.currency, &rates) {
@@ -373,16 +649,39 @@ pub fn plan_job(db_path: String) -> Job {
                         .find(|c| c.conid == p.conid)
                         .and_then(|c| c.ideal_weight)
                         .unwrap_or(0.0);
+                    let hard_increment = sec_by_conid
+                        .get(&p.conid)
+                        .and_then(|d| d.size_increment)
+                        .unwrap_or(0.0001);
                     entries.push(PlanEntry {
                         conid: p.conid,
                         current_value_eur: value,
                         ideal_weight: weight,
                         opportunity: opportunities.get(&p.conid).copied(),
+                        contrarian: contrarian.get(&p.conid).copied(),
                         price_eur: crate::fx::to_eur(p.market_price, &p.currency, &rates),
-                        hard_increment: sec_by_conid
+                        hard_increment,
+                    });
+                    exit_entries.push(ExitEntry {
+                        conid: p.conid,
+                        quantity: p.quantity,
+                        average_cost: p.average_cost,
+                        price: p.market_price,
+                        hard_increment,
+                        signal: signals.get(&p.conid).cloned(),
+                        state: states
                             .get(&p.conid)
-                            .and_then(|d| d.size_increment)
-                            .unwrap_or(0.0001),
+                            .cloned()
+                            .unwrap_or(PositionState {
+                                conid: p.conid,
+                                scaleout_stage: 0,
+                                last_entry_ts: None,
+                                last_entry_price: None,
+                            }),
+                        now,
+                        time_stop_days: settings::get(&conn, TIME_STOP_DAYS)
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .unwrap_or(DEFAULT_TIME_STOP_DAYS),
                     });
                 }
                 total += cash_eur;
@@ -411,9 +710,13 @@ pub fn plan_job(db_path: String) -> Job {
                     fallback_due: stuck
                         .map(|t| now - t >= fallback_days * 86400)
                         .unwrap_or(false),
+                    timing_contrarian_weight: settings::get(&conn, TIMING_CONTRARIAN_WEIGHT)
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(DEFAULT_TIMING_CONTRARIAN_WEIGHT),
                     entries: entries.clone(),
                 };
                 let buys = plan_buys(&input);
+                let sells = plan_sells(&exit_entries);
                 let has_eligible = buys.iter().any(|b| !b.fallback);
                 // The clock only means something when there was money to
                 // deploy and nothing was eligible; with no budget there is
@@ -438,11 +741,20 @@ pub fn plan_job(db_path: String) -> Job {
                         params![buy.conid, buy.amount_eur, buy.fallback as i64, now, buy.quantity],
                     )?;
                 }
+                tx.execute("DELETE FROM planner_sells", [])?;
+                for sell in &sells {
+                    tx.execute(
+                        "INSERT INTO planner_sells (conid, quantity, reason, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![sell.conid, sell.quantity, sell.reason.as_str(), now],
+                    )?;
+                }
                 tx.commit()?;
                 settings::set(&mut conn, LAST_RUN, &now.to_string())?;
                 println!(
-                    "planner_plan: {} buys for {cash_eur:.2} EUR cash",
-                    buys.len()
+                    "planner_plan: {} buys, {} sells for {cash_eur:.2} EUR cash",
+                    buys.len(),
+                    sells.len()
                 );
                 Ok(())
             })
@@ -460,6 +772,7 @@ mod tests {
             current_value_eur: value,
             ideal_weight: weight,
             opportunity: opp,
+            contrarian: None,
             price_eur: None,
             hard_increment: 0.0001,
         }
@@ -473,6 +786,7 @@ mod tests {
             min_trade_eur: 0.0,
             projected_deposits_eur: 0.0,
             fallback_due: false,
+            timing_contrarian_weight: DEFAULT_TIMING_CONTRARIAN_WEIGHT,
             entries,
         }
     }
@@ -566,8 +880,22 @@ mod step_tests {
             current_value_eur: value,
             ideal_weight: weight,
             opportunity: opp,
+            contrarian: None,
             price_eur: None,
             hard_increment: 0.0001,
+        }
+    }
+
+    fn input(entries: Vec<PlanEntry>, cash: f64) -> PlanInput {
+        PlanInput {
+            total_eur: 10_000.0,
+            cash_eur: cash,
+            cash_hold_eur: 0.0,
+            min_trade_eur: 0.0,
+            projected_deposits_eur: 0.0,
+            fallback_due: false,
+            timing_contrarian_weight: DEFAULT_TIMING_CONTRARIAN_WEIGHT,
+            entries,
         }
     }
 
@@ -583,6 +911,7 @@ mod step_tests {
             cash_hold_eur: 0.0,
             min_trade_eur: 0.0,
             projected_deposits_eur: 0.0,
+            timing_contrarian_weight: DEFAULT_TIMING_CONTRARIAN_WEIGHT,
             fallback_due: false,
             entries: vec![e],
         };
@@ -605,6 +934,7 @@ mod step_tests {
             cash_hold_eur: 0.0,
             min_trade_eur: 300.0,
             projected_deposits_eur: 0.0,
+            timing_contrarian_weight: DEFAULT_TIMING_CONTRARIAN_WEIGHT,
             fallback_due: false,
             entries: vec![small, big],
         };
@@ -619,15 +949,7 @@ mod step_tests {
         // money covers once is 0.5, so that is what gets bought.
         let mut e = entry(1, 9_000.0, 1.0, Some(0.9));
         e.price_eur = Some(814.2);
-        let input = PlanInput {
-            total_eur: 10_000.0,
-            cash_eur: 510.45,
-            cash_hold_eur: 0.0,
-            min_trade_eur: 0.0,
-            projected_deposits_eur: 0.0,
-            fallback_due: false,
-            entries: vec![e],
-        };
+        let input = input(vec![e], 510.45);
         let buys = plan_buys(&input);
         assert_eq!(buys[0].quantity, Some(0.5));
         assert!(
@@ -643,15 +965,160 @@ mod step_tests {
         e.price_eur = Some(50.0);
         e.hard_increment = 200.0;
         // Gap 100 EUR is less than one 200-share lot; the money waits.
-        let input = PlanInput {
-            total_eur: 10_000.0,
-            cash_eur: 500.0,
-            cash_hold_eur: 0.0,
-            min_trade_eur: 0.0,
-            projected_deposits_eur: 0.0,
-            fallback_due: false,
-            entries: vec![e],
-        };
+        let input = input(vec![e], 500.0);
         assert!(plan_buys(&input).is_empty());
+    }
+
+    // -- the timing mix -----------------------------------------------------
+
+    #[test]
+    fn effective_timing_blends_and_falls_back() {
+        // equal mix
+        assert!((effective_timing(Some(0.8), Some(0.4), 0.5) - 0.6).abs() < 1e-12);
+        // weight extremes pick one side
+        assert!((effective_timing(Some(0.8), Some(0.4), 0.0) - 0.8).abs() < 1e-12);
+        assert!((effective_timing(Some(0.8), Some(0.4), 1.0) - 0.4).abs() < 1e-12);
+        // weight is clamped into 0..1
+        assert!((effective_timing(Some(0.8), Some(0.4), 7.0) - 0.4).abs() < 1e-12);
+        // one missing: the other stands alone
+        assert!((effective_timing(Some(0.8), None, 0.5) - 0.8).abs() < 1e-12);
+        assert!((effective_timing(None, Some(0.4), 0.5) - 0.4).abs() < 1e-12);
+        // neither: sorts after every real score
+        assert_eq!(effective_timing(None, None, 0.5), -1.0);
+    }
+
+    #[test]
+    fn contrarian_can_outrank_opportunity_in_the_mix() {
+        // Same opportunity, same gap: with weight 1.0 the contrarian score decides.
+        let mut a = entry(1, 0.0, 0.30, Some(0.9));
+        a.contrarian = Some(0.2);
+        let mut b = entry(2, 0.0, 0.30, Some(0.9));
+        b.contrarian = Some(0.9);
+        let mut input = input(vec![a, b], 10_000.0);
+        input.timing_contrarian_weight = 1.0;
+        let buys = plan_buys(&input);
+        assert_eq!(buys[0].conid, 2, "higher contrarian score buys first at weight 1");
+        // and with weight 0 the blend is pure opportunity: tie, gap decides —
+        // both gaps equal, so the first in reading order wins either way.
+        input.timing_contrarian_weight = 0.0;
+        let buys = plan_buys(&input);
+        assert_eq!(buys.len(), 2);
+    }
+
+    // -- the exit lifecycle ---------------------------------------------------
+
+    fn exit_entry(
+        conid: i32,
+        quantity: f64,
+        avg_cost: f64,
+        price: f64,
+        stage: i64,
+        last_entry_ts: Option<i64>,
+        signal: Option<crate::contrarian::ContrarianSignal>,
+    ) -> ExitEntry {
+        ExitEntry {
+            conid,
+            quantity,
+            average_cost: avg_cost,
+            price,
+            hard_increment: 1.0,
+            signal,
+            state: PositionState {
+                conid,
+                scaleout_stage: stage,
+                last_entry_ts,
+                last_entry_price: None,
+            },
+            now: 1_800_000_000,
+            time_stop_days: 90,
+        }
+    }
+
+    fn signal_with_mom(mom20: f64, mom60: f64) -> crate::contrarian::ContrarianSignal {
+        let mut s = crate::contrarian::neutral_signal();
+        s.mom20 = mom20;
+        s.mom60 = mom60;
+        s
+    }
+
+    /// +10% at stage 0 sells one 30% tranche, floored to whole lots, min one lot.
+    #[test]
+    fn scaleout_t1_sells_thirty_percent_in_lots() {
+        let e = exit_entry(1, 10.0, 100.0, 110.0, 0, None, None);
+        let sells = plan_sells(&[e]);
+        assert_eq!(sells.len(), 1);
+        assert_eq!(sells[0].reason, SellReason::Scaleout10);
+        assert!((sells[0].quantity - 3.0).abs() < 1e-9);
+    }
+
+    /// With a 200-share board lot, a 1000-share holding at +10% sells
+    /// max(200, floor(300/200)*200) = 200... floor(300/200)=1 -> 200.
+    #[test]
+    fn scaleout_respects_the_board_lot() {
+        let mut e = exit_entry(1, 1000.0, 100.0, 112.0, 0, None, None);
+        e.hard_increment = 200.0;
+        let sells = plan_sells(&[e]);
+        assert_eq!(sells[0].reason, SellReason::Scaleout10);
+        assert!((sells[0].quantity - 200.0).abs() < 1e-9);
+    }
+
+    /// +18% at stage 1 fires T2; at stage 0, T1 wins first (precedence).
+    #[test]
+    fn scaleout_stages_and_precedence() {
+        let t2 = exit_entry(1, 10.0, 100.0, 120.0, 1, None, None);
+        let sells = plan_sells(&[t2]);
+        assert_eq!(sells[0].reason, SellReason::Scaleout18);
+        let t1_first = exit_entry(2, 10.0, 100.0, 120.0, 0, None, None);
+        let sells = plan_sells(&[t1_first]);
+        assert_eq!(sells[0].reason, SellReason::Scaleout10, "T1 precedes T2 at stage 0");
+        // stage 2: no more scale-outs
+        let done = exit_entry(3, 10.0, 100.0, 120.0, 2, None, None);
+        assert!(plan_sells(&[done]).is_empty());
+    }
+
+    /// Rollover needs stage >= 1, a gain, and mom20 < mom60 — then sells all.
+    #[test]
+    fn momentum_rollover_sells_the_rest() {
+        let e = exit_entry(1, 10.0, 100.0, 105.0, 1, None, Some(signal_with_mom(-0.05, 0.02)));
+        let sells = plan_sells(&[e]);
+        assert_eq!(sells.len(), 1);
+        assert_eq!(sells[0].reason, SellReason::MomentumRollover);
+        assert!((sells[0].quantity - 10.0).abs() < 1e-9);
+        // no gain: no rollover
+        let no_gain = exit_entry(2, 10.0, 100.0, 99.0, 1, None, Some(signal_with_mom(-0.05, 0.02)));
+        assert!(plan_sells(&[no_gain]).is_empty());
+        // stage 0: no rollover even with the momentum cross — but +10% T1 fires
+        let early = exit_entry(3, 10.0, 100.0, 110.0, 0, None, Some(signal_with_mom(-0.05, 0.02)));
+        let sells = plan_sells(&[early]);
+        assert_eq!(sells[0].reason, SellReason::Scaleout10, "stage 0 +10% takes precedence");
+    }
+
+    /// Time-stop: 90+ days since entry and gain < 10% sells everything.
+    #[test]
+    fn time_stop_sells_after_the_stretch_without_progress() {
+        let now = 1_800_000_000;
+        let entry_91d = now - 91 * 86_400;
+        let mut e = exit_entry(1, 10.0, 100.0, 105.0, 2, Some(entry_91d), None);
+        e.now = now;
+        let sells = plan_sells(&[e]);
+        assert_eq!(sells.len(), 1);
+        assert_eq!(sells[0].reason, SellReason::TimeStop);
+        assert!((sells[0].quantity - 10.0).abs() < 1e-9);
+        // recent entry: no time-stop
+        let mut recent = exit_entry(2, 10.0, 100.0, 105.0, 2, Some(now - 10 * 86_400), None);
+        recent.now = now;
+        assert!(plan_sells(&[recent]).is_empty());
+        // but a big gain escapes the time-stop
+        let mut winner = exit_entry(3, 10.0, 100.0, 115.0, 2, Some(entry_91d), None);
+        winner.now = now;
+        assert!(plan_sells(&[winner]).is_empty());
+    }
+
+    #[test]
+    fn flat_or_empty_holdings_sell_nothing() {
+        let zero = exit_entry(1, 0.0, 100.0, 110.0, 0, None, None);
+        assert!(plan_sells(&[zero]).is_empty());
+        let no_price = exit_entry(2, 10.0, 100.0, 0.0, 0, None, None);
+        assert!(plan_sells(&[no_price]).is_empty());
     }
 }
