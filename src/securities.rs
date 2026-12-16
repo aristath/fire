@@ -33,8 +33,43 @@ CREATE TABLE IF NOT EXISTS securities (
     stock_type    TEXT    NOT NULL,
     exchange      TEXT    NOT NULL,
     currency      TEXT    NOT NULL,
-    time_zone_id  TEXT    NOT NULL
+    time_zone_id  TEXT    NOT NULL,
+    size_increment REAL,
+    suggested_size_increment REAL
 );";
+
+/// Databases written before the size-rule columns existed get them once; a
+/// fresh one already carries them above. The abandoned user-step column is
+/// dropped where an earlier build left it behind.
+const MIGRATIONS: [&str; 3] = [
+    "ALTER TABLE securities ADD COLUMN size_increment REAL",
+    "ALTER TABLE securities ADD COLUMN suggested_size_increment REAL",
+    "ALTER TABLE securities DROP COLUMN user_step",
+];
+
+/// Create the table where missing and add the later columns where absent.
+pub fn ensure(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    for migration in MIGRATIONS {
+        if let Err(e) = conn.execute_batch(migration) {
+            let msg = e.to_string();
+            if !msg.contains("duplicate column name") && !msg.contains("no such column") {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The step fire should trade this name in: IBKR's suggested step, otherwise
+/// one share — never finer than the exchange's hard increment.
+pub fn effective_step(d: &SecurityDetails) -> f64 {
+    let mut step = d.suggested_size_increment.unwrap_or(1.0);
+    if let Some(hard) = d.size_increment {
+        step = step.max(hard);
+    }
+    step
+}
 
 /// How often the sync job refreshes the table.
 const INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -63,8 +98,9 @@ pub fn upsert_in_tx(
         tx.execute(
             "INSERT INTO securities
                 (conid, symbol, isin, cusip, long_name, security_type, industry,
-                 category, subcategory, stock_type, exchange, currency, time_zone_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 category, subcategory, stock_type, exchange, currency, time_zone_id,
+                 size_increment, suggested_size_increment)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(conid) DO UPDATE SET
                 symbol        = excluded.symbol,
                 isin          = excluded.isin,
@@ -77,7 +113,9 @@ pub fn upsert_in_tx(
                 stock_type    = excluded.stock_type,
                 exchange      = excluded.exchange,
                 currency      = excluded.currency,
-                time_zone_id  = excluded.time_zone_id",
+                time_zone_id  = excluded.time_zone_id,
+                size_increment = excluded.size_increment,
+                suggested_size_increment = excluded.suggested_size_increment",
             params![
                 r.conid,
                 r.symbol,
@@ -92,6 +130,8 @@ pub fn upsert_in_tx(
                 r.exchange,
                 r.currency,
                 r.time_zone_id,
+                r.size_increment,
+                r.suggested_size_increment,
             ],
         )?;
     }
@@ -102,7 +142,8 @@ pub fn upsert_in_tx(
 pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
     let mut stmt = conn.prepare(
         "SELECT conid, symbol, isin, cusip, long_name, security_type, industry,
-                category, subcategory, stock_type, exchange, currency, time_zone_id
+                category, subcategory, stock_type, exchange, currency, time_zone_id,
+                size_increment, suggested_size_increment
          FROM securities
          ORDER BY symbol",
     )?;
@@ -121,6 +162,8 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
             exchange: row.get(10)?,
             currency: row.get(11)?,
             time_zone_id: row.get(12)?,
+            size_increment: row.get(13)?,
+            suggested_size_increment: row.get(14)?,
         })
     })?;
     let mut out = Vec::new();
@@ -154,7 +197,7 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 let details = broker.security_details().await?;
 
                 let mut conn = Connection::open(&db_path)?;
-                conn.execute_batch(SCHEMA)?;
+                ensure(&conn)?;
                 let n = upsert(&mut conn, &details)?;
                 println!("securities_sync: upserted {n} securities into {db_path}");
                 Ok(())
@@ -189,6 +232,8 @@ mod tests {
             exchange: "TEST".into(),
             currency: "EUR".into(),
             time_zone_id: "Europe/Test".into(),
+            size_increment: None,
+            suggested_size_increment: None,
         }];
         assert_eq!(upsert(&mut conn, &rows).unwrap(), 1);
         assert_eq!(load_all(&conn).unwrap(), rows);

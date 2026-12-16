@@ -114,6 +114,8 @@ fn details_from(d: &ibapi::contracts::ContractDetails) -> SecurityDetails {
         exchange: d.contract.exchange.0.clone(),
         currency: d.contract.currency.0.clone(),
         time_zone_id: d.time_zone_id.clone(),
+        size_increment: d.size_increment,
+        suggested_size_increment: d.suggested_size_increment,
     }
 }
 
@@ -200,7 +202,10 @@ impl Broker for IbkrBroker {
             // the base picture.
             let value = summary.value.parse().unwrap_or(0.0);
             match summary.tag.as_str() {
-                "NetLiquidation" => account.net_liquidation = value,
+                "NetLiquidation" => {
+                    account.net_liquidation = value;
+                    account.currency = summary.currency.clone();
+                }
                 "TotalCashValue" => account.cash = value,
                 "BuyingPower" => account.buying_power = value,
                 _ => {}

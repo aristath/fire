@@ -70,7 +70,7 @@ pub struct Position {
 /// Position size, market price, and P&L are deliberately *not* here; those are
 /// read live from the broker whenever they are needed. This is the shape fire
 /// persists in its `securities` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SecurityDetails {
     /// The broker's stable contract id — fire's key for this security.
     pub conid: i32,
@@ -94,6 +94,13 @@ pub struct SecurityDetails {
     pub currency: String,
     /// IANA time zone id of the listing venue, e.g. `"Europe/Stockholm"`.
     pub time_zone_id: String,
+    /// IBKR's hard order-size rule: the increment between admissible order
+    /// sizes (an SEHK board lot, e.g. 200). Below it or off-multiple the order
+    /// is refused. `None` when TWS reports no size rule.
+    pub size_increment: Option<f64>,
+    /// IBKR's suggested (human-friendly) order step; one share where
+    /// fractional trading is allowed. `None` when TWS reports none.
+    pub suggested_size_increment: Option<f64>,
 }
 
 /// The money picture of the account, in its base currency.
@@ -109,6 +116,9 @@ pub struct Account {
     pub cash: f64,
     /// How much fire is allowed to spend.
     pub buying_power: f64,
+    /// The account's base currency: the currency every base-currency total
+    /// above is expressed in.
+    pub currency: String,
 }
 
 /// The current price of one [`Security`].

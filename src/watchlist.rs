@@ -89,6 +89,8 @@ mod tests {
             exchange: "TEST".into(),
             currency: "EUR".into(),
             time_zone_id: "Europe/Test".into(),
+            size_increment: None,
+            suggested_size_increment: None,
         }
     }
 
