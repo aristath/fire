@@ -140,6 +140,18 @@
     .pos { color: var(--green); }
     .neg { color: var(--red); }
     .empty { text-align: center; color: var(--subtext0); padding: 28px; }
+    .trade-seq { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 0 2px; }
+    .badge {
+      display: inline-flex; align-items: baseline; gap: 6px;
+      padding: 3px 10px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 700; letter-spacing: 0.03em;
+      border: 1px solid transparent;
+    }
+    .badge .who { font-weight: 650; }
+    .badge .what { font-weight: 500; opacity: 0.9; }
+    .badge.buy  { color: var(--green); border-color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
+    .badge.sell { color: var(--red);   border-color: var(--red);   background: color-mix(in srgb, var(--red) 12%, transparent); }
+    .badge.next { outline: 2px solid var(--peach); outline-offset: 1px; }
 
     /* Add-security modal */
     .modal-overlay {
@@ -287,42 +299,16 @@
         <label>Min trade €<input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></label>
         <button @click="savePlannerInterval()">Save</button>
       </div>
-      <table x-show="plan.length">
-        <thead>
-          <tr>
-            <th>Symbol</th>
-            <th class="num">Amount</th>
-            <th class="num">Why</th>
-          </tr>
-        </thead>
-        <tbody>
-          <template x-for="b in plan" :key="b.conid">
-            <tr>
-              <td x-text="b.symbol"></td>
-              <td class="num" x-text="money(b.amount_eur)"></td>
-              <td class="num" x-text="b.reason || (b.fallback ? 'fallback' : 'gap')"></td>
-            </tr>
-          </template>
-        </tbody>
-      </table>
-      <table x-show="sells.length">
-        <thead>
-          <tr>
-            <th>Symbol</th>
-            <th class="num">Qty</th>
-            <th class="num">Reason</th>
-          </tr>
-        </thead>
-        <tbody>
-          <template x-for="sl in sells" :key="sl.conid">
-            <tr>
-              <td x-text="sl.symbol"></td>
-              <td class="num" x-text="fmt(sl.quantity, 4)"></td>
-              <td class="num" x-text="sl.reason"></td>
-            </tr>
-          </template>
-        </tbody>
-      </table>
+      <div class="trade-seq" x-show="executionSequence().length">
+        <template x-for="(t, i) in executionSequence()" :key="t.conid + t.side">
+          <span class="badge" :class="[t.side === 'buy' ? 'buy' : 'sell', { next: i === 0 }]"
+                :title="(t.side === 'buy' ? 'BUY ' + money(t.amount_eur) : 'SELL ' + fmt(t.quantity, 4) + ' units') + ' — ' + t.reason + (i === 0 ? ' — next trade' : '')">
+            <span x-text="t.side.toUpperCase()"></span>
+            <span class="what" x-text="t.side === 'buy' ? money(t.amount_eur) + ' ' + t.symbol : fmt(t.quantity, 4) + ' ' + t.symbol"></span>
+          </span>
+        </template>
+      </div>
+      <div class="empty" x-show="!executionSequence().length" style="padding:10px">No trades planned this cycle.</div>
       <table x-show="trades.length">
         <thead>
           <tr>
@@ -337,7 +323,7 @@
         <tbody>
           <template x-for="t in trades" :key="t.id">
             <tr>
-              <td x-text="t.side"></td>
+              <td><span class="badge" :class="t.side === 'buy' ? 'buy' : 'sell'" x-text="t.side.toUpperCase()"></span></td>
               <td x-text="t.symbol"></td>
               <td class="num" x-text="fmt(t.quantity, 4)"></td>
               <td class="num" x-text="t.price.toFixed(4) + ' ' + t.currency"></td>
@@ -627,6 +613,20 @@
             : "no buys this cycle";
           const sells = this.sells.length ? `, ${this.sells.length} sells pending` : "";
           return `Plan: ${buys}${sells} · budget now ${this.money(this.budgetNow)}`;
+        },
+        // The planned trades as one execution-ordered sequence: sells rank
+        // ahead of buys (the executor takes them first), each side in rank
+        // order — exactly what would go over the wire if mode were live.
+        executionSequence() {
+          const sells = this.sells.map((sl) => ({
+            conid: sl.conid, side: "sell", symbol: sl.symbol,
+            quantity: sl.quantity, amount_eur: null, reason: sl.reason,
+          }));
+          const buys = this.plan.map((b) => ({
+            conid: b.conid, side: "buy", symbol: b.symbol,
+            quantity: b.quantity, amount_eur: b.amount_eur, reason: b.reason,
+          }));
+          return sells.concat(buys);
         },
         nextTradeLabel() {
           const t = this.nextTrade;
