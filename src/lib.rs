@@ -17,6 +17,11 @@
 //!   are code, and this is the interval-side door that spawns them.
 //! - [`prices`] — the `prices` table: each security's current price and the
 //!   moment fire learned it.
+//! - [`history`] — the `price_history` table (daily bars from the broker's
+//!   historical API) and the `contrarian_signals` table computed from it,
+//!   plus the job that keeps both current.
+//! - [`contrarian`] — the deterministic contrarian signal: pure math over a
+//!   close series, ported from Sentinel, no I/O.
 //! - [`mcp`] — fire's MCP server: the tools agents get, spoken as JSON-RPC
 //!   over stdio, with the same validation the CLI twins enforce.
 //! - [`watchlist`] — the `watchlist` table: the curated half of fire's
@@ -42,9 +47,11 @@
 
 pub mod agent;
 pub mod broker;
+pub mod contrarian;
 pub mod convictions;
 pub mod fire;
 pub mod fx;
+pub mod history;
 pub mod ideal;
 pub mod mcp;
 pub mod nav;

@@ -131,6 +131,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // heartbeat. Every read path in the app reads the database, never the
     // broker, so the app keeps working when IBKR is down or busy.
     sched.register(fire::sync::sync_job(addr.clone(), db_path.clone()))?;
+    // Price history from the broker + the deterministic contrarian signal
+    // recomputed from it, on a configurable heartbeat (default 6h).
+    sched.register(fire::history::sync_job(addr.clone(), db_path.clone()))?;
     // The planner: what the incoming money would buy toward the ideal,
     // recomputed daily from the stored picture.
     sched.register(fire::planner::plan_job(db_path.clone()))?;
@@ -139,7 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&web_addr).await?;
     println!("fire · web UI at http://{web_addr}");
     println!(
-        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), planner_plan (24h). Ctrl-C to stop."
+        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), planner_plan (24h). Ctrl-C to stop."
     );
     tokio::spawn(web::serve(listener, db_path, addr));
 

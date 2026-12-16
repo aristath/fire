@@ -235,6 +235,22 @@ fn security_from_contract(c: &Contract) -> Security {
     }
 }
 
+/// Whether an error message is a routing/permission failure worth retrying via
+/// SMART — vendor codes 162 (no market-data permissions for the named venues)
+/// and 200 (ambiguous/no security definition on this route). The codes ride
+/// in the message text; everything else is a real failure.
+fn is_routing_msg(m: &str) -> bool {
+    m.contains("[162]") || m.contains("[200]")
+}
+
+/// Same check on a fire-side error.
+fn is_routing_error(e: &BrokerError) -> bool {
+    match e {
+        BrokerError::Other(m) => is_routing_msg(m),
+        _ => false,
+    }
+}
+
 fn ib_bar_size(size: BarSize) -> IbBarSize {
     match size {
         BarSize::Sec1 => IbBarSize::Sec,
@@ -816,47 +832,19 @@ impl Broker for IbkrBroker {
                 )));
             }
         }
+        // Vendor fact (verified live): historical-data permissions are
+        // per-exchange — this account has SMART (aggregated US) and SEHK, but
+        // not the European primary venues (error 162), and SMART does not
+        // resolve every non-US listing (error 200). So try the listing's own
+        // exchange first, then SMART, and only then give up.
         let contract = self.stock_contract_resolved(&request.security).await?;
-        let base = self
-            .client
-            .historical_data(&contract, ib_bar_size(request.bar_size));
-        let hours = if request.regular_hours_only {
-            TradingHours::Regular
-        } else {
-            TradingHours::Extended
-        };
-        // The pacing key identifies the request for the 15 s identical-request
-        // rule; the pacer is consulted right before each send.
-        let pace_key = format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
-            request.security.symbol,
-            request.security.exchange,
-            request.bar_size,
-            request.span,
-            request.series,
-            request.regular_hours_only
-        );
-        // `duration` and `between` produce different builder types, so each
-        // arm fetches its own request.
-        let data = match &request.span {
-            HistorySpan::Back(span) => {
-                self.pace_historical(&pace_key).await;
-                base.duration(ib_history_duration(*span))
-                    .what_to_show(ib_series(request.series))
-                    .trading_hours(hours)
-                    .fetch()
-                    .await?
+        match self.fetch_history(&contract, request).await {
+            Err(e) if is_routing_error(&e) => {
+                let smart = self.stock_contract_smart(&request.security).await?;
+                self.fetch_history(&smart, request).await
             }
-            HistorySpan::Window { start, end } => {
-                self.pace_historical(&pace_key).await;
-                base.between(*start, *end)
-                    .what_to_show(ib_series(request.series))
-                    .trading_hours(hours)
-                    .fetch()
-                    .await?
-            }
-        };
-        Ok(data.bars.iter().map(bar_from).collect())
+            other => other,
+        }
     }
 
     async fn earliest_bar(
@@ -865,10 +853,18 @@ impl Broker for IbkrBroker {
         series: PriceSeries,
     ) -> Result<time::OffsetDateTime, BrokerError> {
         let contract = self.stock_contract_resolved(security).await?;
-        Ok(self
+        let first = self
             .client
             .head_timestamp(&contract, ib_series(series), TradingHours::Regular)
-            .await?)
+            .await;
+        if matches!(&first, Err(e) if is_routing_msg(&e.to_string())) {
+            let smart = self.stock_contract_smart(security).await?;
+            return Ok(self
+                .client
+                .head_timestamp(&smart, ib_series(series), TradingHours::Regular)
+                .await?);
+        }
+        Ok(first?)
     }
 
     async fn next_order_id(&self) -> Result<i32, BrokerError> {
@@ -1042,6 +1038,29 @@ impl IbkrBroker {
         if let Some(contract) = self.resolved.lock().await.get(security) {
             return Ok(contract.clone());
         }
+        let contract = self.resolve_contract(security, &security.exchange).await?;
+        self.resolved
+            .lock()
+            .await
+            .insert(security.clone(), contract.clone());
+        Ok(contract)
+    }
+
+    /// The same resolution with the exchange forced to SMART — the fallback
+    /// route when the listing's own exchange has no data permissions.
+    async fn stock_contract_smart(&self, security: &Security) -> Result<Contract, BrokerError> {
+        self.resolve_contract(security, "SMART").await
+    }
+
+    /// Build a stock contract for `security` on `exchange`, currency included.
+    /// Vendor fact (error 200, verified live): contracts routed to SMART are
+    /// ambiguous without a currency, so the currency comes from a paced symbol
+    /// search — preferring the listing on the security's own exchange.
+    async fn resolve_contract(
+        &self,
+        security: &Security,
+        exchange: &str,
+    ) -> Result<Contract, BrokerError> {
         let descriptions = self.matching_symbols_paced(&security.symbol).await?;
         let desc = descriptions
             .iter()
@@ -1049,18 +1068,62 @@ impl IbkrBroker {
             .or_else(|| descriptions.iter().find(|d| d.contract.symbol.0 == security.symbol))
             .or_else(|| descriptions.first())
             .ok_or_else(|| BrokerError::SecurityNotFound(security.symbol.clone()))?;
-        let contract = ContractBuilder::new()
+        ContractBuilder::new()
             .symbol(security.symbol.as_str())
             .security_type(SecurityType::Stock)
-            .exchange(security.exchange.as_str())
+            .exchange(exchange)
             .currency(desc.contract.currency.0.as_str())
             .build()
-            .map_err(|_| BrokerError::SecurityNotFound(security.symbol.clone()))?;
-        self.resolved
-            .lock()
-            .await
-            .insert(security.clone(), contract.clone());
-        Ok(contract)
+            .map_err(|_| BrokerError::SecurityNotFound(security.symbol.clone()))
+    }
+
+    /// One historical-bars request against a fully-resolved contract,
+    /// paced right before the send.
+    async fn fetch_history(
+        &self,
+        contract: &Contract,
+        request: &HistoryRequest,
+    ) -> Result<Vec<Bar>, BrokerError> {
+        let base = self
+            .client
+            .historical_data(contract, ib_bar_size(request.bar_size));
+        let hours = if request.regular_hours_only {
+            TradingHours::Regular
+        } else {
+            TradingHours::Extended
+        };
+        // The pacing key identifies the request for the 15 s identical-request
+        // rule; the pacer is consulted right before each send.
+        let pace_key = format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+            request.security.symbol,
+            contract.exchange.0,
+            request.bar_size,
+            request.span,
+            request.series,
+            request.regular_hours_only
+        );
+        // `duration` and `between` produce different builder types, so each
+        // arm fetches its own request.
+        let data = match &request.span {
+            HistorySpan::Back(span) => {
+                self.pace_historical(&pace_key).await;
+                base.duration(ib_history_duration(*span))
+                    .what_to_show(ib_series(request.series))
+                    .trading_hours(hours)
+                    .fetch()
+                    .await?
+            }
+            HistorySpan::Window { start, end } => {
+                self.pace_historical(&pace_key).await;
+                base.between(*start, *end)
+                    .what_to_show(ib_series(request.series))
+                    .trading_hours(hours)
+                    .fetch()
+                    .await?
+            }
+        };
+        Ok(data.bars.iter().map(bar_from).collect())
     }
 
     /// Enforce the historical-data pacing rules for one request identified by
