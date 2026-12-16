@@ -61,6 +61,46 @@ CREATE TABLE IF NOT EXISTS trades (
     )
 }
 
+/// One ledger row, for the UI.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StoredTrade {
+    pub id: i64,
+    pub conid: i32,
+    pub symbol: String,
+    pub side: String,
+    pub quantity: f64,
+    pub price: f64,
+    pub currency: String,
+    pub reason: String,
+    pub filled_at: i64,
+}
+
+/// The ledger, newest first, joined to symbols. A plain read — no schema
+/// creation — so a database without the table yet reads as empty.
+pub fn load_trades(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<StoredTrade>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.conid, s.symbol, t.side, t.quantity, t.price, t.currency, t.reason, t.filled_at
+         FROM trades t LEFT JOIN securities s ON s.conid = t.conid
+         ORDER BY t.id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |row| {
+        let conid: i32 = row.get(1)?;
+        let symbol: Option<String> = row.get(2)?;
+        Ok(StoredTrade {
+            id: row.get(0)?,
+            conid,
+            symbol: symbol.unwrap_or_else(|| format!("conid {conid}")),
+            side: row.get(3)?,
+            quantity: row.get(4)?,
+            price: row.get(5)?,
+            currency: row.get(6)?,
+            reason: row.get(7)?,
+            filled_at: row.get(8)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// A broker-confirmed fill, ready to record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewTrade {
@@ -458,6 +498,7 @@ mod tests {
     fn trades_round_trip() {
         let conn = Connection::open_in_memory().unwrap();
         ensure_schema(&conn).unwrap();
+        crate::securities::ensure(&conn).unwrap(); // load_trades joins symbols
         let id = record_trade(&conn, &NewTrade {
             conid: 42,
             side: "buy".into(),
@@ -472,15 +513,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(id, 1);
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM trades", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 1);
-        let (side, reason, filled_at): (String, String, i64) = conn
-            .query_row("SELECT side, reason, filled_at FROM trades WHERE conid = 42", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!((side.as_str(), reason.as_str(), filled_at), ("buy", "plan", 110));
+        let rows = load_trades(&conn, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].conid, 42);
+        assert_eq!(rows[0].side, "buy");
+        assert_eq!(rows[0].reason, "plan");
+        assert_eq!(rows[0].filled_at, 110);
     }
 }

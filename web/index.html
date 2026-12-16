@@ -303,6 +303,48 @@
           </template>
         </tbody>
       </table>
+      <table x-show="sells.length">
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th class="num">Qty</th>
+            <th class="num">Reason</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-for="sl in sells" :key="sl.conid">
+            <tr>
+              <td x-text="sl.symbol"></td>
+              <td class="num" x-text="fmt(sl.quantity, 4)"></td>
+              <td class="num" x-text="sl.reason"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+      <table x-show="trades.length">
+        <thead>
+          <tr>
+            <th>Trade</th>
+            <th>Symbol</th>
+            <th class="num">Qty</th>
+            <th class="num">Price</th>
+            <th class="num">Reason</th>
+            <th class="num">Filled</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-for="t in trades" :key="t.id">
+            <tr>
+              <td x-text="t.side"></td>
+              <td x-text="t.symbol"></td>
+              <td class="num" x-text="fmt(t.quantity, 4)"></td>
+              <td class="num" x-text="t.price.toFixed(4) + ' ' + t.currency"></td>
+              <td class="num" x-text="t.reason"></td>
+              <td class="num" x-text="new Date(t.filled_at * 1000).toLocaleString()"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
     </div>
     <div class="card">
       <table>
@@ -414,6 +456,8 @@
         syncInterval: 5,
         tradingMode: "research",
         plan: [],
+        sells: [],
+        trades: [],
         plannerInterval: { value: 24, unit: "hours", min_trade_value: 300 },
         fire: { deposit: "", expenses: "", inflation: "", return: "" },
         fireView: null,
@@ -564,9 +608,12 @@
           });
         },
         planLabel() {
-          if (!this.plan.length) return "Plan: no buys this cycle";
           const total = this.plan.reduce((sum, b) => sum + b.amount_eur, 0);
-          return `Plan: deploy ${this.money(total)} across ${this.plan.length} names`;
+          const buys = this.plan.length
+            ? `deploy ${this.money(total)} across ${this.plan.length} names`
+            : "no buys this cycle";
+          const sells = this.sells.length ? `, ${this.sells.length} sells pending` : "";
+          return `Plan: ${buys}${sells}`;
         },
         syncedLabel() {
           if (!this.syncedAt) return "no broker picture yet";
@@ -771,7 +818,10 @@
             this.cashCurrency = data.cash_currency;
             this.perf = await (await fetch("/api/performance")).json();
             this.syncedAt = data.synced_at;
-            this.plan = (await (await fetch("/api/plan")).json()).buys;
+            const planData = await (await fetch("/api/plan")).json();
+            this.plan = planData.buys;
+            this.sells = planData.sells;
+            this.trades = planData.trades;
             this.ratesError = data.rates_error;
             this.lastUpdated = new Date().toLocaleTimeString();
           } catch (err) {

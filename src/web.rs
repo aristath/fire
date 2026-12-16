@@ -1028,31 +1028,35 @@ async fn set_sync_api(
     Json(sync_api(State(state)).await.0)
 }
 
-/// The planner's current plan: what the incoming money would buy this cycle.
+/// The planner's current plan plus the trades ledger: what the incoming
+/// money would buy, what the exit lifecycle wants to sell, and what fire has
+/// actually traded.
 #[derive(Serialize)]
 struct PlanResponse {
     buys: Vec<planner::StoredPlanBuy>,
+    sells: Vec<planner::StoredPlanSell>,
+    trades: Vec<crate::executor::StoredTrade>,
     /// Cash on hand, in the display currency — the budget the plan spends.
     cash_eur: Option<f64>,
 }
 
 async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
-    let (buys, cash_eur) =
-        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => {
-                let buys = planner::load_plan(&conn).unwrap_or_default();
-                let cash = sync::load_account(&conn).unwrap_or_default().and_then(|a| {
-                    let rates = fx::load_rates(&conn).unwrap_or_default();
-                    to_eur(a.cash, &a.currency, &rates)
-                });
-                (buys, cash)
-            }
-            Err(e) => {
-                eprintln!("web: could not open database for plan: {e}");
-                (Vec::new(), None)
-            }
-        };
-    Json(PlanResponse { buys, cash_eur })
+    match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => {
+            let buys = planner::load_plan(&conn).unwrap_or_default();
+            let sells = planner::load_sells(&conn).unwrap_or_default();
+            let trades = crate::executor::load_trades(&conn, 50).unwrap_or_default();
+            let cash = sync::load_account(&conn).unwrap_or_default().and_then(|a| {
+                let rates = fx::load_rates(&conn).unwrap_or_default();
+                to_eur(a.cash, &a.currency, &rates)
+            });
+            Json(PlanResponse { buys, sells, trades, cash_eur: cash })
+        }
+        Err(e) => {
+            eprintln!("web: could not open database for plan: {e}");
+            Json(PlanResponse { buys: Vec::new(), sells: Vec::new(), trades: Vec::new(), cash_eur: None })
+        }
+    }
 }
 
 /// The planner's clock: how often a new plan is computed, as a number and a
