@@ -548,6 +548,10 @@ pub struct IbkrBroker {
     resolved: tokio::sync::Mutex<std::collections::HashMap<Security, Contract>>,
     /// The trading switch. Order-mutating methods refuse unless this is Live.
     mode: TradingMode,
+    /// Regular-session windows per contract, in UTC, keyed by conid and valid
+    /// for one UTC day — contract details are expensive and the sessions cover
+    /// about a week, so they are fetched once per day per contract.
+    market_hours: tokio::sync::Mutex<std::collections::HashMap<(String, String), DaySessions>>,
 }
 
 impl IbkrBroker {
@@ -575,8 +579,77 @@ impl IbkrBroker {
             client,
             resolved: Default::default(),
             mode,
+            market_hours: Default::default(),
         })
     }
+}
+
+/// One contract's regular sessions for one UTC day, already converted to UTC.
+struct DaySessions {
+    utc_date: time::Date,
+    sessions: Vec<(time::OffsetDateTime, time::OffsetDateTime)>,
+}
+
+fn security_key(security: &Security) -> (String, String) {
+    (security.symbol.clone(), security.exchange.clone())
+}
+
+/// TWS reports session wall clock in a legacy zone name (`MET`, `Hongkong`, …);
+/// map the known ones to IANA and accept names that already are IANA
+/// (`US/Eastern`, `US/Central`).
+fn legacy_zone(name: &str) -> Option<jiff::tz::TimeZone> {
+    let mapped = match name {
+        "MET" | "CET" => "Europe/Berlin",
+        "EET" => "Europe/Helsinki",
+        "WET" => "Europe/Lisbon",
+        "GB-Eire" | "GB" => "Europe/London",
+        "Japan" => "Asia/Tokyo",
+        "Hongkong" => "Asia/Hong_Kong",
+        "Singapore" => "Asia/Singapore",
+        "Australia" | "AUS" => "Australia/Sydney",
+        other => other,
+    };
+    jiff::tz::TimeZone::get(mapped).ok()
+}
+
+/// Parse `trading_hours`/`liquid_hours` entries — `YYYYMMDD:HHMM-YYYYMMDD:HHMM`
+/// or `YYYYMMDD:CLOSED` — from wall clock in `zone_name` into UTC intervals.
+fn sessions_to_utc(
+    hours: &[String],
+    zone_name: &str,
+) -> Result<Vec<(time::OffsetDateTime, time::OffsetDateTime)>, BrokerError> {
+    let tz = legacy_zone(zone_name).ok_or_else(|| {
+        BrokerError::Other(format!("market_open: unknown time zone {zone_name:?}"))
+    })?;
+    let to_utc = |civil: jiff::civil::DateTime| {
+        let zoned = tz
+            .to_zoned(civil)
+            .map_err(|e| BrokerError::Other(format!("market_open: bad session time: {e}")))?;
+        time::OffsetDateTime::from_unix_timestamp(zoned.timestamp().as_second())
+            .map_err(|e| BrokerError::Other(format!("market_open: bad session time: {e}")))
+    };
+    let mut out = Vec::new();
+    for entry in hours {
+        let Some((day, rest)) = entry.split_once(':') else { continue };
+        if rest == "CLOSED" {
+            continue;
+        }
+        let Some((start_hm, end)) = rest.split_once('-') else { continue };
+        let Some((end_day, end_hm)) = end.split_once(':') else { continue };
+        let parse = |d: &str, hm: &str| {
+            jiff::civil::DateTime::strptime("%Y%m%d %H%M", format!("{d} {hm}").as_str()).ok()
+        };
+        let (Some(start), Some(finish)) = (parse(day, start_hm), parse(end_day, end_hm)) else {
+            continue;
+        };
+        out.push((to_utc(start)?, to_utc(finish)?));
+    }
+    Ok(out)
+}
+
+/// Whether `now` falls inside any open session (end-exclusive).
+fn session_open(sessions: &[(time::OffsetDateTime, time::OffsetDateTime)], now: time::OffsetDateTime) -> bool {
+    sessions.iter().any(|(s, e)| now >= *s && now < *e)
 }
 
 /// Map IBKR's error type into fire's vocabulary. This is the anti-corruption
@@ -863,6 +936,45 @@ impl Broker for IbkrBroker {
 
     async fn server_time(&self) -> Result<time::OffsetDateTime, BrokerError> {
         Ok(self.client.server_time().await?)
+    }
+
+    async fn market_open(&self, security: &Security) -> Result<bool, BrokerError> {
+        let now = self.server_time().await?;
+        let utc_date = now.date();
+        let cached = {
+            let cache = self.market_hours.lock().await;
+            cache.get(&security_key(security)).and_then(|c| {
+                (c.utc_date == utc_date).then(|| session_open(&c.sessions, now))
+            })
+        };
+        if let Some(open) = cached {
+            return Ok(open);
+        }
+        // Vendor fact (verified live): contract details are per requested
+        // exchange; on the primary exchange the hours are that venue's own,
+        // in wall clock of `time_zone_id`. `liquid_hours` is the regular
+        // session, which is what an outside-regular-hours=false order can
+        // fill in.
+        let contract = self.stock_contract_resolved(security).await?;
+        let details = self.client.contract_details(&contract).fetch().await?;
+        let Some(d) = details.first() else {
+            return Err(BrokerError::SecurityNotFound(security.symbol.clone()));
+        };
+        let hours = if d.liquid_hours.is_empty() {
+            &d.trading_hours
+        } else {
+            &d.liquid_hours
+        };
+        let sessions = sessions_to_utc(hours, &d.time_zone_id)?;
+        let open = session_open(&sessions, now);
+        self.market_hours.lock().await.insert(
+            security_key(security),
+            DaySessions {
+                utc_date,
+                sessions,
+            },
+        );
+        Ok(open)
     }
 
     async fn history(&self, request: &HistoryRequest) -> Result<Vec<Bar>, BrokerError> {
@@ -1454,5 +1566,66 @@ mod tests {
         let later = t0 + HISTORY_WINDOW + HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32 + Duration::from_secs(1);
         let wait = history_pace(later, "after", &mut state);
         assert!(wait <= HISTORY_MIN_GAP);
+    }
+}
+
+#[cfg(test)]
+mod market_hours_tests {
+    use super::*;
+
+    fn utc(y: i32, m: u8, d: u8, h: u8, min: u8) -> time::OffsetDateTime {
+        let date = time::Date::from_calendar_date(y, m.try_into().unwrap(), d).unwrap();
+        let time = time::Time::from_hms(h, min, 0).unwrap();
+        time::OffsetDateTime::new_utc(date, time)
+    }
+
+    #[test]
+    fn legacy_zones_map_to_iana() {
+        assert!(legacy_zone("MET").is_some());
+        assert!(legacy_zone("Hongkong").is_some());
+        assert!(legacy_zone("US/Central").is_some(), "IANA names pass through");
+        assert!(legacy_zone("Nope").is_none());
+    }
+
+    #[test]
+    fn sehk_split_day_parses_to_utc() {
+        // Live wire format: two sessions on one date, wall clock in Hongkong.
+        let hours = vec![
+            "20261216:0930-20261216:1200".to_string(),
+            "20261216:1300-20261216:1610".to_string(),
+            "20261219:CLOSED".to_string(),
+        ];
+        let sessions = sessions_to_utc(&hours, "Hongkong").unwrap();
+        assert_eq!(sessions.len(), 2, "CLOSED days are skipped");
+        // HKT is UTC+8 with no DST.
+        assert_eq!(sessions[0].0, utc(2026, 12, 16, 1, 30));
+        assert_eq!(sessions[0].1, utc(2026, 12, 16, 4, 0));
+        assert_eq!(sessions[1].0, utc(2026, 12, 16, 5, 0));
+        assert_eq!(sessions[1].1, utc(2026, 12, 16, 8, 10));
+    }
+
+    #[test]
+    fn met_session_uses_winter_offset() {
+        let hours = vec!["20261216:0900-20261216:1745".to_string()];
+        let sessions = sessions_to_utc(&hours, "MET").unwrap();
+        // December: CET = UTC+1.
+        assert_eq!(sessions[0].0, utc(2026, 12, 16, 8, 0));
+        assert_eq!(sessions[0].1, utc(2026, 12, 16, 16, 45));
+    }
+
+    #[test]
+    fn session_open_boundaries() {
+        let sessions = vec![(utc(2026, 12, 16, 8, 0), utc(2026, 12, 16, 16, 45))];
+        assert!(!session_open(&sessions, utc(2026, 12, 16, 7, 59)));
+        assert!(session_open(&sessions, utc(2026, 12, 16, 8, 0)), "start inclusive");
+        assert!(session_open(&sessions, utc(2026, 12, 16, 16, 44)));
+        assert!(!session_open(&sessions, utc(2026, 12, 16, 16, 45)), "end exclusive");
+        assert!(!session_open(&sessions, utc(2026, 12, 19, 12, 0)), "CLOSED day");
+    }
+
+    #[test]
+    fn unknown_zone_is_an_error_not_a_guess() {
+        let hours = vec!["20261216:0900-20261216:1745".to_string()];
+        assert!(sessions_to_utc(&hours, "Mars/Olympus").is_err());
     }
 }

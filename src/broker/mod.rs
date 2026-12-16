@@ -667,6 +667,11 @@ pub trait Broker {
         since: Option<time::OffsetDateTime>,
         last_n_days: i32,
     ) -> Result<Vec<Execution>, BrokerError>;
+
+    /// Whether the security's primary market is in regular session right
+    /// now — the guard that defers order submission until the venue can
+    /// accept the trade.
+    async fn market_open(&self, security: &Security) -> Result<bool, BrokerError>;
 }
 
 mod ibkr;

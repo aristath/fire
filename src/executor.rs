@@ -306,6 +306,23 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                 // place_order refuses before anything reaches the wire.
                 let mode = settings::get_trading_mode(&conn);
                 let broker = IbkrBroker::connect_with_mode(&addr, CLIENT_ID, mode).await?;
+                // Guard: submit only while the security's own market is in
+                // regular session. Closed (or unknown) means defer — the
+                // window is not consumed, so the next tick retries.
+                let market_open = match broker.market_open(&order.security).await {
+                    Ok(open) => open,
+                    Err(e) => {
+                        eprintln!("executor: market_open failed for {}: {e} — deferring", sec.symbol);
+                        false
+                    }
+                };
+                if !market_open {
+                    println!(
+                        "executor: {} market closed for {} ({}) — trade deferred, window not consumed",
+                        sec.exchange, sec.symbol, trade.conid
+                    );
+                    return Ok(());
+                }
                 let ticket = match broker.place_order(&order).await {
                     Ok(t) => t,
                     Err(BrokerError::TradingDisabled) => {
