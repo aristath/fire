@@ -173,9 +173,9 @@ pub struct PlanInput {
     /// Buys smaller than this are not placed: IBKR's per-order commission
     /// floor makes micro-orders pure fee.
     pub min_trade_eur: f64,
-    /// Deposits the incoming months are expected to bring: the target is
-    /// projected to today's portfolio plus this, and the budget is funded
-    /// from cash plus this, Sentinel's paradigm.
+    /// Deposits the incoming months are expected to bring. These project the
+    /// *target* only (Sentinel's planning total) — the budget never includes
+    /// them; a trade must fit in the cash on hand.
     pub projected_deposits_eur: f64,
     /// Whether the patience stretch has passed with nothing eligible.
     pub fallback_due: bool,
@@ -186,10 +186,12 @@ pub struct PlanInput {
 
 /// The buys for this cycle, in execution order.
 ///
-/// The target is Sentinel's projection: each name's ideal weight times the
-/// portfolio as it will be after twelve months of deposits, minus what it
-/// carries now. The budget is the cash on hand minus the goal's cash hold,
-/// plus the same projection, so tomorrow's money steers today's plan.
+/// Ported from Sentinel, which keeps the two roles separate: the *target* is
+/// the projection — each name's ideal weight times the portfolio as it will
+/// be after twelve months of deposits, minus what it carries now — but the
+/// *budget* is actual cash only: cash on hand minus the goal's cash hold
+/// (Sentinel's `apply_cash_constraint`: available = current_cash + net sell
+/// proceeds − reserve). Future deposits steer the target, never the spend.
 ///
 /// Each loop the biggest squared-error improvement wins: among the names
 /// whose gap the money can cover at least to the minimum trade, the
@@ -200,8 +202,9 @@ pub struct PlanInput {
 /// leaves, which the sort before the loop keeps as the plan's reading order.
 pub fn plan_buys(input: &PlanInput) -> Vec<PlanBuy> {
     let terminal = input.total_eur + input.projected_deposits_eur;
-    let budget =
-        (input.cash_eur - input.cash_hold_eur).max(0.0) + input.projected_deposits_eur;
+    // Sentinel's cash constraint: the budget is actual cash minus the hold.
+    // The deposit projection above sizes the target, not the spend.
+    let budget = (input.cash_eur - input.cash_hold_eur).max(0.0);
     if budget <= 0.0 || terminal <= 0.0 {
         return Vec::new();
     }
@@ -804,6 +807,22 @@ mod tests {
         assert_eq!(buys.len(), 1);
         assert_eq!(buys[0].conid, 1);
         assert_eq!(buys[0].amount_eur, 2_000.0);
+    }
+
+    /// Sentinel's cash constraint: the deposit projection sizes the target
+    /// but never the budget — a trade must fit in the cash on hand.
+    #[test]
+    fn budget_is_cash_only_never_the_projection() {
+        // 460 EUR cash, but a 12k projection: the plan may only spend 460.
+        let mut plan = input(vec![entry(1, 0.0, 0.5, Some(0.9))], 460.0);
+        plan.projected_deposits_eur = 12_000.0;
+        let buys = plan_buys(&plan);
+        let spent: f64 = buys.iter().map(|b| b.amount_eur).sum();
+        assert!(spent > 0.0 && spent <= 460.0 + 1e-9, "spent {spent} exceeds cash");
+        // no cash at all: no buys, projection notwithstanding
+        let mut plan = input(vec![entry(1, 0.0, 0.5, Some(0.9))], 0.0);
+        plan.projected_deposits_eur = 12_000.0;
+        assert!(plan_buys(&plan).is_empty());
     }
 
     #[test]

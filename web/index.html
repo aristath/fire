@@ -622,7 +622,7 @@
             ? `deploy ${this.money(total)} across ${this.plan.length} names (incl. ${this.money(this.projectedDeposits)} future deposits)`
             : "no buys this cycle";
           const sells = this.sells.length ? `, ${this.sells.length} sells pending` : "";
-          return `Plan: ${buys}${sells} · cash now ${this.money(this.budgetNow)}`;
+          return `Plan: ${buys}${sells} · budget now ${this.money(this.budgetNow)}`;
         },
         nextTradeLabel() {
           const t = this.nextTrade;
