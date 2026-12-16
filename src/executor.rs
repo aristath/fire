@@ -155,7 +155,7 @@ pub fn pick_trade(sells: &[StoredPlanSell], buys: &[StoredPlanBuy]) -> Option<Pl
         side: OrderAction::Buy,
         quantity: b.quantity,
         amount_eur: Some(b.amount_eur),
-        reason: if b.fallback { "fallback".to_string() } else { "plan".to_string() },
+        reason: if b.fallback && b.reason.is_empty() { "convergence_fallback".to_string() } else { b.reason.clone() },
     })
 }
 
@@ -195,6 +195,10 @@ pub fn advance_state_on_fill(
         OrderAction::Buy => {
             next.last_entry_ts = Some(now);
             next.last_entry_price = Some(fill_price);
+            // A tranche entry raises the stage (Sentinel's entry_tN).
+            if let Some(d) = reason.strip_prefix("entry_t").and_then(|d| d.parse::<i64>().ok()) {
+                next.tranche_stage = next.tranche_stage.max(d);
+            }
         }
         _ => {
             if let Some(r) = SellReason::parse(reason) {
@@ -365,6 +369,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                             .unwrap_or(PositionState {
                                 conid: trade.conid,
                                 scaleout_stage: 0,
+                                tranche_stage: 0,
                                 last_entry_ts: None,
                                 last_entry_price: None,
                             });
@@ -430,6 +435,7 @@ mod tests {
             amount_eur,
             quantity,
             fallback,
+            reason: if fallback { "convergence_fallback".to_string() } else { "rebalance_buy".to_string() },
             updated_at: 0,
         }
     }
@@ -447,7 +453,7 @@ mod tests {
         let t = pick_trade(&[], &buys).unwrap();
         assert_eq!(t.side, OrderAction::Buy);
         assert_eq!(t.conid, 3);
-        assert_eq!(t.reason, "plan");
+        assert_eq!(t.reason, "rebalance_buy");
         // nothing planned: no trade, window unconsumed
         assert!(pick_trade(&[], &[]).is_none());
     }
@@ -479,7 +485,7 @@ mod tests {
 
     #[test]
     fn state_advances_on_fills() {
-        let state = PositionState { conid: 1, scaleout_stage: 0, last_entry_ts: None, last_entry_price: None };
+        let state = PositionState { conid: 1, scaleout_stage: 0, tranche_stage: 0, last_entry_ts: None, last_entry_price: None };
         let after_buy = advance_state_on_fill(&state, OrderAction::Buy, "plan", 55.0, 1_000);
         assert_eq!(after_buy.last_entry_ts, Some(1_000));
         assert_eq!(after_buy.last_entry_price, Some(55.0));

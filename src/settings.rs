@@ -40,7 +40,7 @@ pub const IDEAL_CASH_PCT: &str = "ideal_cash_pct";
 /// makes micro-orders pure fee.
 pub const PLANNER_MIN_TRADE: &str = "planner_min_trade_value";
 /// The minimum trade value the planner starts with, euros.
-pub const DEFAULT_MIN_TRADE: f64 = 300.0;
+pub const DEFAULT_MIN_TRADE: f64 = 400.0;
 
 /// Ideal portfolio: how the cash hold is stated, "pct" or "eur".
 pub const IDEAL_CASH_MODE: &str = "ideal_cash_mode";
