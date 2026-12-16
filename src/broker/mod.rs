@@ -184,6 +184,53 @@ pub struct FxRate {
 }
 
 // ---------------------------------------------------------------------------
+// The trading switch
+// ---------------------------------------------------------------------------
+
+/// The trading switch: whether fire may place or cancel orders at all.
+///
+/// `Research` — the default, and the fail-safe direction for anything
+/// unparsable — refuses every order-mutating call at the broker seam with
+/// [`BrokerError::TradingDisabled`]. Only an explicit `Live` allows trades.
+/// Planning, pricing, research: all of that keeps working in research mode;
+/// only orders are refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TradingMode {
+    #[default]
+    Research,
+    Live,
+}
+
+impl TradingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TradingMode::Research => "research",
+            TradingMode::Live => "live",
+        }
+    }
+
+    /// Parse a stored value; anything unknown is [`TradingMode::Research`].
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "live" => TradingMode::Live,
+            _ => TradingMode::Research,
+        }
+    }
+
+    /// Whether orders may be placed at all in this mode.
+    pub fn allows_trades(&self) -> bool {
+        matches!(self, TradingMode::Live)
+    }
+}
+
+impl std::fmt::Display for TradingMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // History
 // ---------------------------------------------------------------------------
 
@@ -472,6 +519,9 @@ pub enum BrokerError {
     SecurityNotFound(String),
     /// The security resolved, but no price was reported for it.
     NoPrice(String),
+    /// The trading switch is not `live`: the call would have placed or
+    /// cancelled an order, and research mode refuses all of those.
+    TradingDisabled,
     /// The broker did not answer within the adapter's own bound.
     Timeout(String),
     /// fire asked for something malformed (e.g. a non-positive history
@@ -487,6 +537,10 @@ impl std::fmt::Display for BrokerError {
             BrokerError::BrokerUnavailable(m) => write!(f, "broker unavailable: {m}"),
             BrokerError::SecurityNotFound(m) => write!(f, "security not found: {m}"),
             BrokerError::NoPrice(m) => write!(f, "no price: {m}"),
+            BrokerError::TradingDisabled => write!(
+                f,
+                "trading disabled: mode is research — set the trading mode to live to place orders"
+            ),
             BrokerError::Timeout(m) => write!(f, "broker timeout: {m}"),
             BrokerError::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             BrokerError::Other(m) => write!(f, "broker error: {m}"),
@@ -595,10 +649,14 @@ pub trait Broker {
     /// [`Broker::await_fill`] for that. If this returns
     /// [`BrokerError::Timeout`], the order may already be working at the
     /// broker: recover it via [`Broker::open_orders`] rather than re-sending.
+    ///
+    /// Adapters must refuse with [`BrokerError::TradingDisabled`] unless the
+    /// trading switch is `live` — this is the one door through which orders
+    /// leave fire, so the kill switch lives here.
     async fn place_order(&self, order: &TradeOrder) -> Result<OrderTicket, BrokerError>;
 
     /// Wait until an order fills, ends, is rejected, or the timeout hits.
-    /// A timeout leaves the order working.
+    /// A timeout leaves the order working. Read-only: not gated by the switch.
     async fn await_fill(
         &self,
         order_id: i32,
@@ -606,9 +664,11 @@ pub trait Broker {
     ) -> Result<FillOutcome, BrokerError>;
 
     /// Cancel one working order. Ok once the broker confirms the cancel.
+    /// Refused with [`BrokerError::TradingDisabled`] unless mode is `live`.
     async fn cancel_order(&self, order_id: i32) -> Result<(), BrokerError>;
 
-    /// Cancel every working order on the account. Use with care.
+    /// Cancel every working order on the account. Use with care. Refused
+    /// with [`BrokerError::TradingDisabled`] unless mode is `live`.
     async fn cancel_all_orders(&self) -> Result<(), BrokerError>;
 
     /// All orders currently working.

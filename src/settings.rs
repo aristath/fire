@@ -47,6 +47,26 @@ pub const IDEAL_CASH_MODE: &str = "ideal_cash_mode";
 /// Ideal portfolio: the cash hold itself, percent or euros per the mode.
 pub const IDEAL_CASH_VALUE: &str = "ideal_cash_value";
 
+/// The trading switch: `"research"` (default) or `"live"`. Research refuses
+/// every order at the broker seam; only an explicit `live` allows trades.
+pub const TRADING_MODE: &str = "trading_mode";
+
+/// The stored mode, parsed fail-safe: missing or unknown values are research.
+pub fn get_trading_mode(conn: &Connection) -> crate::broker::TradingMode {
+    get(conn, TRADING_MODE)
+        .map(|v| crate::broker::TradingMode::parse(&v))
+        .unwrap_or_default()
+}
+
+/// Store the trading switch. Callers validate the value is a real mode first;
+/// anything else must be refused at the write door, not coerced here.
+pub fn set_trading_mode(
+    conn: &mut Connection,
+    mode: crate::broker::TradingMode,
+) -> rusqlite::Result<()> {
+    set(conn, TRADING_MODE, mode.as_str())
+}
+
 /// One stored setting.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Setting {
@@ -105,5 +125,24 @@ mod tests {
         let rows = load_all(&conn).unwrap();
         assert_eq!(rows.len(), 1);
         std::fs::remove_file(path).ok();
+    }
+
+    /// The trading switch defaults to research, round-trips, and parses
+    /// fail-safe: anything unknown is research, never live.
+    #[test]
+    fn trading_mode_defaults_to_research_and_fails_safe() {
+        use crate::broker::TradingMode;
+        let mut conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        // unset -> research
+        assert_eq!(get_trading_mode(&conn), TradingMode::Research);
+        // round trip
+        set_trading_mode(&mut conn, TradingMode::Live).unwrap();
+        assert_eq!(get_trading_mode(&conn), TradingMode::Live);
+        set_trading_mode(&mut conn, TradingMode::Research).unwrap();
+        assert_eq!(get_trading_mode(&conn), TradingMode::Research);
+        // garbage in the table still reads as research
+        set(&mut conn, TRADING_MODE, "banana").unwrap();
+        assert_eq!(get_trading_mode(&conn), TradingMode::Research);
     }
 }

@@ -26,7 +26,7 @@ use crate::broker::{
     Account, AccountPnL, AccountValue, Bar, BarSize, Broker, BrokerError, CompletedOrderInfo,
     Execution, FillOutcome, FxPair, FxRate, HistoryRequest, HistorySpan, OpenOrder, OrderAction,
     OrderKind, OrderState, OrderTicket, Position, PriceSeries, SearchHit, Security, SecurityDetails,
-    TimeInForce, TradeOrder,
+    TimeInForce, TradeOrder, TradingMode,
 };
 // fire's `Quote`, aliased so it does not collide with ibapi's `Quote` (which
 // the prelude glob also brings in). The two are never confused: `Quote` below
@@ -232,6 +232,17 @@ fn security_from_contract(c: &Contract) -> Security {
     Security {
         symbol: c.symbol.0.clone(),
         exchange: c.exchange.0.clone(),
+    }
+}
+
+/// The kill switch, checked before any order-mutating call reaches the wire:
+/// only `live` may trade; everything else (including a missing value) is
+/// research and refuses.
+fn ensure_trading_allowed(mode: &TradingMode) -> Result<(), BrokerError> {
+    if mode.allows_trades() {
+        Ok(())
+    } else {
+        Err(BrokerError::TradingDisabled)
     }
 }
 
@@ -519,21 +530,35 @@ pub struct IbkrBroker {
     /// Contracts resolved with their currency, keyed by fire's [`Security`] —
     /// resolving costs a paced symbol search, too expensive to repeat per call.
     resolved: tokio::sync::Mutex<std::collections::HashMap<Security, Contract>>,
+    /// The trading switch. Order-mutating methods refuse unless this is Live.
+    mode: TradingMode,
 }
 
 impl IbkrBroker {
-    /// Attach to an already-authenticated IB Gateway.
+    /// Attach to an already-authenticated IB Gateway, in **research** mode:
+    /// the safe default — no order may be placed on the resulting broker.
     ///
     /// Authentication is the Gateway's job (see `deploy/ib-gateway`); this just
     /// connects to the session it holds. `addr` is the API socket, e.g.
     /// `"127.0.0.1:4001"`; `client_id` must be unique per connection.
     pub async fn connect(addr: &str, client_id: i32) -> Result<Self, BrokerError> {
+        Self::connect_with_mode(addr, client_id, TradingMode::default()).await
+    }
+
+    /// Attach with an explicit trading mode — callers pass the stored setting,
+    /// so the switch is honored at every door to the broker.
+    pub async fn connect_with_mode(
+        addr: &str,
+        client_id: i32,
+        mode: TradingMode,
+    ) -> Result<Self, BrokerError> {
         let client = Client::connect(addr, client_id)
             .await
             .map_err(|e| BrokerError::BrokerUnavailable(e.to_string()))?;
         Ok(Self {
             client,
             resolved: Default::default(),
+            mode,
         })
     }
 }
@@ -872,6 +897,7 @@ impl Broker for IbkrBroker {
     }
 
     async fn place_order(&self, order: &TradeOrder) -> Result<OrderTicket, BrokerError> {
+        ensure_trading_allowed(&self.mode)?;
         let order_id = self.client.next_valid_order_id().await?;
         // Orders need the currency spelled out (vendor error 200 on an
         // ambiguous SMART contract), so resolve like the read paths do.
@@ -934,6 +960,7 @@ impl Broker for IbkrBroker {
     }
 
     async fn cancel_order(&self, order_id: i32) -> Result<(), BrokerError> {
+        ensure_trading_allowed(&self.mode)?;
         let mut stream = self.client.cancel_order(order_id).await?.filter_data();
         let deadline = tokio::time::Instant::now() + CANCEL_TIMEOUT;
         loop {
@@ -955,6 +982,7 @@ impl Broker for IbkrBroker {
     }
 
     async fn cancel_all_orders(&self) -> Result<(), BrokerError> {
+        ensure_trading_allowed(&self.mode)?;
         self.client.global_cancel().await?;
         Ok(())
     }
@@ -1171,6 +1199,23 @@ impl IbkrBroker {
 mod tests {
     use super::*;
     use time::macros::{date, datetime};
+
+    /// The kill switch refuses every mode but live, and parsing fails safe:
+    /// anything unknown reads as research.
+    #[test]
+    fn trading_guard_refuses_unless_live() {
+        assert!(matches!(
+            ensure_trading_allowed(&TradingMode::Research),
+            Err(BrokerError::TradingDisabled)
+        ));
+        assert!(ensure_trading_allowed(&TradingMode::Live).is_ok());
+        assert_eq!(TradingMode::parse("live"), TradingMode::Live);
+        assert_eq!(TradingMode::parse(" LIVE "), TradingMode::Live);
+        assert_eq!(TradingMode::parse("research"), TradingMode::Research);
+        assert_eq!(TradingMode::parse("banana"), TradingMode::Research);
+        assert_eq!(TradingMode::parse(""), TradingMode::Research);
+        assert_eq!(TradingMode::default(), TradingMode::Research);
+    }
 
     /// The search routes identifier-shaped input down the contract-details
     /// path; everything else is a ticker/company search. Fictional ISINs only.

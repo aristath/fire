@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::Html;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -33,7 +34,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
-use crate::broker::{Broker, IbkrBroker, SearchHit};
+use crate::broker::{Broker, IbkrBroker, SearchHit, TradingMode};
 use crate::convictions;
 use crate::fire::{self, FireInputs, FirePlan};
 use crate::fx;
@@ -147,6 +148,10 @@ pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) 
             get(planner_interval_api).put(set_planner_interval_api),
         )
         .route("/api/ideal", get(ideal_api).put(set_ideal_api))
+        .route(
+            "/api/trading-mode",
+            get(trading_mode_api).put(set_trading_mode_api),
+        )
         .with_state(state);
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("web: server error: {e}");
@@ -409,7 +414,13 @@ fn unix_now() -> i64 {
 async fn connect_broker(state: &AppState) -> Result<IbkrBroker, String> {
     let slot = state.next_slot.fetch_add(1, Ordering::Relaxed) % CLIENT_ID_SLOTS;
     let client_id = CLIENT_ID_BASE + slot as i32;
-    IbkrBroker::connect(&state.broker_addr, client_id)
+    // The stored trading switch rides on every connection: unless it is
+    // explicitly live, the broker refuses all order-mutating calls.
+    let mode = Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()
+        .map(|conn| settings::get_trading_mode(&conn))
+        .unwrap_or_default();
+    IbkrBroker::connect_with_mode(&state.broker_addr, client_id, mode)
         .await
         .map_err(|e| e.to_string())
 }
@@ -930,6 +941,51 @@ struct SyncResponse {
 #[derive(Deserialize)]
 struct SyncRequest {
     interval_minutes: i64,
+}
+
+/// The trading switch as the UI reads it: always a real mode, defaulting to
+/// research when nothing is stored or the database cannot be opened.
+#[derive(Serialize)]
+struct TradingModeResponse {
+    mode: String,
+}
+
+async fn trading_mode_api(State(state): State<AppState>) -> Json<TradingModeResponse> {
+    let mode = Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()
+        .map(|conn| settings::get_trading_mode(&conn))
+        .unwrap_or_default();
+    Json(TradingModeResponse {
+        mode: mode.as_str().to_string(),
+    })
+}
+
+#[derive(Deserialize)]
+struct TradingModeRequest {
+    mode: String,
+}
+
+/// The write door for the switch: only the two real modes are accepted —
+/// anything else is a 400, never a coerced value.
+async fn set_trading_mode_api(
+    State(state): State<AppState>,
+    Json(req): Json<TradingModeRequest>,
+) -> Result<Json<TradingModeResponse>, (StatusCode, String)> {
+    let mode = TradingMode::parse(&req.mode);
+    if mode.as_str() != req.mode.trim().to_ascii_lowercase() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "mode must be \"research\" or \"live\"".to_string(),
+        ));
+    }
+    match Connection::open(&state.db_path) {
+        Ok(mut conn) => {
+            settings::set_trading_mode(&mut conn, mode)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+    Ok(Json(trading_mode_api(State(state)).await.0))
 }
 
 async fn sync_api(State(state): State<AppState>) -> Json<SyncResponse> {

@@ -55,6 +55,17 @@
     }
     header h1 { font-size: 16px; margin: 0; font-weight: 650; white-space: nowrap; }
     header h1 .fire { color: var(--peach); }
+    footer {
+      display: flex; align-items: center; gap: 10px;
+      padding: 8px 16px;
+      background: var(--mantle);
+      border-top: 1px solid var(--surface0);
+      position: sticky; bottom: 0;
+      font-size: 12.5px;
+    }
+    footer .mode-badge { font-weight: 700; letter-spacing: 0.04em; }
+    footer .mode-badge.live { color: var(--red); }
+    footer .mode-badge.research { color: var(--green); }
     .meta { color: var(--subtext0); font-size: 12.5px; white-space: nowrap; }
     .spacer { flex: 1; }
     .stats { display: flex; gap: 0.5rem; align-items: baseline; margin-bottom: 1rem; flex-wrap: wrap; }
@@ -187,7 +198,7 @@
   </style>
   <script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
 </head>
-<body x-data="fire()" x-init="refresh(); loadFire(); loadIdeal(); loadSync(); loadPlannerInterval()">
+<body x-data="fire()" x-init="refresh(); loadFire(); loadIdeal(); loadSync(); loadPlannerInterval(); loadTradingMode()">
   <header>
     <h1><span class="fire">fire</span> · securities</h1>
     <span class="meta" x-show="rows.length" x-text="rows.length + ' securities'"></span>
@@ -342,6 +353,14 @@
     </div>
   </main>
 
+  <footer>
+    <span class="meta">trading mode</span>
+    <span class="mode-badge" :class="tradingMode" x-text="tradingMode.toUpperCase()"></span>
+    <span class="meta" x-text="tradingMode === 'live' ? 'orders may be placed on the real account' : 'research — no trades go through'"></span>
+    <span class="spacer"></span>
+    <button @click="toggleTradingMode()" x-text="tradingMode === 'live' ? 'Switch to research' : 'Switch to live'"></button>
+  </footer>
+
   <template x-if="addOpen">
     <div class="modal-overlay" @click.self="closeAdd()" @keydown.escape.window="closeAdd()">
       <div class="modal">
@@ -393,6 +412,7 @@
         sort: { key: null, dir: 1 },
         syncedAt: null,
         syncInterval: 5,
+        tradingMode: "research",
         plan: [],
         plannerInterval: { value: 24, unit: "hours", min_trade_value: 300 },
         fire: { deposit: "", expenses: "", inflation: "", return: "" },
@@ -599,6 +619,27 @@
           } catch (e) {
             /* the next load shows the truth */
           }
+        },
+        async loadTradingMode() {
+          try {
+            const r = await fetch("/api/trading-mode");
+            if (r.ok) this.tradingMode = (await r.json()).mode;
+          } catch (e) { /* the footer keeps the safe default */ }
+        },
+        async toggleTradingMode() {
+          const next = this.tradingMode === "live" ? "research" : "live";
+          if (next === "live" &&
+              !confirm("Switch fire to LIVE? Orders will be placed on the real IBKR account.")) {
+            return;
+          }
+          try {
+            const r = await fetch("/api/trading-mode", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: next }),
+            });
+            if (r.ok) this.tradingMode = (await r.json()).mode;
+          } catch (e) { /* the next load shows the truth */ }
         },
         async loadSync() {
           try {

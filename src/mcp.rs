@@ -390,7 +390,9 @@ pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String>
     let conn = open(db_path)?;
     let rows = prices::universe(&conn).map_err(|e| format!("could not read the universe: {e}"))?;
     let addr = std::env::var("IB_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:4001".to_string());
-    let broker = crate::broker::IbkrBroker::connect(&addr, CLIENT_ID)
+    // Carry the stored trading switch on the connection, same as the web UI.
+    let mode = crate::settings::get_trading_mode(&conn);
+    let broker = crate::broker::IbkrBroker::connect_with_mode(&addr, CLIENT_ID, mode)
         .await
         .map_err(|e| e.to_string())?;
     let positions = broker.holdings().await.map_err(|e| e.to_string())?;
