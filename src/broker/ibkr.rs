@@ -23,12 +23,27 @@ const fn _assert_send_sync<T: Send + Sync + ?Sized>() {}
 const _: () = _assert_send_sync::<Client>();
 
 use crate::broker::{
-    Account, Broker, BrokerError, FxPair, FxRate, Position, SearchHit, Security, SecurityDetails,
+    Account, AccountPnL, AccountValue, Bar, BarSize, Broker, BrokerError, CompletedOrderInfo,
+    Execution, FillOutcome, FxPair, FxRate, HistoryRequest, HistorySpan, OpenOrder, OrderAction,
+    OrderKind, OrderState, OrderTicket, Position, PriceSeries, SearchHit, Security, SecurityDetails,
+    TimeInForce, TradeOrder,
 };
 // fire's `Quote`, aliased so it does not collide with ibapi's `Quote` (which
 // the prelude glob also brings in). The two are never confused: `Quote` below
 // is ibapi's (ticks folded into one), `FireQuote` is fire's domain type.
 use crate::broker::Quote as FireQuote;
+
+// ibapi internals the adapter maps against, aliased so fire's domain types
+// (same concepts, different names) never collide with them.
+use ibapi::market_data::historical::{
+    Bar as IbBar, BarSize as IbBarSize, BarTimestamp, Duration as IbHistoryDuration,
+    WhatToShow as IbWhatToShow,
+};
+use ibapi::orders::{
+    Action, CancelOrder, CompletedOrder as IbCompletedOrder, Executions, ExecutionData,
+    ExecutionSide, Order as IbOrder, OrderData, OrderStatus, OrderStatusKind, OrderType,
+    TimeInForce as IbTimeInForce,
+};
 
 /// How long to wait for IBKR to finish a one-shot price snapshot. IBKR ends a
 /// snapshot on its own within ~11s at the latest; this only bounds a snapshot
@@ -43,6 +58,85 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 const SEARCH_PACE: Duration = Duration::from_secs(1);
 static SEARCH_PACING: tokio::sync::Mutex<Option<std::time::Instant>> =
     tokio::sync::Mutex::const_new(None);
+
+/// Vendor pacing rules for `reqHistoricalData` (docs: market-data-limitations):
+/// no identical request within 15 s, at most 6 requests per contract within
+/// 2 s, and at most 60 requests within any 10 minutes. The rules are vendor
+/// facts, so they live in the adapter — and process-wide, because every web
+/// request builds its own broker and they must not be able to out-pace each
+/// other. The 400 ms global gap keeps any 2 s window at ≤ 5 requests (under
+/// the per-contract 6); the sliding window enforces the 60/10 min cap.
+const HISTORY_MIN_GAP: Duration = Duration::from_millis(400);
+const HISTORY_IDENTICAL_GAP: Duration = Duration::from_secs(15);
+const HISTORY_WINDOW: Duration = Duration::from_secs(600);
+const HISTORY_WINDOW_MAX: usize = 60;
+
+/// State of the process-wide historical pacer: the last (planned) send time,
+/// recent request keys with their planned send times (for the 15 s
+/// identical-request rule), and the send times inside the current 10-minute
+/// window.
+struct HistoryPacer {
+    last: Option<std::time::Instant>,
+    recent: Vec<(String, std::time::Instant)>,
+    window: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl HistoryPacer {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            recent: Vec::new(),
+            window: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+/// Pure pacing decision: given `now`, the request `key` and the current
+/// `state`, return how long to wait before sending, and record the planned
+/// send time in `state`. Planned (not actual) send times are recorded so
+/// concurrent callers that sleep outside the lock still pace each other.
+fn history_pace(now: std::time::Instant, key: &str, state: &mut HistoryPacer) -> Duration {
+    let mut wait = Duration::ZERO;
+    // Identical-request rule: same key sent within the last 15 s.
+    state
+        .recent
+        .retain(|(_, t)| now.saturating_duration_since(*t) < HISTORY_IDENTICAL_GAP);
+    if let Some((_, t)) = state.recent.iter().find(|(k, _)| k == key) {
+        let since = now.saturating_duration_since(*t);
+        if since < HISTORY_IDENTICAL_GAP {
+            wait = wait.max(HISTORY_IDENTICAL_GAP - since);
+        }
+    }
+    // Global minimum gap between any two historical requests.
+    if let Some(last_at) = state.last {
+        let since = now.saturating_duration_since(last_at);
+        if since < HISTORY_MIN_GAP {
+            wait = wait.max(HISTORY_MIN_GAP - since);
+        }
+    }
+    // Rolling 10-minute window cap (oldest at the front).
+    while state
+        .window
+        .front()
+        .is_some_and(|t| now.saturating_duration_since(*t) > HISTORY_WINDOW)
+    {
+        state.window.pop_front();
+    }
+    if state.window.len() >= HISTORY_WINDOW_MAX {
+        if let Some(oldest) = state.window.front() {
+            let free_in = HISTORY_WINDOW.saturating_sub(now.saturating_duration_since(*oldest));
+            wait = wait.max(free_in);
+        }
+    }
+    let send_at = now + wait;
+    state.last = Some(send_at);
+    state.recent.push((key.to_string(), send_at));
+    state.window.push_back(send_at);
+    wait
+}
+
+static HISTORY_PACING: tokio::sync::Mutex<HistoryPacer> =
+    tokio::sync::Mutex::const_new(HistoryPacer::new());
 
 /// An ISIN is 12 characters: a two-letter country code followed by ten
 /// alphanumeric ones. Shape-checking lets the search route identifiers down
@@ -119,9 +213,296 @@ fn details_from(d: &ibapi::contracts::ContractDetails) -> SecurityDetails {
     }
 }
 
+/// How long to wait for the broker to acknowledge a placed order (an active
+/// or terminal status). The order keeps working after this; the timeout only
+/// bounds the wait for the acknowledgement.
+const ORDER_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait for a cancel confirmation.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long to wait for the first account-PnL row.
+const PNL_TIMEOUT: Duration = Duration::from_secs(15);
+
+// ---------------------------------------------------------------------------
+// Mapping helpers — fire type <-> ibapi type, all in this module
+// ---------------------------------------------------------------------------
+
+fn security_from_contract(c: &Contract) -> Security {
+    Security {
+        symbol: c.symbol.0.clone(),
+        exchange: c.exchange.0.clone(),
+    }
+}
+
+fn ib_bar_size(size: BarSize) -> IbBarSize {
+    match size {
+        BarSize::Sec1 => IbBarSize::Sec,
+        BarSize::Sec5 => IbBarSize::Sec5,
+        BarSize::Sec10 => IbBarSize::Sec10,
+        BarSize::Sec15 => IbBarSize::Sec15,
+        BarSize::Sec30 => IbBarSize::Sec30,
+        BarSize::Min1 => IbBarSize::Min,
+        BarSize::Min2 => IbBarSize::Min2,
+        BarSize::Min3 => IbBarSize::Min3,
+        BarSize::Min4 => IbBarSize::Min4,
+        BarSize::Min5 => IbBarSize::Min5,
+        BarSize::Min10 => IbBarSize::Min10,
+        BarSize::Min15 => IbBarSize::Min15,
+        BarSize::Min20 => IbBarSize::Min20,
+        BarSize::Min30 => IbBarSize::Min30,
+        BarSize::Hour1 => IbBarSize::Hour,
+        BarSize::Hour2 => IbBarSize::Hour2,
+        BarSize::Hour4 => IbBarSize::Hour4,
+        BarSize::Hour8 => IbBarSize::Hour8,
+        BarSize::Day => IbBarSize::Day,
+        BarSize::Week => IbBarSize::Week,
+        BarSize::Month => IbBarSize::Month,
+    }
+}
+
+/// A span as an ibapi duration. Vendor fact (error 321, verified live): a
+/// duration expressed in seconds greater than 86400 is rejected, so anything
+/// longer than a day goes out in days (rounded up when it is not a whole
+/// number of days — over-requesting is harmless, callers bound the result).
+fn ib_history_duration(span: time::Duration) -> IbHistoryDuration {
+    const DAY: i64 = 86_400;
+    let secs = span.whole_seconds().clamp(1, i64::from(i32::MAX));
+    if secs <= DAY {
+        IbHistoryDuration::seconds(secs as i32)
+    } else if secs % DAY == 0 {
+        IbHistoryDuration::days((secs / DAY) as i32)
+    } else {
+        IbHistoryDuration::days(((secs + DAY - 1) / DAY) as i32)
+    }
+}
+
+fn ib_series(series: PriceSeries) -> IbWhatToShow {
+    match series {
+        PriceSeries::Trades => IbWhatToShow::Trades,
+        PriceSeries::Midpoint => IbWhatToShow::MidPoint,
+        PriceSeries::Bid => IbWhatToShow::Bid,
+        PriceSeries::Ask => IbWhatToShow::Ask,
+        PriceSeries::BidAsk => IbWhatToShow::BidAsk,
+    }
+}
+
+fn bar_from(b: &IbBar) -> Bar {
+    let time = match &b.date {
+        // Daily-and-up bars carry the trading day; normalise to midnight UTC
+        // so every bar's timestamp is an instant.
+        BarTimestamp::Date(d) => d
+            .with_hms(0, 0, 0)
+            .expect("midnight is a valid time")
+            .assume_utc(),
+        BarTimestamp::DateTime(dt) => *dt,
+    };
+    Bar {
+        time,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: b.volume,
+        wap: b.wap,
+    }
+}
+
+fn ib_action(action: OrderAction) -> Action {
+    match action {
+        OrderAction::Buy => Action::Buy,
+        OrderAction::Sell => Action::Sell,
+        OrderAction::SellShort => Action::SellShort,
+        OrderAction::SellLong => Action::SellLong,
+    }
+}
+
+fn action_from(action: &Action) -> OrderAction {
+    match action {
+        Action::Buy => OrderAction::Buy,
+        Action::Sell => OrderAction::Sell,
+        Action::SellShort => OrderAction::SellShort,
+        Action::SellLong => OrderAction::SellLong,
+    }
+}
+
+fn ib_tif(tif: &TimeInForce) -> IbTimeInForce {
+    match tif {
+        TimeInForce::Day => IbTimeInForce::Day,
+        TimeInForce::GoodTillCanceled => IbTimeInForce::GoodTillCanceled,
+        TimeInForce::ImmediateOrCancel => IbTimeInForce::ImmediateOrCancel,
+        TimeInForce::FillOrKill => IbTimeInForce::FillOrKill,
+        TimeInForce::OnOpen => IbTimeInForce::OnOpen,
+        TimeInForce::GoodTillDate => IbTimeInForce::GoodTillDate,
+        TimeInForce::Other(code) => IbTimeInForce::Unknown(code.clone()),
+    }
+}
+
+fn tif_from(tif: &IbTimeInForce) -> TimeInForce {
+    match tif {
+        IbTimeInForce::Day => TimeInForce::Day,
+        IbTimeInForce::GoodTillCanceled => TimeInForce::GoodTillCanceled,
+        IbTimeInForce::ImmediateOrCancel => TimeInForce::ImmediateOrCancel,
+        IbTimeInForce::FillOrKill => TimeInForce::FillOrKill,
+        IbTimeInForce::OnOpen => TimeInForce::OnOpen,
+        IbTimeInForce::GoodTillDate => TimeInForce::GoodTillDate,
+        other => TimeInForce::Other(other.as_str().to_string()),
+    }
+}
+
+/// fire's [`OrderKind`] -> ibapi's (order type, limit price, aux/stop price).
+fn ib_order_kind(kind: &OrderKind) -> (OrderType, Option<f64>, Option<f64>) {
+    match kind {
+        OrderKind::Market => (OrderType::Market, None, None),
+        OrderKind::Limit { limit_price } => (OrderType::Limit, Some(*limit_price), None),
+        OrderKind::Stop { stop_price } => (OrderType::Stop, None, Some(*stop_price)),
+        OrderKind::StopLimit {
+            stop_price,
+            limit_price,
+        } => (OrderType::StopLimit, Some(*limit_price), Some(*stop_price)),
+        OrderKind::MarketIfTouched { trigger_price } => {
+            (OrderType::MarketIfTouched, None, Some(*trigger_price))
+        }
+        OrderKind::LimitIfTouched {
+            trigger_price,
+            limit_price,
+        } => (OrderType::LimitIfTouched, Some(*limit_price), Some(*trigger_price)),
+        OrderKind::MarketToLimit => (OrderType::MarketToLimit, None, None),
+        OrderKind::MarketOnClose => (OrderType::MarketOnClose, None, None),
+        OrderKind::LimitOnClose { limit_price } => (OrderType::LimitOnClose, Some(*limit_price), None),
+        OrderKind::Other(code) => (OrderType::Unknown(code.clone()), None, None),
+    }
+}
+
+/// ibapi's order record -> fire's [`OrderKind`], best effort on the prices.
+fn order_kind_from(order: &IbOrder) -> OrderKind {
+    let limit = order.limit_price;
+    let aux = order.aux_price;
+    match order.order_type.as_ref() {
+        None => OrderKind::Market,
+        Some(OrderType::Market) => OrderKind::Market,
+        Some(OrderType::Limit) => OrderKind::Limit {
+            limit_price: limit.unwrap_or(0.0),
+        },
+        Some(OrderType::Stop) => OrderKind::Stop {
+            stop_price: aux.unwrap_or(0.0),
+        },
+        Some(OrderType::StopLimit) => OrderKind::StopLimit {
+            stop_price: aux.unwrap_or(0.0),
+            limit_price: limit.unwrap_or(0.0),
+        },
+        Some(OrderType::MarketIfTouched) => OrderKind::MarketIfTouched {
+            trigger_price: aux.unwrap_or(0.0),
+        },
+        Some(OrderType::LimitIfTouched) => OrderKind::LimitIfTouched {
+            trigger_price: aux.unwrap_or(0.0),
+            limit_price: limit.unwrap_or(0.0),
+        },
+        Some(OrderType::MarketToLimit) => OrderKind::MarketToLimit,
+        Some(OrderType::MarketOnClose) => OrderKind::MarketOnClose,
+        Some(OrderType::LimitOnClose) => OrderKind::LimitOnClose {
+            limit_price: limit.unwrap_or(0.0),
+        },
+        Some(other) => OrderKind::Other(other.as_str().to_string()),
+    }
+}
+
+/// fire's [`TradeOrder`] -> an ibapi order ready to transmit.
+fn ib_order(order: &TradeOrder) -> IbOrder {
+    let (order_type, limit_price, aux_price) = ib_order_kind(&order.kind);
+    IbOrder {
+        action: ib_action(order.action),
+        total_quantity: order.quantity,
+        order_type: Some(order_type),
+        limit_price,
+        aux_price,
+        tif: ib_tif(&order.time_in_force),
+        outside_rth: order.outside_regular_hours,
+        order_ref: order.reference.clone(),
+        transmit: true,
+        ..Default::default()
+    }
+}
+
+fn order_state_from(status: &OrderStatusKind) -> OrderState {
+    match status {
+        OrderStatusKind::ApiPending => OrderState::ApiPending,
+        OrderStatusKind::PendingSubmit => OrderState::PendingSubmit,
+        OrderStatusKind::PendingCancel => OrderState::PendingCancel,
+        OrderStatusKind::PreSubmitted => OrderState::PreSubmitted,
+        OrderStatusKind::Submitted => OrderState::Submitted,
+        OrderStatusKind::ApiCancelled => OrderState::ApiCancelled,
+        OrderStatusKind::Cancelled => OrderState::Cancelled,
+        OrderStatusKind::Filled => OrderState::Filled,
+        OrderStatusKind::Inactive => OrderState::Inactive,
+        OrderStatusKind::Unknown(text) => OrderState::Unknown(text.clone()),
+    }
+}
+
+fn open_order_from(data: &OrderData, status: Option<&OrderStatus>) -> OpenOrder {
+    let order = &data.order;
+    OpenOrder {
+        order_id: order.order_id,
+        security: security_from_contract(&data.contract),
+        action: action_from(&order.action),
+        quantity: order.total_quantity,
+        kind: order_kind_from(order),
+        state: status
+            .map(|s| order_state_from(&s.status))
+            .unwrap_or(OrderState::Submitted),
+        filled: status.map(|s| s.filled).unwrap_or(0.0),
+        remaining: status.map(|s| s.remaining).unwrap_or(order.total_quantity),
+        average_fill_price: status.and_then(|s| s.average_fill_price),
+        time_in_force: tif_from(&order.tif),
+        reference: order.order_ref.clone(),
+    }
+}
+
+fn completed_from(c: &IbCompletedOrder) -> CompletedOrderInfo {
+    let order = &c.order;
+    CompletedOrderInfo {
+        order_id: order.order_id,
+        security: security_from_contract(&c.contract),
+        action: action_from(&order.action),
+        // On a completed record `total_quantity` is the *unfilled* remainder,
+        // so the ordered size is filled + remainder.
+        quantity: order.total_quantity + order.filled_quantity,
+        kind: order_kind_from(order),
+        state: order_state_from(&c.order_state.status),
+        status_detail: c.order_state.completed_status.clone(),
+        filled: order.filled_quantity,
+        remaining: order.total_quantity,
+        commission_and_fees: c.order_state.commission_and_fees,
+    }
+}
+
+fn execution_from(data: &ExecutionData) -> Execution {
+    let e = &data.execution;
+    Execution {
+        order_id: e.order_id,
+        execution_id: e.execution_id.clone(),
+        security: security_from_contract(&data.contract),
+        side: match e.side {
+            ExecutionSide::Bought => OrderAction::Buy,
+            ExecutionSide::Sold => OrderAction::Sell,
+        },
+        quantity: e.shares,
+        price: e.price,
+        time: e.time_utc(),
+        account: e.account.clone(),
+        exchange: e.exchange.clone(),
+        cumulative_quantity: e.cumulative_quantity,
+        average_price: e.average_price,
+        is_liquidation: e.is_liquidation,
+    }
+}
+
 /// A [`Broker`] backed by a live IBKR connection.
 pub struct IbkrBroker {
     client: Client,
+    /// Contracts resolved with their currency, keyed by fire's [`Security`] —
+    /// resolving costs a paced symbol search, too expensive to repeat per call.
+    resolved: tokio::sync::Mutex<std::collections::HashMap<Security, Contract>>,
 }
 
 impl IbkrBroker {
@@ -134,7 +515,10 @@ impl IbkrBroker {
         let client = Client::connect(addr, client_id)
             .await
             .map_err(|e| BrokerError::BrokerUnavailable(e.to_string()))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            resolved: Default::default(),
+        })
     }
 }
 
@@ -330,17 +714,7 @@ impl Broker for IbkrBroker {
             return self.search_by_isin(pattern).await;
         }
 
-        // Honor IBKR's one-per-second pacing across every broker instance.
-        let mut _gate = SEARCH_PACING.lock().await;
-        if let Some(start) = *_gate {
-            let since = start.elapsed();
-            if since < SEARCH_PACE {
-                tokio::time::sleep(SEARCH_PACE - since).await;
-            }
-        }
-        *_gate = Some(std::time::Instant::now());
-
-        let descriptions = self.client.matching_symbols(pattern).await?;
+        let descriptions = self.matching_symbols_paced(pattern).await?;
         // The search also returns placeholder hits with no contract behind
         // them (conId 0, empty symbol — untradeable stubs); only resolvable
         // listings are candidates.
@@ -371,9 +745,337 @@ impl Broker for IbkrBroker {
         };
         Ok(details_from(d))
     }
+
+    async fn contract_details(&self, security: &Security) -> Result<SecurityDetails, BrokerError> {
+        let contract = self.stock_contract_resolved(security).await?;
+        let details = self.client.contract_details(&contract).fetch().await?;
+        let Some(d) = details.first() else {
+            return Err(BrokerError::SecurityNotFound(security.symbol.clone()));
+        };
+        Ok(details_from(d))
+    }
+
+    async fn account_values(&self) -> Result<Vec<AccountValue>, BrokerError> {
+        let accounts = self.client.managed_accounts().await?;
+        let Some(account) = accounts.first() else {
+            return Ok(Vec::new());
+        };
+        let mut stream = self
+            .client
+            .account_updates(account.as_str())
+            .await?
+            .filter_data();
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item? {
+                AccountUpdate::AccountValue(v) => out.push(AccountValue {
+                    tag: v.key,
+                    value: v.value,
+                    currency: v.currency,
+                }),
+                AccountUpdate::End => break,
+                AccountUpdate::PortfolioValue(_) | AccountUpdate::UpdateTime(_) => {}
+            }
+        }
+        Ok(out)
+    }
+
+    async fn account_pnl(&self) -> Result<AccountPnL, BrokerError> {
+        let accounts = self.client.managed_accounts().await?;
+        let Some(account) = accounts.first() else {
+            return Err(BrokerError::Other("no managed accounts".to_string()));
+        };
+        // reqPnL is a streaming request; take the first row, then drop the
+        // subscription (dropping releases the server-side route).
+        let mut stream = self
+            .client
+            .pnl(account.as_str())
+            .subscribe()
+            .await?
+            .filter_data();
+        let row = tokio::time::timeout(PNL_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| BrokerError::Timeout("account pnl".to_string()))?
+            .ok_or_else(|| BrokerError::Other("pnl stream ended immediately".to_string()))??;
+        Ok(AccountPnL {
+            daily: row.daily_pnl,
+            unrealized: row.unrealized_pnl,
+            realized: row.realized_pnl,
+        })
+    }
+
+    async fn server_time(&self) -> Result<time::OffsetDateTime, BrokerError> {
+        Ok(self.client.server_time().await?)
+    }
+
+    async fn history(&self, request: &HistoryRequest) -> Result<Vec<Bar>, BrokerError> {
+        if let HistorySpan::Back(span) = &request.span {
+            if span.whole_seconds() <= 0 {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "history span must be positive, got {span:?}"
+                )));
+            }
+        }
+        let contract = self.stock_contract_resolved(&request.security).await?;
+        let base = self
+            .client
+            .historical_data(&contract, ib_bar_size(request.bar_size));
+        let hours = if request.regular_hours_only {
+            TradingHours::Regular
+        } else {
+            TradingHours::Extended
+        };
+        // The pacing key identifies the request for the 15 s identical-request
+        // rule; the pacer is consulted right before each send.
+        let pace_key = format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+            request.security.symbol,
+            request.security.exchange,
+            request.bar_size,
+            request.span,
+            request.series,
+            request.regular_hours_only
+        );
+        // `duration` and `between` produce different builder types, so each
+        // arm fetches its own request.
+        let data = match &request.span {
+            HistorySpan::Back(span) => {
+                self.pace_historical(&pace_key).await;
+                base.duration(ib_history_duration(*span))
+                    .what_to_show(ib_series(request.series))
+                    .trading_hours(hours)
+                    .fetch()
+                    .await?
+            }
+            HistorySpan::Window { start, end } => {
+                self.pace_historical(&pace_key).await;
+                base.between(*start, *end)
+                    .what_to_show(ib_series(request.series))
+                    .trading_hours(hours)
+                    .fetch()
+                    .await?
+            }
+        };
+        Ok(data.bars.iter().map(bar_from).collect())
+    }
+
+    async fn earliest_bar(
+        &self,
+        security: &Security,
+        series: PriceSeries,
+    ) -> Result<time::OffsetDateTime, BrokerError> {
+        let contract = self.stock_contract_resolved(security).await?;
+        Ok(self
+            .client
+            .head_timestamp(&contract, ib_series(series), TradingHours::Regular)
+            .await?)
+    }
+
+    async fn next_order_id(&self) -> Result<i32, BrokerError> {
+        Ok(self.client.next_valid_order_id().await?)
+    }
+
+    async fn place_order(&self, order: &TradeOrder) -> Result<OrderTicket, BrokerError> {
+        let order_id = self.client.next_valid_order_id().await?;
+        // Orders need the currency spelled out (vendor error 200 on an
+        // ambiguous SMART contract), so resolve like the read paths do.
+        let contract = self.stock_contract_resolved(&order.security).await?;
+        let ib_order = ib_order(order);
+        let mut stream = self
+            .client
+            .place_order(order_id, &contract, &ib_order)
+            .await?
+            .filter_data();
+        // Acknowledge on the first active or terminal status; until then the
+        // broker has not committed to the order.
+        let deadline = tokio::time::Instant::now() + ORDER_ACK_TIMEOUT;
+        loop {
+            let item = tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| BrokerError::Timeout(format!("ack of order {order_id}")))?
+                .ok_or_else(|| {
+                    BrokerError::Other(format!("order {order_id} stream ended before ack"))
+                })??;
+            if let PlaceOrder::OrderStatus(s) = item {
+                if s.status.is_active() || s.status.is_terminal() {
+                    // Dropping the stream releases the update subscription;
+                    // the order itself stays working (transmit = true).
+                    return Ok(OrderTicket {
+                        order_id,
+                        state: order_state_from(&s.status),
+                        filled: s.filled,
+                        remaining: s.remaining,
+                        average_fill_price: s.average_fill_price,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn await_fill(
+        &self,
+        order_id: i32,
+        timeout: Duration,
+    ) -> Result<FillOutcome, BrokerError> {
+        use ibapi::orders::OrderOutcome;
+        Ok(match self.client.wait_for_fill(order_id, timeout).await? {
+            OrderOutcome::Filled(s) => FillOutcome::Filled {
+                filled: s.filled,
+                average_price: s.average_fill_price,
+            },
+            OrderOutcome::Ended(s) => FillOutcome::Ended {
+                state: order_state_from(&s.status),
+                filled: s.filled,
+            },
+            OrderOutcome::TimedOut(s) => FillOutcome::TimedOut {
+                state: s.map(|st| order_state_from(&st.status)),
+            },
+            OrderOutcome::Rejected(n) => FillOutcome::Rejected(n.to_string()),
+            OrderOutcome::PendingCreation(n) => {
+                FillOutcome::Rejected(format!("pending creation after reconnect: {n}"))
+            }
+        })
+    }
+
+    async fn cancel_order(&self, order_id: i32) -> Result<(), BrokerError> {
+        let mut stream = self.client.cancel_order(order_id).await?.filter_data();
+        let deadline = tokio::time::Instant::now() + CANCEL_TIMEOUT;
+        loop {
+            let item = tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| BrokerError::Timeout(format!("cancel of order {order_id}")))?;
+            match item {
+                // The reply stream ended without a terminal status: nothing
+                // left to cancel.
+                None => return Ok(()),
+                Some(Err(e)) => return Err(e.into()),
+                Some(Ok(CancelOrder::OrderStatus(s))) => {
+                    if s.status.is_terminal() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn cancel_all_orders(&self) -> Result<(), BrokerError> {
+        self.client.global_cancel().await?;
+        Ok(())
+    }
+
+    async fn open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError> {
+        let mut stream = self.client.open_orders().await?.filter_data();
+        let mut rows: Vec<OrderData> = Vec::new();
+        let mut statuses: std::collections::HashMap<i32, OrderStatus> = Default::default();
+        while let Some(item) = stream.next().await {
+            match item? {
+                Orders::OpenOrder(d) => rows.push(d),
+                Orders::OrderStatus(s) => {
+                    statuses.insert(s.order_id, s);
+                }
+            }
+        }
+        Ok(rows
+            .iter()
+            .map(|d| open_order_from(d, statuses.get(&d.order.order_id)))
+            .collect())
+    }
+
+    async fn completed_orders(&self, api_only: bool) -> Result<Vec<CompletedOrderInfo>, BrokerError> {
+        let which = if api_only { ApiOnly::Yes } else { ApiOnly::No };
+        let mut stream = self.client.completed_orders(which).await?.filter_data();
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            out.push(completed_from(&item?));
+        }
+        Ok(out)
+    }
+
+    async fn executions(
+        &self,
+        since: Option<time::OffsetDateTime>,
+        last_n_days: i32,
+    ) -> Result<Vec<Execution>, BrokerError> {
+        // The broker caps the window at 7 days and a `time` filter never
+        // extends the days it covers, so clamp here rather than send a
+        // silently-empty request.
+        let filter = ibapi::orders::ExecutionFilter {
+            time: since,
+            last_n_days: last_n_days.clamp(0, 7),
+            ..Default::default()
+        };
+        let mut stream = self.client.executions(filter).await?.filter_data();
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let Executions::ExecutionData(d) = item? {
+                out.push(execution_from(&d));
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl IbkrBroker {
+    /// `reqMatchingSymbols` under the vendor's one-per-second pacing, shared
+    /// by every broker instance in the process.
+    async fn matching_symbols_paced(
+        &self,
+        pattern: &str,
+    ) -> Result<Vec<ibapi::contracts::ContractDescription>, BrokerError> {
+        let mut _gate = SEARCH_PACING.lock().await;
+        if let Some(start) = *_gate {
+            let since = start.elapsed();
+            if since < SEARCH_PACE {
+                tokio::time::sleep(SEARCH_PACE - since).await;
+            }
+        }
+        *_gate = Some(std::time::Instant::now());
+        Ok(self.client.matching_symbols(pattern).await?)
+    }
+
+    /// Resolve a fire [`Security`] to a fully-specified stock contract,
+    /// currency included. Vendor fact (error 200, verified live): historical
+    /// and contract-details requests for a SMART-routed stock are rejected as
+    /// ambiguous without a currency, so the currency comes from a paced symbol
+    /// search — preferring the listing on the security's own exchange.
+    async fn stock_contract_resolved(&self, security: &Security) -> Result<Contract, BrokerError> {
+        if let Some(contract) = self.resolved.lock().await.get(security) {
+            return Ok(contract.clone());
+        }
+        let descriptions = self.matching_symbols_paced(&security.symbol).await?;
+        let desc = descriptions
+            .iter()
+            .find(|d| d.contract.primary_exchange.0 == security.exchange)
+            .or_else(|| descriptions.iter().find(|d| d.contract.symbol.0 == security.symbol))
+            .or_else(|| descriptions.first())
+            .ok_or_else(|| BrokerError::SecurityNotFound(security.symbol.clone()))?;
+        let contract = ContractBuilder::new()
+            .symbol(security.symbol.as_str())
+            .security_type(SecurityType::Stock)
+            .exchange(security.exchange.as_str())
+            .currency(desc.contract.currency.0.as_str())
+            .build()
+            .map_err(|_| BrokerError::SecurityNotFound(security.symbol.clone()))?;
+        self.resolved
+            .lock()
+            .await
+            .insert(security.clone(), contract.clone());
+        Ok(contract)
+    }
+
+    /// Enforce the historical-data pacing rules for one request identified by
+    /// `key`, process-wide. Sleeps outside the lock; planned send times in
+    /// the pacer keep concurrent callers correctly spaced.
+    async fn pace_historical(&self, key: &str) {
+        let wait = {
+            let mut pacer = HISTORY_PACING.lock().await;
+            history_pace(std::time::Instant::now(), key, &mut pacer)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// ISIN lookup via contract details. IBKR answers with one row per listing
     /// venue — and repeats rows within a venue — so dedupe on conid, first
     /// wins.
@@ -405,6 +1107,7 @@ impl IbkrBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::{date, datetime};
 
     /// The search routes identifier-shaped input down the contract-details
     /// path; everything else is a ticker/company search. Fictional ISINs only.
@@ -418,5 +1121,186 @@ mod tests {
         assert!(!looks_like_isin("AB12345678901")); // 13 chars
         assert!(!looks_like_isin("1B1234567890")); // country code not alphabetic
         assert!(!looks_like_isin("AB12345-6789")); // punctuation
+    }
+
+    #[test]
+    fn bar_from_normalises_daily_bars_to_midnight_utc() {
+        let ib = IbBar {
+            date: BarTimestamp::Date(date!(2026 - 12 - 15)),
+            open: 100.0,
+            high: 110.0,
+            low: 99.0,
+            close: 108.0,
+            volume: Some(1234.0),
+            wap: Some(105.0),
+            count: Some(42),
+        };
+        let bar = bar_from(&ib);
+        assert_eq!(bar.time, datetime!(2026 - 12 - 15 0:00 UTC));
+        assert_eq!(bar.close, 108.0);
+        assert_eq!(bar.volume, Some(1234.0));
+    }
+
+    #[test]
+    fn bar_from_keeps_intraday_timestamps() {
+        let ib = IbBar {
+            date: BarTimestamp::DateTime(datetime!(2026 - 12 - 15 14:30 UTC)),
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: None,
+            wap: None,
+            count: None,
+        };
+        let bar = bar_from(&ib);
+        assert_eq!(bar.time, datetime!(2026 - 12 - 15 14:30 UTC));
+        assert_eq!(bar.volume, None);
+    }
+
+    /// Every fire order kind survives the round trip through ibapi's order.
+    #[test]
+    fn order_kind_round_trips() {
+        let kinds = [
+            OrderKind::Market,
+            OrderKind::Limit { limit_price: 10.5 },
+            OrderKind::Stop { stop_price: 9.0 },
+            OrderKind::StopLimit { stop_price: 9.0, limit_price: 9.5 },
+            OrderKind::MarketIfTouched { trigger_price: 8.0 },
+            OrderKind::LimitIfTouched { trigger_price: 8.0, limit_price: 8.5 },
+            OrderKind::MarketToLimit,
+            OrderKind::MarketOnClose,
+            OrderKind::LimitOnClose { limit_price: 11.0 },
+        ];
+        for kind in kinds {
+            let (order_type, limit, aux) = ib_order_kind(&kind);
+            let order = IbOrder {
+                order_type: Some(order_type),
+                limit_price: limit,
+                aux_price: aux,
+                ..Default::default()
+            };
+            assert_eq!(order_kind_from(&order), kind);
+        }
+        // Unmodelled types round-trip as Other(wire code).
+        let (order_type, _, _) = ib_order_kind(&OrderKind::Other("PEG BENCH".to_string()));
+        let order = IbOrder { order_type: Some(order_type), ..Default::default() };
+        assert_eq!(order_kind_from(&order), OrderKind::Other("PEG BENCH".to_string()));
+    }
+
+    #[test]
+    fn ib_order_carries_fire_fields() {
+        let fire = TradeOrder {
+            security: Security { symbol: "ZZZ".into(), exchange: "SMART".into() },
+            action: OrderAction::Buy,
+            quantity: 2.0,
+            kind: OrderKind::Limit { limit_price: 400.0 },
+            time_in_force: TimeInForce::GoodTillCanceled,
+            outside_regular_hours: true,
+            reference: "rebalance-42".into(),
+        };
+        let order = ib_order(&fire);
+        assert_eq!(order.action, Action::Buy);
+        assert_eq!(order.total_quantity, 2.0);
+        assert_eq!(order.order_type, Some(OrderType::Limit));
+        assert_eq!(order.limit_price, Some(400.0));
+        assert_eq!(order.tif, IbTimeInForce::GoodTillCanceled);
+        assert!(order.outside_rth);
+        assert_eq!(order.order_ref, "rebalance-42");
+        assert!(order.transmit);
+    }
+
+    #[test]
+    fn order_states_map_both_ways() {
+        assert_eq!(order_state_from(&OrderStatusKind::Submitted), OrderState::Submitted);
+        assert_eq!(order_state_from(&OrderStatusKind::Filled), OrderState::Filled);
+        assert_eq!(
+            order_state_from(&OrderStatusKind::Unknown("Weird".into())),
+            OrderState::Unknown("Weird".into())
+        );
+        assert!(OrderState::Filled.is_terminal());
+        assert!(OrderState::Cancelled.is_terminal());
+        assert!(!OrderState::Submitted.is_terminal());
+    }
+
+    #[test]
+    fn history_duration_avoids_the_86400_second_cap() {
+        // Vendor fact (error 321): durations in seconds above 86400 are
+        // rejected, so longer spans must go out in days.
+        assert_eq!(ib_history_duration(time::Duration::seconds(3600)), IbHistoryDuration::seconds(3600));
+        assert_eq!(ib_history_duration(time::Duration::days(365)), IbHistoryDuration::days(365));
+        assert_eq!(ib_history_duration(time::Duration::hours(25)), IbHistoryDuration::days(2));
+        assert_eq!(ib_history_duration(time::Duration::seconds(0)), IbHistoryDuration::seconds(1));
+    }
+
+    #[test]
+    fn tif_round_trips() {
+        for tif in [
+            TimeInForce::Day,
+            TimeInForce::GoodTillCanceled,
+            TimeInForce::ImmediateOrCancel,
+            TimeInForce::FillOrKill,
+            TimeInForce::OnOpen,
+            TimeInForce::GoodTillDate,
+        ] {
+            assert_eq!(tif_from(&ib_tif(&tif)), tif);
+        }
+        assert_eq!(
+            tif_from(&IbTimeInForce::Auction),
+            TimeInForce::Other("AUC".to_string())
+        );
+    }
+
+    /// The historical pacer enforces the vendor rules: 15 s between
+    /// identical requests, a global minimum gap, and a 60-per-10-min cap.
+    #[test]
+    fn history_pacer_rules() {
+        let t0 = std::time::Instant::now();
+        let mut state = HistoryPacer::new();
+
+        // First request goes immediately.
+        assert_eq!(history_pace(t0, "ZZZ|Day|1Y", &mut state), Duration::ZERO);
+
+        // A different request inside the minimum gap waits out the gap.
+        let wait = history_pace(t0 + Duration::from_millis(100), "ZZZ|Day|30D", &mut state);
+        assert_eq!(wait, Duration::from_millis(300));
+
+        // An identical request inside 15 s waits out the remainder of the 15 s
+        // (the first ZZZ send was planned at t0).
+        let wait = history_pace(t0 + Duration::from_secs(2), "ZZZ|Day|1Y", &mut state);
+        assert_eq!(wait, Duration::from_secs(13)); // planned send: t0 + 15 s
+
+        // Still inside 15 s of that *planned* send, the next identical
+        // request keeps waiting.
+        let wait = history_pace(t0 + Duration::from_secs(16), "ZZZ|Day|1Y", &mut state);
+        assert_eq!(wait, Duration::from_secs(14)); // planned send: t0 + 30 s
+
+        // Once 15 s have passed since the last *planned* send (t0 + 30 s),
+        // the identical rule no longer applies and only the gap can.
+        let wait = history_pace(t0 + Duration::from_secs(46), "ZZZ|Day|1Y", &mut state);
+        assert_eq!(wait, Duration::ZERO);
+    }
+
+    #[test]
+    fn history_pacer_window_cap() {
+        let t0 = std::time::Instant::now();
+        let mut state = HistoryPacer::new();
+        // Fill the window: send 60 requests exactly HISTORY_MIN_GAP apart
+        // (all inside the 10-minute window).
+        for i in 0..HISTORY_WINDOW_MAX {
+            let now = t0 + HISTORY_MIN_GAP * i as u32;
+            assert_eq!(history_pace(now, &format!("s{i}"), &mut state), Duration::ZERO);
+        }
+        // The 61st request must wait until the oldest send leaves the window.
+        let now = t0 + HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32;
+        let wait = history_pace(now, "overflow", &mut state);
+        assert_eq!(
+            wait,
+            HISTORY_WINDOW - HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32
+        );
+        // Once the whole window has slid past, requests flow again.
+        let later = t0 + HISTORY_WINDOW + HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32 + Duration::from_secs(1);
+        let wait = history_pace(later, "after", &mut state);
+        assert!(wait <= HISTORY_MIN_GAP);
     }
 }

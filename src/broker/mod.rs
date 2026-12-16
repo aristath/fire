@@ -24,11 +24,17 @@
 //! 4. Thin and evolutionary. Start small; add on demand; let the file grow
 //!    with the app.
 //!
-//! # Added on demand (not here yet)
+//! # Coverage
 //!
-//! Price history, trade / cash-flow / dividend sync, market hours, and the
-//! order lifecycle (`place_order`, `cancel_order`, …) will join this trait as
-//! the jobs and the planner demand them.
+//! The trait now spans the whole brokerage surface fire needs: account money
+//! and ledger values, positions, live/delayed/historical prices, FX, security
+//! search and reference data, and the full order lifecycle (place, watch,
+//! cancel, open/completed orders, executions). Deposits, withdrawals and
+//! dividends are *not* here — the TWS API does not expose cash transactions;
+//! those come from IBKR Flex (see `FIRE_FLEX_TOKEN`), which is a different
+//! seam. TWS-app conveniences that are not "where my money and securities
+//! live" — scanner, news, the WSH calendar, portfolio analytics, market
+//! depth — stay out too; each is one trait method away if fire ever wants it.
 
 /// A tradeable or quotable instrument, identified the way fire thinks about it.
 ///
@@ -177,6 +183,283 @@ pub struct FxRate {
     pub rate: f64,
 }
 
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+/// Bar granularity for a [`HistoryRequest`], from one second to one month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BarSize {
+    Sec1,
+    Sec5,
+    Sec10,
+    Sec15,
+    Sec30,
+    Min1,
+    Min2,
+    Min3,
+    Min4,
+    Min5,
+    Min10,
+    Min15,
+    Min20,
+    Min30,
+    Hour1,
+    Hour2,
+    Hour4,
+    Hour8,
+    Day,
+    Week,
+    Month,
+}
+
+/// Which price series a [`HistoryRequest`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PriceSeries {
+    /// Trade prices: OHLC plus volume and VWAP.
+    Trades,
+    /// Midpoint of bid and ask.
+    Midpoint,
+    /// Bid quotes only.
+    Bid,
+    /// Ask quotes only.
+    Ask,
+    /// Bid/ask quote pairs.
+    BidAsk,
+}
+
+/// The time window a [`HistoryRequest`] covers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistorySpan {
+    /// How far back from now, e.g. `time::Duration::days(365)`.
+    Back(time::Duration),
+    /// An explicit window.
+    Window {
+        start: time::OffsetDateTime,
+        end: time::OffsetDateTime,
+    },
+}
+
+/// One historical-bars request, in fire's language.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRequest {
+    pub security: Security,
+    pub bar_size: BarSize,
+    pub span: HistorySpan,
+    pub series: PriceSeries,
+    /// Regular trading hours only (`true`) vs including extended hours.
+    pub regular_hours_only: bool,
+}
+
+/// One OHLC bar. Daily-and-up bars carry the trading day (midnight UTC);
+/// intraday bars carry the full timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub time: time::OffsetDateTime,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    /// Traded volume; `None` on series without trade data (bid/ask/...).
+    pub volume: Option<f64>,
+    /// Volume-weighted average price, when the series carries it.
+    pub wap: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------
+// Account detail
+// ---------------------------------------------------------------------------
+
+/// One account value row (tag/value/currency), e.g. `TotalCashValue` in `HKD`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountValue {
+    pub tag: String,
+    pub value: String,
+    pub currency: String,
+}
+
+/// Account-level profit and loss. Any field is `None` when the broker
+/// leaves the figure out.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AccountPnL {
+    pub daily: Option<f64>,
+    pub unrealized: Option<f64>,
+    pub realized: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------
+// Orders
+// ---------------------------------------------------------------------------
+
+/// Which side of the market an order is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrderAction {
+    Buy,
+    Sell,
+    SellShort,
+    SellLong,
+}
+
+/// The order's type and its price parameters, in fire's language. `Other`
+/// carries the broker's own type code for types fire does not model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderKind {
+    Market,
+    Limit { limit_price: f64 },
+    Stop { stop_price: f64 },
+    StopLimit { stop_price: f64, limit_price: f64 },
+    MarketIfTouched { trigger_price: f64 },
+    LimitIfTouched { trigger_price: f64, limit_price: f64 },
+    MarketToLimit,
+    MarketOnClose,
+    LimitOnClose { limit_price: f64 },
+    /// A type fire does not model, by its wire code (e.g. `"PEG BENCH"`).
+    Other(String),
+}
+
+/// How long an order stays working. `Other` carries the broker's own TIF
+/// code for values fire does not model.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TimeInForce {
+    Day,
+    GoodTillCanceled,
+    ImmediateOrCancel,
+    FillOrKill,
+    /// Market/limit on the opening auction.
+    OnOpen,
+    GoodTillDate,
+    /// A TIF fire does not model, by its wire code.
+    Other(String),
+}
+
+/// An order fire wants placed, in fire's language.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeOrder {
+    pub security: Security,
+    pub action: OrderAction,
+    pub quantity: f64,
+    pub kind: OrderKind,
+    pub time_in_force: TimeInForce,
+    /// Allow execution outside regular trading hours.
+    pub outside_regular_hours: bool,
+    /// Free-form tag fire can use to correlate the order (wire `orderRef`).
+    pub reference: String,
+}
+
+/// Where an order stands. Mirrors the broker's states; `Unknown` carries the
+/// broker's own status text for states fire does not model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderState {
+    ApiPending,
+    PendingSubmit,
+    PendingCancel,
+    PreSubmitted,
+    Submitted,
+    ApiCancelled,
+    Cancelled,
+    Filled,
+    Inactive,
+    Unknown(String),
+}
+
+impl OrderState {
+    /// Working states. Note `is_active` and `is_terminal` do not partition
+    /// the variants — `ApiPending` and `Unknown` are neither.
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            OrderState::PreSubmitted
+                | OrderState::PendingSubmit
+                | OrderState::PendingCancel
+                | OrderState::Submitted
+        )
+    }
+
+    /// Terminal states: the order will not change anymore on its own.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            OrderState::ApiCancelled | OrderState::Cancelled | OrderState::Filled | OrderState::Inactive
+        )
+    }
+}
+
+/// Acknowledgement of a placed order: its id and last known state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderTicket {
+    pub order_id: i32,
+    pub state: OrderState,
+    pub filled: f64,
+    pub remaining: f64,
+    pub average_fill_price: Option<f64>,
+}
+
+/// An order currently working at the broker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenOrder {
+    pub order_id: i32,
+    pub security: Security,
+    pub action: OrderAction,
+    /// Quantity originally ordered.
+    pub quantity: f64,
+    pub kind: OrderKind,
+    pub state: OrderState,
+    pub filled: f64,
+    pub remaining: f64,
+    pub average_fill_price: Option<f64>,
+    pub time_in_force: TimeInForce,
+    pub reference: String,
+}
+
+/// An order that has reached a terminal state (filled, cancelled, rejected).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletedOrderInfo {
+    pub order_id: i32,
+    pub security: Security,
+    pub action: OrderAction,
+    /// Quantity originally ordered (filled + unfilled remainder).
+    pub quantity: f64,
+    pub kind: OrderKind,
+    pub state: OrderState,
+    /// The broker's own closing text, e.g. `"Cancelled by Trader"`.
+    pub status_detail: String,
+    pub filled: f64,
+    pub remaining: f64,
+    pub commission_and_fees: Option<f64>,
+}
+
+/// One fill (execution) reported by the broker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Execution {
+    pub order_id: i32,
+    pub execution_id: String,
+    pub security: Security,
+    pub side: OrderAction,
+    pub quantity: f64,
+    pub price: f64,
+    /// When the fill happened, when the broker's time rendering is UTC.
+    pub time: Option<time::OffsetDateTime>,
+    pub account: String,
+    pub exchange: String,
+    pub cumulative_quantity: f64,
+    pub average_price: f64,
+    pub is_liquidation: bool,
+}
+
+/// The outcome of waiting for an order to fill.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FillOutcome {
+    /// Filled completely.
+    Filled { filled: f64, average_price: Option<f64> },
+    /// Ended without filling completely (cancelled, inactive), possibly
+    /// after a partial fill.
+    Ended { state: OrderState, filled: f64 },
+    /// The wait timed out with the order still working; it is left alone.
+    TimedOut { state: Option<OrderState> },
+    /// The broker refused the order outright; carries its message.
+    Rejected(String),
+}
+
 /// Why a broker call failed, in fire's words.
 ///
 /// The adapter maps IBKR's numeric codes and phrases into these; fire's logic
@@ -189,6 +472,11 @@ pub enum BrokerError {
     SecurityNotFound(String),
     /// The security resolved, but no price was reported for it.
     NoPrice(String),
+    /// The broker did not answer within the adapter's own bound.
+    Timeout(String),
+    /// fire asked for something malformed (e.g. a non-positive history
+    /// span); the request was never sent.
+    InvalidRequest(String),
     /// Anything else, carrying the broker's own message for the logs.
     Other(String),
 }
@@ -199,6 +487,8 @@ impl std::fmt::Display for BrokerError {
             BrokerError::BrokerUnavailable(m) => write!(f, "broker unavailable: {m}"),
             BrokerError::SecurityNotFound(m) => write!(f, "security not found: {m}"),
             BrokerError::NoPrice(m) => write!(f, "no price: {m}"),
+            BrokerError::Timeout(m) => write!(f, "broker timeout: {m}"),
+            BrokerError::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             BrokerError::Other(m) => write!(f, "broker error: {m}"),
         }
     }
@@ -262,6 +552,80 @@ pub trait Broker {
     /// add-to-watchlist flow: a [`SearchHit`] identifies the listing, this
     /// fetches everything fire persists about it.
     async fn lookup_security(&self, conid: i32) -> Result<SecurityDetails, BrokerError>;
+
+    /// Stable reference data for one security, looked up by symbol/exchange —
+    /// the same record [`lookup_security`] returns, addressed fire's way.
+    async fn contract_details(&self, security: &Security) -> Result<SecurityDetails, BrokerError>;
+
+    // -- account detail ----------------------------------------------------
+
+    /// Every account value row the broker reports (cash per currency, margin,
+    /// P&L figures, ...), as tag/value/currency rows.
+    async fn account_values(&self) -> Result<Vec<AccountValue>, BrokerError>;
+
+    /// Account-level profit and loss (daily / unrealized / realized).
+    async fn account_pnl(&self) -> Result<AccountPnL, BrokerError>;
+
+    /// The broker's current time.
+    async fn server_time(&self) -> Result<time::OffsetDateTime, BrokerError>;
+
+    // -- history -----------------------------------------------------------
+
+    /// Historical bars for a security, one-shot. The adapter enforces the
+    /// broker's historical-data pacing process-wide (no identical request
+    /// within 15 s, at most 60 requests per rolling 10 minutes); callers
+    /// should still batch a universe into as few, as large requests as fit.
+    async fn history(&self, request: &HistoryRequest) -> Result<Vec<Bar>, BrokerError>;
+
+    /// The earliest bar the broker has for a security/series — how far back
+    /// [`history`] can reach.
+    async fn earliest_bar(
+        &self,
+        security: &Security,
+        series: PriceSeries,
+    ) -> Result<time::OffsetDateTime, BrokerError>;
+
+    // -- orders ------------------------------------------------------------
+
+    /// The next order id the broker will accept (ids are per connection).
+    async fn next_order_id(&self) -> Result<i32, BrokerError>;
+
+    /// Place an order and return once the broker has acknowledged it (an
+    /// active or terminal state seen), not when it fills — use
+    /// [`Broker::await_fill`] for that. If this returns
+    /// [`BrokerError::Timeout`], the order may already be working at the
+    /// broker: recover it via [`Broker::open_orders`] rather than re-sending.
+    async fn place_order(&self, order: &TradeOrder) -> Result<OrderTicket, BrokerError>;
+
+    /// Wait until an order fills, ends, is rejected, or the timeout hits.
+    /// A timeout leaves the order working.
+    async fn await_fill(
+        &self,
+        order_id: i32,
+        timeout: std::time::Duration,
+    ) -> Result<FillOutcome, BrokerError>;
+
+    /// Cancel one working order. Ok once the broker confirms the cancel.
+    async fn cancel_order(&self, order_id: i32) -> Result<(), BrokerError>;
+
+    /// Cancel every working order on the account. Use with care.
+    async fn cancel_all_orders(&self) -> Result<(), BrokerError>;
+
+    /// All orders currently working.
+    async fn open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError>;
+
+    /// Orders that reached a terminal state. `api_only` restricts to orders
+    /// placed through the API.
+    async fn completed_orders(&self, api_only: bool) -> Result<Vec<CompletedOrderInfo>, BrokerError>;
+
+    /// Execution (fill) reports. `since` bounds the window from below,
+    /// `last_n_days` bounds it from above (the broker caps it at 7 days;
+    /// 0 means today only).
+    async fn executions(
+        &self,
+        since: Option<time::OffsetDateTime>,
+        last_n_days: i32,
+    ) -> Result<Vec<Execution>, BrokerError>;
 }
 
 mod ibkr;
