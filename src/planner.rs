@@ -431,7 +431,12 @@ pub fn desired_tranche_stage(dd252: f64, t1: f64, t2: f64, t3: f64) -> i64 {
 
 /// Sentinel's calculate_priority: the EUR gap times a bounded score
 /// multiplier (buys rise with the score, sells fall with it).
-pub fn calculate_priority(action_buy: bool, value_delta_eur: f64, score: f64, weight_pct: f64) -> f64 {
+pub fn calculate_priority(
+    action_buy: bool,
+    value_delta_eur: f64,
+    score: f64,
+    weight_pct: f64,
+) -> f64 {
     let base = value_delta_eur.abs();
     let s = score.clamp(0.0, 1.0);
     let w = (weight_pct / 100.0).clamp(0.0, 1.0);
@@ -549,7 +554,11 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
     let target_eur = e.ideal_weight * planning_total;
     let current_eur = e.current_value_eur;
     let raw_delta = target_eur - current_eur;
-    let delta = if total > 0.0 { raw_delta / total } else { e.ideal_weight };
+    let delta = if total > 0.0 {
+        raw_delta / total
+    } else {
+        e.ideal_weight
+    };
     // No significant change needed — and overweight is never a standalone sell.
     if delta.abs() < 0.0001 || raw_delta <= 0.0 {
         return None;
@@ -576,7 +585,8 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
             None => (0.0, 0.0, 0),
         };
         desired_stage = desired_tranche_stage(dd, p.entry_t1_dd, p.entry_t2_dd, p.entry_t3_dd);
-        let recent_stage = desired_tranche_stage(recent_min, p.entry_t1_dd, p.entry_t2_dd, p.entry_t3_dd);
+        let recent_stage =
+            desired_tranche_stage(recent_min, p.entry_t1_dd, p.entry_t2_dd, p.entry_t3_dd);
         // Event memory: allow entry after rebound if a qualifying dip happened recently.
         if desired_stage <= 0 && cycle_turn == 1 && recent_stage > 0 {
             desired_stage = (recent_stage - 1).max(1);
@@ -590,8 +600,18 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
             Sleeve::Opportunity => p.opp_cooloff_days,
             Sleeve::Core => p.core_cooloff_days,
         };
-        let same_side = if tranche_raising { 0 } else { p.same_side_cooloff_days };
-        if cooloff_blocked(true, cooloff_days, same_side, e.last_trade.as_ref(), input.now) {
+        let same_side = if tranche_raising {
+            0
+        } else {
+            p.same_side_cooloff_days
+        };
+        if cooloff_blocked(
+            true,
+            cooloff_days,
+            same_side,
+            e.last_trade.as_ref(),
+            input.now,
+        ) {
             return None;
         }
     }
@@ -612,7 +632,11 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
             }
             if desired_stage <= e.state.tranche_stage && e.quantity > 0.0 {
                 // Additional accumulation only on very strong opportunities, under the cap.
-                let current_alloc = if total > 0.0 { current_eur / total } else { 0.0 };
+                let current_alloc = if total > 0.0 {
+                    current_eur / total
+                } else {
+                    0.0
+                };
                 if !(score >= p.addon_threshold && current_alloc < p.max_position_pct / 100.0) {
                     return None;
                 }
@@ -677,7 +701,11 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
         lot,
         score,
         rec_conviction: e.conviction(),
-        gap_ratio: if target_eur > 0.0 { raw_delta / target_eur } else { 0.0 },
+        gap_ratio: if target_eur > 0.0 {
+            raw_delta / target_eur
+        } else {
+            0.0
+        },
         sleeve,
         timing_eligible,
         is_new: current_eur <= 1e-6,
@@ -821,10 +849,14 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
             Some(p) if p > 0.0 => p,
             _ => continue,
         };
-        let entry_price = [e.average_cost_eur, e.state.last_entry_price.unwrap_or(0.0), price]
-            .into_iter()
-            .find(|p| *p > 0.0)
-            .unwrap_or(0.0);
+        let entry_price = [
+            e.average_cost_eur,
+            e.state.last_entry_price.unwrap_or(0.0),
+            price,
+        ]
+        .into_iter()
+        .find(|p| *p > 0.0)
+        .unwrap_or(0.0);
         if entry_price <= 0.0 {
             continue;
         }
@@ -842,7 +874,10 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
             (tranche(e.quantity), SellReason::Scaleout18)
         } else if stage >= 1
             && gain > 0.0
-            && e.signal.as_ref().map(|s| s.mom20 < s.mom60).unwrap_or(false)
+            && e.signal
+                .as_ref()
+                .map(|s| s.mom20 < s.mom60)
+                .unwrap_or(false)
         {
             (all(e.quantity), SellReason::MomentumRollover)
         } else if let Some(ts) = e.state.last_entry_ts {
@@ -901,7 +936,8 @@ fn funding_sells(
     existing: &[PlanSell],
 ) -> Vec<PlanSell> {
     let p = &input.params;
-    let existing_conids: std::collections::HashSet<i32> = existing.iter().map(|s| s.conid).collect();
+    let existing_conids: std::collections::HashSet<i32> =
+        existing.iter().map(|s| s.conid).collect();
     let mut cands: Vec<&Entry> = input
         .entries
         .iter()
@@ -985,11 +1021,15 @@ fn deficit_sells(input: &PlanInput, deficit_eur: f64) -> Vec<PlanSell> {
     let mut cands: Vec<&Entry> = input
         .entries
         .iter()
-        .filter(|e| e.allow_sell && e.quantity > 0.0 && e.price_eur.map(|pr| pr > 0.0).unwrap_or(false))
+        .filter(|e| {
+            e.allow_sell && e.quantity > 0.0 && e.price_eur.map(|pr| pr > 0.0).unwrap_or(false)
+        })
         .collect();
     cands.sort_by(|a, b| {
         let key = |e: &Entry| (e.timing(p.timing_contrarian_weight), e.current_value_eur);
-        key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal)
+        key(a)
+            .partial_cmp(&key(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut remaining = deficit_eur;
     let mut out = Vec::new();
@@ -1045,12 +1085,18 @@ fn cash_constrain(
     let base_sells = sells.clone();
 
     let net_sell_proceeds = |sells: &[PlanSell]| -> f64 {
-        sells.iter().map(|s| s.value_eur - fee_of(s.value_eur, p)).sum()
+        sells
+            .iter()
+            .map(|s| s.value_eur - fee_of(s.value_eur, p))
+            .sum()
     };
     let mut budget = (input.cash_eur - input.cash_hold_eur + net_sell_proceeds(&sells)).max(0.0);
 
-    let total_buy_cost =
-        |buys: &[BuyRec]| -> f64 { buys.iter().map(|b| b.value_eur + fee_of(b.value_eur, p)).sum() };
+    let total_buy_cost = |buys: &[BuyRec]| -> f64 {
+        buys.iter()
+            .map(|b| b.value_eur + fee_of(b.value_eur, p))
+            .sum()
+    };
     if total_buy_cost(&buys) <= budget {
         let out = buys
             .into_iter()
@@ -1197,7 +1243,13 @@ fn select_executable(
     }
     if input.fallback_due {
         for cand in buys.iter().filter(|r| !r.timing_eligible) {
-            let (s, b) = cash_constrain(input, planning_total, sells.clone(), vec![cand.clone()], true);
+            let (s, b) = cash_constrain(
+                input,
+                planning_total,
+                sells.clone(),
+                vec![cand.clone()],
+                true,
+            );
             if !b.is_empty() {
                 return (s, b);
             }
@@ -1406,13 +1458,27 @@ pub fn params_from(conn: &Connection) -> PlanParams {
         core_cooloff_days: param_i64(conn, CORE_COOLOFF_DAYS, p.core_cooloff_days),
         same_side_cooloff_days: param_i64(conn, SAME_SIDE_COOLOFF_DAYS, p.same_side_cooloff_days),
         max_opp_buys: param_i64(conn, MAX_OPP_BUYS, p.max_opp_buys as i64).max(0) as usize,
-        max_new_opp_buys: param_i64(conn, MAX_NEW_OPP_BUYS, p.max_new_opp_buys as i64).max(0) as usize,
+        max_new_opp_buys: param_i64(conn, MAX_NEW_OPP_BUYS, p.max_new_opp_buys as i64).max(0)
+            as usize,
         fallback_wait_days: param_i64(conn, FALLBACK_DAYS, p.fallback_wait_days),
-        max_funding_sells: param_i64(conn, MAX_FUNDING_SELLS, p.max_funding_sells as i64).max(0) as usize,
-        max_funding_turnover_pct: param_f64(conn, MAX_FUNDING_TURNOVER_PCT, p.max_funding_turnover_pct),
-        funding_conviction_bias: param_f64(conn, FUNDING_CONVICTION_BIAS, p.funding_conviction_bias),
+        max_funding_sells: param_i64(conn, MAX_FUNDING_SELLS, p.max_funding_sells as i64).max(0)
+            as usize,
+        max_funding_turnover_pct: param_f64(
+            conn,
+            MAX_FUNDING_TURNOVER_PCT,
+            p.max_funding_turnover_pct,
+        ),
+        funding_conviction_bias: param_f64(
+            conn,
+            FUNDING_CONVICTION_BIAS,
+            p.funding_conviction_bias,
+        ),
         balance_buffer_eur: param_f64(conn, BALANCE_BUFFER_EUR, p.balance_buffer_eur),
-        timing_contrarian_weight: param_f64(conn, TIMING_CONTRARIAN_WEIGHT, p.timing_contrarian_weight),
+        timing_contrarian_weight: param_f64(
+            conn,
+            TIMING_CONTRARIAN_WEIGHT,
+            p.timing_contrarian_weight,
+        ),
         time_stop_days: param_i64(conn, TIME_STOP_DAYS, p.time_stop_days),
         priority_contrarian_weight_pct: param_f64(
             conn,
@@ -1423,7 +1489,9 @@ pub fn params_from(conn: &Connection) -> PlanParams {
 }
 
 /// The last broker-confirmed trade per conid, for the cool-off windows.
-fn load_last_trades(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i32, LastTrade>> {
+fn load_last_trades(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashMap<i32, LastTrade>> {
     let mut stmt = conn.prepare("SELECT conid, side, MAX(filled_at) FROM trades GROUP BY conid")?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -1440,7 +1508,9 @@ fn load_last_trades(conn: &Connection) -> rusqlite::Result<std::collections::Has
 /// The average of the last 30 closes per conid, in the listing currency —
 /// Sentinel's price-anomaly context. A live price more than 10x that average
 /// is an API artifact, not a dip, and blocks the trade.
-fn load_closes30_avg(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i32, (f64, i64)>> {
+fn load_closes30_avg(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashMap<i32, (f64, i64)>> {
     let mut out = std::collections::HashMap::new();
     let mut ids = conn.prepare("SELECT DISTINCT conid FROM price_history")?;
     let conids: Vec<i32> = ids
@@ -1519,7 +1589,10 @@ pub fn plan_job(db_path: String) -> Job {
                         .map(|s| (s.conid, s.bundle))
                         .collect();
                 let states: std::collections::HashMap<i32, PositionState> =
-                    load_position_states(&conn)?.into_iter().map(|s| (s.conid, s)).collect();
+                    load_position_states(&conn)?
+                        .into_iter()
+                        .map(|s| (s.conid, s))
+                        .collect();
                 let last_trades = load_last_trades(&conn).unwrap_or_default();
                 let closes30 = load_closes30_avg(&conn).unwrap_or_default();
                 let stored_prices: std::collections::HashMap<i32, crate::prices::StoredPrice> =
@@ -1581,7 +1654,9 @@ pub fn plan_job(db_path: String) -> Job {
                         crate::fx::to_eur(average_cost, &currency, &rates).unwrap_or(0.0);
                     // Price anomaly: the live price against the last 30 closes.
                     let anomaly_blocked = match (price_listing, closes30.get(&conid)) {
-                        (Some(pl), Some((avg, count))) if *count >= 30 && *avg > 0.0 => pl > 10.0 * avg,
+                        (Some(pl), Some((avg, count))) if *count >= 30 && *avg > 0.0 => {
+                            pl > 10.0 * avg
+                        }
                         _ => false,
                     };
                     let ideal_weight = convictions
@@ -1837,7 +1912,10 @@ mod tests {
         plan.fallback_due = true;
         let out = plan_cycle(&plan);
         assert_eq!(out.buys.len(), 1, "{out:?}");
-        assert_eq!(out.buys[0].conid, 2, "the 300 gap is under the floor; the 4000 gap goes");
+        assert_eq!(
+            out.buys[0].conid, 2,
+            "the 300 gap is under the floor; the 4000 gap goes"
+        );
     }
 
     #[test]
@@ -1852,7 +1930,11 @@ mod tests {
         plan.params.min_trade_eur = 0.0;
         let out = plan_cycle(&plan);
         assert_eq!(out.buys.len(), 1);
-        assert!((out.buys[0].amount_eur - 2_500.0).abs() < 1e-9, "{}", out.buys[0].amount_eur);
+        assert!(
+            (out.buys[0].amount_eur - 2_500.0).abs() < 1e-9,
+            "{}",
+            out.buys[0].amount_eur
+        );
         assert_eq!(out.buys[0].quantity, Some(25.0));
     }
 
@@ -1882,13 +1964,19 @@ mod tests {
         s.dd252 = -0.12;
         e.signal = Some(s);
         e.contrarian = Some(0.9);
-        e.last_trade = Some(LastTrade { buy: false, ts: 1_800_000_000 - 3 * 86_400 });
+        e.last_trade = Some(LastTrade {
+            buy: false,
+            ts: 1_800_000_000 - 3 * 86_400,
+        });
         let mut plan = input(vec![e], 5_000.0);
         plan.params.min_trade_eur = 0.0;
         // 3 days after a sell, the 7-day opportunity cool-off blocks the buy.
         assert!(plan_cycle(&plan).buys.is_empty());
         // 8 days after: allowed.
-        plan.entries[0].last_trade = Some(LastTrade { buy: false, ts: 1_800_000_000 - 8 * 86_400 });
+        plan.entries[0].last_trade = Some(LastTrade {
+            buy: false,
+            ts: 1_800_000_000 - 8 * 86_400,
+        });
         assert_eq!(plan_cycle(&plan).buys.len(), 1);
     }
 
@@ -1918,7 +2006,10 @@ mod tests {
         plan.fallback_due = true;
         let out = plan_cycle(&plan);
         assert_eq!(out.buys.len(), 1);
-        assert_eq!(out.buys[0].conid, 2, "the 300 gap is under the floor; the 1000 gap goes");
+        assert_eq!(
+            out.buys[0].conid, 2,
+            "the 300 gap is under the floor; the 1000 gap goes"
+        );
         assert!(out.buys[0].fallback);
     }
 
@@ -1956,7 +2047,12 @@ mod tests {
         let mut plan = plan;
         plan.params.min_trade_eur = 0.0;
         let out = plan_cycle(&plan);
-        assert!(out.sells.iter().any(|s| s.conid == 2 && s.reason == SellReason::FundingRotation), "{out:?}");
+        assert!(
+            out.sells
+                .iter()
+                .any(|s| s.conid == 2 && s.reason == SellReason::FundingRotation),
+            "{out:?}"
+        );
         assert!(out.buys.iter().any(|b| b.conid == 1), "{out:?}");
         // sells rank ahead of buys in the output order
         assert_eq!(out.sells.len() + out.buys.len(), 2);
@@ -1968,7 +2064,12 @@ mod tests {
         hold.contrarian = Some(0.1);
         let plan = input(vec![hold], -500.0);
         let out = plan_cycle(&plan);
-        assert!(out.sells.iter().any(|s| s.reason == SellReason::CashDeficit), "{out:?}");
+        assert!(
+            out.sells
+                .iter()
+                .any(|s| s.reason == SellReason::CashDeficit),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -2002,8 +2103,14 @@ mod tests {
         let out = plan_cycle(&input(vec![mk(1, 120.0, 1)], 0.0));
         assert_eq!(out.sells[0].reason, SellReason::Scaleout18);
         let out = plan_cycle(&input(vec![mk(2, 120.0, 0)], 0.0));
-        assert_eq!(out.sells[0].reason, SellReason::Scaleout10, "T1 precedes T2 at stage 0");
-        assert!(plan_cycle(&input(vec![mk(3, 120.0, 2)], 0.0)).sells.is_empty());
+        assert_eq!(
+            out.sells[0].reason,
+            SellReason::Scaleout10,
+            "T1 precedes T2 at stage 0"
+        );
+        assert!(plan_cycle(&input(vec![mk(3, 120.0, 2)], 0.0))
+            .sells
+            .is_empty());
     }
 
     #[test]
@@ -2052,7 +2159,11 @@ mod tests {
         let mut plan = plan;
         plan.params.min_trade_eur = 0.0;
         let out = plan_cycle(&plan);
-        let opp_buys = out.buys.iter().filter(|b| b.reason.starts_with("entry_t")).count();
+        let opp_buys = out
+            .buys
+            .iter()
+            .filter(|b| b.reason.starts_with("entry_t"))
+            .count();
         assert_eq!(opp_buys, 1, "{out:?}");
     }
 
@@ -2069,8 +2180,8 @@ mod tests {
 
 #[cfg(test)]
 mod switch_tests {
-    use super::*;
     use super::tests::{entry, input};
+    use super::*;
 
     #[test]
     fn allow_buy_off_blocks_the_buy() {
@@ -2106,14 +2217,17 @@ mod switch_tests {
         let mut plan = input(vec![buy, hold], 1_000.0);
         plan.params.min_trade_eur = 0.0;
         let out = plan_cycle(&plan);
-        assert!(out.sells.is_empty(), "no funding sell when allow_sell is off: {out:?}");
+        assert!(
+            out.sells.is_empty(),
+            "no funding sell when allow_sell is off: {out:?}"
+        );
     }
 }
 
 #[cfg(test)]
 mod waterfall_scaling_tests {
-    use super::*;
     use super::tests::{entry, input};
+    use super::*;
 
     /// The ZZZ scenario: the top-ranked buy's whole gap (€1,894) exceeds the
     /// €460.45 budget. With fractional (0.0001) lots the planner must scale
@@ -2141,7 +2255,11 @@ mod waterfall_scaling_tests {
         let qty = b.quantity.unwrap();
         assert!((qty - 0.5741).abs() < 0.001, "qty {qty}");
         assert!((b.amount_eur - qty * 797.10).abs() < 1e-6);
-        assert!(b.amount_eur >= 400.0, "still above the min trade: {}", b.amount_eur);
+        assert!(
+            b.amount_eur >= 400.0,
+            "still above the min trade: {}",
+            b.amount_eur
+        );
         // and the whole cost fits the budget
         let cost = b.amount_eur + 2.0 + b.amount_eur * 0.002;
         assert!(cost <= 460.45 + 1e-9, "cost {cost} exceeds budget");
@@ -2169,7 +2287,9 @@ mod waterfall_scaling_tests {
         let out = plan_cycle(&plan);
         assert!(out.buys.is_empty(), "{out:?}");
         assert!(
-            !out.sells.iter().any(|s| s.reason == SellReason::FundingRotation),
+            !out.sells
+                .iter()
+                .any(|s| s.reason == SellReason::FundingRotation),
             "funding sell must be dropped when no buy survives: {out:?}"
         );
     }
@@ -2198,13 +2318,17 @@ mod waterfall_scaling_tests {
         let out = plan_cycle(&mk(10_000.0));
         assert!(out.buys.iter().any(|b| b.conid == 1), "{out:?}");
         assert!(
-            !out.sells.iter().any(|s| s.reason == SellReason::FundingRotation),
+            !out.sells
+                .iter()
+                .any(|s| s.reason == SellReason::FundingRotation),
             "overweight must be measured vs the planning total: {out:?}"
         );
         // control: with no projection the same holding is overweight -> sell
         let out = plan_cycle(&mk(0.0));
         assert!(
-            out.sells.iter().any(|s| s.conid == 2 && s.reason == SellReason::FundingRotation),
+            out.sells
+                .iter()
+                .any(|s| s.conid == 2 && s.reason == SellReason::FundingRotation),
             "{out:?}"
         );
     }

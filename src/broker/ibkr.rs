@@ -25,8 +25,8 @@ const _: () = _assert_send_sync::<Client>();
 use crate::broker::{
     Account, AccountPnL, AccountValue, Bar, BarSize, Broker, BrokerError, CompletedOrderInfo,
     Execution, FillOutcome, FxPair, FxRate, HistoryRequest, HistorySpan, OpenOrder, OrderAction,
-    OrderKind, OrderState, OrderTicket, Position, PriceSeries, SearchHit, Security, SecurityDetails,
-    TimeInForce, TradeOrder, TradingMode,
+    OrderKind, OrderState, OrderTicket, Position, PriceSeries, SearchHit, Security,
+    SecurityDetails, TimeInForce, TradeOrder, TradingMode,
 };
 // fire's `Quote`, aliased so it does not collide with ibapi's `Quote` (which
 // the prelude glob also brings in). The two are never confused: `Quote` below
@@ -40,8 +40,8 @@ use ibapi::market_data::historical::{
     WhatToShow as IbWhatToShow,
 };
 use ibapi::orders::{
-    Action, CancelOrder, CompletedOrder as IbCompletedOrder, Executions, ExecutionData,
-    ExecutionSide, Order as IbOrder, OrderData, OrderStatus, OrderStatusKind, OrderType,
+    Action, CancelOrder, CompletedOrder as IbCompletedOrder, ExecutionData, ExecutionSide,
+    Executions, Order as IbOrder, OrderData, OrderStatus, OrderStatusKind, OrderType,
     TimeInForce as IbTimeInForce,
 };
 
@@ -410,10 +410,16 @@ fn ib_order_kind(kind: &OrderKind) -> (OrderType, Option<f64>, Option<f64>) {
         OrderKind::LimitIfTouched {
             trigger_price,
             limit_price,
-        } => (OrderType::LimitIfTouched, Some(*limit_price), Some(*trigger_price)),
+        } => (
+            OrderType::LimitIfTouched,
+            Some(*limit_price),
+            Some(*trigger_price),
+        ),
         OrderKind::MarketToLimit => (OrderType::MarketToLimit, None, None),
         OrderKind::MarketOnClose => (OrderType::MarketOnClose, None, None),
-        OrderKind::LimitOnClose { limit_price } => (OrderType::LimitOnClose, Some(*limit_price), None),
+        OrderKind::LimitOnClose { limit_price } => {
+            (OrderType::LimitOnClose, Some(*limit_price), None)
+        }
         OrderKind::Other(code) => (OrderType::Unknown(code.clone()), None, None),
     }
 }
@@ -634,12 +640,18 @@ fn sessions_to_utc(
     };
     let mut out = Vec::new();
     for entry in hours {
-        let Some((day, rest)) = entry.split_once(':') else { continue };
+        let Some((day, rest)) = entry.split_once(':') else {
+            continue;
+        };
         if rest == "CLOSED" {
             continue;
         }
-        let Some((start_hm, end)) = rest.split_once('-') else { continue };
-        let Some((end_day, end_hm)) = end.split_once(':') else { continue };
+        let Some((start_hm, end)) = rest.split_once('-') else {
+            continue;
+        };
+        let Some((end_day, end_hm)) = end.split_once(':') else {
+            continue;
+        };
         let parse = |d: &str, hm: &str| {
             jiff::civil::DateTime::strptime("%Y%m%d %H%M", format!("{d} {hm}").as_str()).ok()
         };
@@ -652,7 +664,10 @@ fn sessions_to_utc(
 }
 
 /// Whether `now` falls inside any open session (end-exclusive).
-fn session_open(sessions: &[(time::OffsetDateTime, time::OffsetDateTime)], now: time::OffsetDateTime) -> bool {
+fn session_open(
+    sessions: &[(time::OffsetDateTime, time::OffsetDateTime)],
+    now: time::OffsetDateTime,
+) -> bool {
     sessions.iter().any(|(s, e)| now >= *s && now < *e)
 }
 
@@ -947,9 +962,9 @@ impl Broker for IbkrBroker {
         let utc_date = now.date();
         let cached = {
             let cache = self.market_hours.lock().await;
-            cache.get(&security_key(security)).and_then(|c| {
-                (c.utc_date == utc_date).then(|| session_open(&c.sessions, now))
-            })
+            cache
+                .get(&security_key(security))
+                .and_then(|c| (c.utc_date == utc_date).then(|| session_open(&c.sessions, now)))
         };
         if let Some(open) = cached {
             return Ok(open);
@@ -971,13 +986,10 @@ impl Broker for IbkrBroker {
         };
         let sessions = sessions_to_utc(hours, &d.time_zone_id)?;
         let open = session_open(&sessions, now);
-        self.market_hours.lock().await.insert(
-            security_key(security),
-            DaySessions {
-                utc_date,
-                sessions,
-            },
-        );
+        self.market_hours
+            .lock()
+            .await
+            .insert(security_key(security), DaySessions { utc_date, sessions });
         Ok(open)
     }
 
@@ -1153,7 +1165,10 @@ impl Broker for IbkrBroker {
             .collect())
     }
 
-    async fn completed_orders(&self, api_only: bool) -> Result<Vec<CompletedOrderInfo>, BrokerError> {
+    async fn completed_orders(
+        &self,
+        api_only: bool,
+    ) -> Result<Vec<CompletedOrderInfo>, BrokerError> {
         let which = if api_only { ApiOnly::Yes } else { ApiOnly::No };
         let mut stream = self.client.completed_orders(which).await?.filter_data();
         let mut out = Vec::new();
@@ -1241,7 +1256,11 @@ impl IbkrBroker {
         let desc = descriptions
             .iter()
             .find(|d| d.contract.primary_exchange.0 == security.exchange)
-            .or_else(|| descriptions.iter().find(|d| d.contract.symbol.0 == security.symbol))
+            .or_else(|| {
+                descriptions
+                    .iter()
+                    .find(|d| d.contract.symbol.0 == security.symbol)
+            })
             .or_else(|| descriptions.first())
             .ok_or_else(|| BrokerError::SecurityNotFound(security.symbol.clone()))?;
         ContractBuilder::new()
@@ -1436,9 +1455,15 @@ mod tests {
             OrderKind::Market,
             OrderKind::Limit { limit_price: 10.5 },
             OrderKind::Stop { stop_price: 9.0 },
-            OrderKind::StopLimit { stop_price: 9.0, limit_price: 9.5 },
+            OrderKind::StopLimit {
+                stop_price: 9.0,
+                limit_price: 9.5,
+            },
             OrderKind::MarketIfTouched { trigger_price: 8.0 },
-            OrderKind::LimitIfTouched { trigger_price: 8.0, limit_price: 8.5 },
+            OrderKind::LimitIfTouched {
+                trigger_price: 8.0,
+                limit_price: 8.5,
+            },
             OrderKind::MarketToLimit,
             OrderKind::MarketOnClose,
             OrderKind::LimitOnClose { limit_price: 11.0 },
@@ -1455,14 +1480,23 @@ mod tests {
         }
         // Unmodelled types round-trip as Other(wire code).
         let (order_type, _, _) = ib_order_kind(&OrderKind::Other("PEG BENCH".to_string()));
-        let order = IbOrder { order_type: Some(order_type), ..Default::default() };
-        assert_eq!(order_kind_from(&order), OrderKind::Other("PEG BENCH".to_string()));
+        let order = IbOrder {
+            order_type: Some(order_type),
+            ..Default::default()
+        };
+        assert_eq!(
+            order_kind_from(&order),
+            OrderKind::Other("PEG BENCH".to_string())
+        );
     }
 
     #[test]
     fn ib_order_carries_fire_fields() {
         let fire = TradeOrder {
-            security: Security { symbol: "ZZZ".into(), exchange: "SMART".into() },
+            security: Security {
+                symbol: "ZZZ".into(),
+                exchange: "SMART".into(),
+            },
             action: OrderAction::Buy,
             quantity: 2.0,
             kind: OrderKind::Limit { limit_price: 400.0 },
@@ -1483,8 +1517,14 @@ mod tests {
 
     #[test]
     fn order_states_map_both_ways() {
-        assert_eq!(order_state_from(&OrderStatusKind::Submitted), OrderState::Submitted);
-        assert_eq!(order_state_from(&OrderStatusKind::Filled), OrderState::Filled);
+        assert_eq!(
+            order_state_from(&OrderStatusKind::Submitted),
+            OrderState::Submitted
+        );
+        assert_eq!(
+            order_state_from(&OrderStatusKind::Filled),
+            OrderState::Filled
+        );
         assert_eq!(
             order_state_from(&OrderStatusKind::Unknown("Weird".into())),
             OrderState::Unknown("Weird".into())
@@ -1495,10 +1535,22 @@ mod tests {
     fn history_duration_avoids_the_86400_second_cap() {
         // Vendor fact (error 321): durations in seconds above 86400 are
         // rejected, so longer spans must go out in days.
-        assert_eq!(ib_history_duration(time::Duration::seconds(3600)), IbHistoryDuration::seconds(3600));
-        assert_eq!(ib_history_duration(time::Duration::days(365)), IbHistoryDuration::days(365));
-        assert_eq!(ib_history_duration(time::Duration::hours(25)), IbHistoryDuration::days(2));
-        assert_eq!(ib_history_duration(time::Duration::seconds(0)), IbHistoryDuration::seconds(1));
+        assert_eq!(
+            ib_history_duration(time::Duration::seconds(3600)),
+            IbHistoryDuration::seconds(3600)
+        );
+        assert_eq!(
+            ib_history_duration(time::Duration::days(365)),
+            IbHistoryDuration::days(365)
+        );
+        assert_eq!(
+            ib_history_duration(time::Duration::hours(25)),
+            IbHistoryDuration::days(2)
+        );
+        assert_eq!(
+            ib_history_duration(time::Duration::seconds(0)),
+            IbHistoryDuration::seconds(1)
+        );
     }
 
     #[test]
@@ -1557,7 +1609,10 @@ mod tests {
         // (all inside the 10-minute window).
         for i in 0..HISTORY_WINDOW_MAX {
             let now = t0 + HISTORY_MIN_GAP * i as u32;
-            assert_eq!(history_pace(now, &format!("s{i}"), &mut state), Duration::ZERO);
+            assert_eq!(
+                history_pace(now, &format!("s{i}"), &mut state),
+                Duration::ZERO
+            );
         }
         // The 61st request must wait until the oldest send leaves the window.
         let now = t0 + HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32;
@@ -1567,7 +1622,10 @@ mod tests {
             HISTORY_WINDOW - HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32
         );
         // Once the whole window has slid past, requests flow again.
-        let later = t0 + HISTORY_WINDOW + HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32 + Duration::from_secs(1);
+        let later = t0
+            + HISTORY_WINDOW
+            + HISTORY_MIN_GAP * HISTORY_WINDOW_MAX as u32
+            + Duration::from_secs(1);
         let wait = history_pace(later, "after", &mut state);
         assert!(wait <= HISTORY_MIN_GAP);
     }
@@ -1587,7 +1645,10 @@ mod market_hours_tests {
     fn legacy_zones_map_to_iana() {
         assert!(legacy_zone("MET").is_some());
         assert!(legacy_zone("Hongkong").is_some());
-        assert!(legacy_zone("US/Central").is_some(), "IANA names pass through");
+        assert!(
+            legacy_zone("US/Central").is_some(),
+            "IANA names pass through"
+        );
         assert!(legacy_zone("Nope").is_none());
     }
 
@@ -1621,10 +1682,19 @@ mod market_hours_tests {
     fn session_open_boundaries() {
         let sessions = vec![(utc(2026, 12, 16, 8, 0), utc(2026, 12, 16, 16, 45))];
         assert!(!session_open(&sessions, utc(2026, 12, 16, 7, 59)));
-        assert!(session_open(&sessions, utc(2026, 12, 16, 8, 0)), "start inclusive");
+        assert!(
+            session_open(&sessions, utc(2026, 12, 16, 8, 0)),
+            "start inclusive"
+        );
         assert!(session_open(&sessions, utc(2026, 12, 16, 16, 44)));
-        assert!(!session_open(&sessions, utc(2026, 12, 16, 16, 45)), "end exclusive");
-        assert!(!session_open(&sessions, utc(2026, 12, 19, 12, 0)), "CLOSED day");
+        assert!(
+            !session_open(&sessions, utc(2026, 12, 16, 16, 45)),
+            "end exclusive"
+        );
+        assert!(
+            !session_open(&sessions, utc(2026, 12, 19, 12, 0)),
+            "CLOSED day"
+        );
     }
 
     #[test]

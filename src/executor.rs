@@ -155,7 +155,11 @@ pub fn pick_trade(sells: &[StoredPlanSell], buys: &[StoredPlanBuy]) -> Option<Pl
         side: OrderAction::Buy,
         quantity: b.quantity,
         amount_eur: Some(b.amount_eur),
-        reason: if b.fallback && b.reason.is_empty() { "convergence_fallback".to_string() } else { b.reason.clone() },
+        reason: if b.fallback && b.reason.is_empty() {
+            "convergence_fallback".to_string()
+        } else {
+            b.reason.clone()
+        },
     })
 }
 
@@ -196,7 +200,10 @@ pub fn advance_state_on_fill(
             next.last_entry_ts = Some(now);
             next.last_entry_price = Some(fill_price);
             // A tranche entry raises the stage (Sentinel's entry_tN).
-            if let Some(d) = reason.strip_prefix("entry_t").and_then(|d| d.parse::<i64>().ok()) {
+            if let Some(d) = reason
+                .strip_prefix("entry_t")
+                .and_then(|d| d.parse::<i64>().ok())
+            {
                 next.tranche_stage = next.tranche_stage.max(d);
             }
         }
@@ -281,19 +288,36 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                 let stored_price = crate::prices::load_prices(&conn)?
                     .into_iter()
                     .find(|p| p.conid == trade.conid);
-                let price = pos.map(|p| p.market_price).or(stored_price.as_ref().map(|p| p.price));
+                let price = pos
+                    .map(|p| p.market_price)
+                    .or(stored_price.as_ref().map(|p| p.price));
                 let Some(price) = price.filter(|p| *p > 0.0) else {
-                    println!("executor: no current price for conid {}, window not consumed", trade.conid);
+                    println!(
+                        "executor: no current price for conid {}, window not consumed",
+                        trade.conid
+                    );
                     return Ok(());
                 };
                 let rates = crate::fx::load_rates(&conn)?;
-                let Some(quantity) = resolve_quantity(&trade, &sec.currency, price, &rates, sec.size_increment.unwrap_or(0.0)) else {
-                    eprintln!("executor: cannot size conid {} at price {price}, skipped", trade.conid);
+                let Some(quantity) = resolve_quantity(
+                    &trade,
+                    &sec.currency,
+                    price,
+                    &rates,
+                    sec.size_increment.unwrap_or(0.0),
+                ) else {
+                    eprintln!(
+                        "executor: cannot size conid {} at price {price}, skipped",
+                        trade.conid
+                    );
                     return Ok(());
                 };
                 // Market orders only, buys and sells alike — no limit price.
                 let order = TradeOrder {
-                    security: Security { symbol: sec.symbol.clone(), exchange: sec.exchange.clone() },
+                    security: Security {
+                        symbol: sec.symbol.clone(),
+                        exchange: sec.exchange.clone(),
+                    },
                     action: trade.side,
                     quantity,
                     kind: OrderKind::Market,
@@ -312,7 +336,10 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                 let market_open = match broker.market_open(&order.security).await {
                     Ok(open) => open,
                     Err(e) => {
-                        eprintln!("executor: market_open failed for {}: {e} — deferring", sec.symbol);
+                        eprintln!(
+                            "executor: market_open failed for {}: {e} — deferring",
+                            sec.symbol
+                        );
                         false
                     }
                 };
@@ -336,7 +363,9 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                         return Ok(());
                     }
                     Err(e) => {
-                        eprintln!("executor: place_order failed: {e} — window not consumed, will retry");
+                        eprintln!(
+                            "executor: place_order failed: {e} — window not consumed, will retry"
+                        );
                         return Ok(());
                     }
                 };
@@ -351,12 +380,22 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     ticket.state
                 );
 
-                let timeout = Duration::from_secs(setting_i64(&conn, FILL_TIMEOUT_SECS, DEFAULT_FILL_TIMEOUT_SECS) as u64);
+                let timeout = Duration::from_secs(setting_i64(
+                    &conn,
+                    FILL_TIMEOUT_SECS,
+                    DEFAULT_FILL_TIMEOUT_SECS,
+                ) as u64);
                 match broker.await_fill(ticket.order_id, timeout).await? {
-                    crate::broker::FillOutcome::Filled { filled, average_price } => {
+                    crate::broker::FillOutcome::Filled {
+                        filled,
+                        average_price,
+                    } => {
                         // Broker-confirmed: read the fills back from executions.
                         let execs = broker.executions(None, 1).await.unwrap_or_default();
-                        let mine: Vec<_> = execs.iter().filter(|e| e.order_id == ticket.order_id).collect();
+                        let mine: Vec<_> = execs
+                            .iter()
+                            .filter(|e| e.order_id == ticket.order_id)
+                            .collect();
                         let fill_price = mine
                             .last()
                             .map(|e| e.average_price)
@@ -367,9 +406,12 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                         // functional value — it is compared against EUR
                         // prices (average cost, current price) in the exit
                         // math — so it is converted here, at the broker seam.
-                        let fill_price_eur =
-                            crate::fx::to_eur(fill_price, &sec.currency, &rates).unwrap_or(fill_price);
-                        let exec_id = mine.last().map(|e| e.execution_id.clone()).unwrap_or_default();
+                        let fill_price_eur = crate::fx::to_eur(fill_price, &sec.currency, &rates)
+                            .unwrap_or(fill_price);
+                        let exec_id = mine
+                            .last()
+                            .map(|e| e.execution_id.clone())
+                            .unwrap_or_default();
                         let id = record_trade(
                             &conn,
                             &NewTrade {
@@ -397,14 +439,26 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                                 last_entry_ts: None,
                                 last_entry_price: None,
                             });
-                        let next = advance_state_on_fill(&state, trade.side, &trade.reason, fill_price_eur, now);
+                        let next = advance_state_on_fill(
+                            &state,
+                            trade.side,
+                            &trade.reason,
+                            fill_price_eur,
+                            now,
+                        );
                         planner::upsert_position_state(&conn, &next)?;
                         match trade.side {
                             OrderAction::Buy => {
-                                conn.execute("DELETE FROM planner_plan WHERE conid = ?1", params![trade.conid])?;
+                                conn.execute(
+                                    "DELETE FROM planner_plan WHERE conid = ?1",
+                                    params![trade.conid],
+                                )?;
                             }
                             _ => {
-                                conn.execute("DELETE FROM planner_sells WHERE conid = ?1", params![trade.conid])?;
+                                conn.execute(
+                                    "DELETE FROM planner_sells WHERE conid = ?1",
+                                    params![trade.conid],
+                                )?;
                             }
                         }
                         println!(
@@ -426,10 +480,16 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                         if let Err(e) = broker.cancel_order(ticket.order_id).await {
                             eprintln!("executor: cancel of {} failed: {e}", ticket.order_id);
                         }
-                        println!("executor: order {} timed out ({state:?}), cancelled", ticket.order_id);
+                        println!(
+                            "executor: order {} timed out ({state:?}), cancelled",
+                            ticket.order_id
+                        );
                     }
                     crate::broker::FillOutcome::Rejected(m) => {
-                        eprintln!("executor: order {} rejected by broker: {m}", ticket.order_id);
+                        eprintln!(
+                            "executor: order {} rejected by broker: {m}",
+                            ticket.order_id
+                        );
                     }
                 }
                 Ok(())
@@ -459,14 +519,21 @@ mod tests {
             amount_eur,
             quantity,
             fallback,
-            reason: if fallback { "convergence_fallback".to_string() } else { "rebalance_buy".to_string() },
+            reason: if fallback {
+                "convergence_fallback".to_string()
+            } else {
+                "rebalance_buy".to_string()
+            },
             updated_at: 0,
         }
     }
 
     #[test]
     fn sells_before_buys_and_one_trade_per_window() {
-        let sells = vec![sell(1, 5.0, SellReason::Scaleout10), sell(2, 3.0, SellReason::TimeStop)];
+        let sells = vec![
+            sell(1, 5.0, SellReason::Scaleout10),
+            sell(2, 3.0, SellReason::TimeStop),
+        ];
         let buys = vec![buy(3, 1000.0, Some(10.0), false)];
         let t = pick_trade(&sells, &buys).unwrap();
         assert_eq!(t.conid, 1, "biggest sell first");
@@ -485,7 +552,9 @@ mod tests {
     #[test]
     fn resolve_quantity_uses_plan_qty_or_converts_the_amount() {
         let rates: std::collections::HashMap<(String, String), f64> =
-            [(("HKD".to_string(), "EUR".to_string()), 0.12)].into_iter().collect();
+            [(("HKD".to_string(), "EUR".to_string()), 0.12)]
+                .into_iter()
+                .collect();
         // planned quantity wins
         let t = PlannedTrade {
             conid: 1,
@@ -497,27 +566,54 @@ mod tests {
         assert_eq!(resolve_quantity(&t, "HKD", 55.0, &rates, 100.0), Some(7.0));
         // no planned qty: 600 EUR at 0.12 HKD->EUR = 5000 HKD at 50 HKD = 100 shares,
         // floored into 100-share lots -> 100
-        let t = PlannedTrade { quantity: None, amount_eur: Some(600.0), ..t };
-        assert_eq!(resolve_quantity(&t, "HKD", 50.0, &rates, 100.0), Some(100.0));
+        let t = PlannedTrade {
+            quantity: None,
+            amount_eur: Some(600.0),
+            ..t
+        };
+        assert_eq!(
+            resolve_quantity(&t, "HKD", 50.0, &rates, 100.0),
+            Some(100.0)
+        );
         // 590 EUR -> 4916.67 HKD -> 98.33 shares -> floor to lot 100 -> 0 -> None
-        let t = PlannedTrade { quantity: None, amount_eur: Some(590.0), ..t };
+        let t = PlannedTrade {
+            quantity: None,
+            amount_eur: Some(590.0),
+            ..t
+        };
         assert_eq!(resolve_quantity(&t, "HKD", 50.0, &rates, 100.0), None);
         // EUR listing: no rate needed
-        let t = PlannedTrade { quantity: None, amount_eur: Some(500.0), ..t };
+        let t = PlannedTrade {
+            quantity: None,
+            amount_eur: Some(500.0),
+            ..t
+        };
         assert_eq!(resolve_quantity(&t, "EUR", 50.0, &rates, 1.0), Some(10.0));
     }
 
     #[test]
     fn state_advances_on_fills() {
-        let state = PositionState { conid: 1, scaleout_stage: 0, tranche_stage: 0, last_entry_ts: None, last_entry_price: None };
+        let state = PositionState {
+            conid: 1,
+            scaleout_stage: 0,
+            tranche_stage: 0,
+            last_entry_ts: None,
+            last_entry_price: None,
+        };
         let after_buy = advance_state_on_fill(&state, OrderAction::Buy, "plan", 55.0, 1_000);
         assert_eq!(after_buy.last_entry_ts, Some(1_000));
         assert_eq!(after_buy.last_entry_price, Some(55.0));
         assert_eq!(after_buy.scaleout_stage, 0);
-        let after_t1 = advance_state_on_fill(&after_buy, OrderAction::Sell, "scaleout_10", 61.0, 2_000);
+        let after_t1 =
+            advance_state_on_fill(&after_buy, OrderAction::Sell, "scaleout_10", 61.0, 2_000);
         assert_eq!(after_t1.scaleout_stage, 1);
-        assert_eq!(after_t1.last_entry_ts, Some(1_000), "sells do not touch the entry stamp");
-        let after_t2 = advance_state_on_fill(&after_t1, OrderAction::Sell, "scaleout_18", 65.0, 3_000);
+        assert_eq!(
+            after_t1.last_entry_ts,
+            Some(1_000),
+            "sells do not touch the entry stamp"
+        );
+        let after_t2 =
+            advance_state_on_fill(&after_t1, OrderAction::Sell, "scaleout_18", 65.0, 3_000);
         assert_eq!(after_t2.scaleout_stage, 2);
         // rollover/time-stop do not raise the stage
         let r = advance_state_on_fill(&after_buy, OrderAction::Sell, "exit_momentum", 60.0, 4_000);
@@ -529,18 +625,21 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         ensure_schema(&conn).unwrap();
         crate::securities::ensure(&conn).unwrap(); // load_trades joins symbols
-        let id = record_trade(&conn, &NewTrade {
-            conid: 42,
-            side: "buy".into(),
-            quantity: 10.0,
-            price: 55.5,
-            currency: "HKD".into(),
-            order_id: 7,
-            execution_id: "exec.01".into(),
-            reason: "plan".into(),
-            placed_at: 100,
-            filled_at: 110,
-        })
+        let id = record_trade(
+            &conn,
+            &NewTrade {
+                conid: 42,
+                side: "buy".into(),
+                quantity: 10.0,
+                price: 55.5,
+                currency: "HKD".into(),
+                order_id: 7,
+                execution_id: "exec.01".into(),
+                reason: "plan".into(),
+                placed_at: 100,
+                filled_at: 110,
+            },
+        )
         .unwrap();
         assert_eq!(id, 1);
         let rows = load_trades(&conn, 10).unwrap();

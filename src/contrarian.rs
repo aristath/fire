@@ -63,8 +63,15 @@ pub fn recent_dd252_min(closes_oldest_first: &[f64], window_days: usize) -> f64 
     let mut mins = Vec::new();
     for (i, &close) in closes.iter().enumerate().skip(start_idx) {
         let roll_start = i.saturating_sub(251);
-        let roll_max = closes[roll_start..=i].iter().copied().fold(0.0_f64, f64::max);
-        let dd_i = if roll_max > 0.0 { close / roll_max - 1.0 } else { 0.0 };
+        let roll_max = closes[roll_start..=i]
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let dd_i = if roll_max > 0.0 {
+            close / roll_max - 1.0
+        } else {
+            0.0
+        };
         mins.push(dd_i);
     }
     mins.into_iter().fold(0.0, f64::min)
@@ -193,21 +200,45 @@ pub fn compute_contrarian_signal(
     }
     let closes = closes_oldest_first;
     let last = closes[closes.len() - 1];
-    let rolling = if closes.len() >= 252 { &closes[closes.len() - 252..] } else { closes };
+    let rolling = if closes.len() >= 252 {
+        &closes[closes.len() - 252..]
+    } else {
+        closes
+    };
     let rolling_max = rolling.iter().copied().fold(0.0_f64, f64::max);
-    let dd252 = if rolling_max > 0.0 { last / rolling_max - 1.0 } else { 0.0 };
+    let dd252 = if rolling_max > 0.0 {
+        last / rolling_max - 1.0
+    } else {
+        0.0
+    };
     let dd252_recent_min = recent_dd252_min(closes, RECENT_DD_WINDOW_DAYS);
     let rsi14 = rsi14(closes);
     let last = closes[closes.len() - 1];
-    let mom20 = if closes[closes.len() - 21] > 0.0 { last / closes[closes.len() - 21] - 1.0 } else { 0.0 };
-    let mom60 = if closes[closes.len() - 61] > 0.0 { last / closes[closes.len() - 61] - 1.0 } else { 0.0 };
-    let mom120 = if closes[closes.len() - 121] > 0.0 { last / closes[closes.len() - 121] - 1.0 } else { 0.0 };
+    let mom20 = if closes[closes.len() - 21] > 0.0 {
+        last / closes[closes.len() - 21] - 1.0
+    } else {
+        0.0
+    };
+    let mom60 = if closes[closes.len() - 61] > 0.0 {
+        last / closes[closes.len() - 61] - 1.0
+    } else {
+        0.0
+    };
+    let mom120 = if closes[closes.len() - 121] > 0.0 {
+        last / closes[closes.len() - 121] - 1.0
+    } else {
+        0.0
+    };
 
     let returns: Vec<f64> = (1..closes.len())
         .filter(|&i| closes[i - 1] > 0.0 && closes[i] > 0.0)
         .map(|i| (closes[i] / closes[i - 1]).ln())
         .collect();
-    let vol20 = if returns.len() >= 20 { stdev(&returns[returns.len() - 20..]) } else { 0.0 };
+    let vol20 = if returns.len() >= 20 {
+        stdev(&returns[returns.len() - 20..])
+    } else {
+        0.0
+    };
     let vol120 = if returns.len() >= 120 {
         stdev(&returns[returns.len() - 120..])
     } else if vol20 > 0.0 {
@@ -230,8 +261,7 @@ pub fn compute_contrarian_signal(
     let (cap, vol_surge) = match surge {
         Some(s) => (
             clip(
-                (1.0 - CAP_VOLUME_WEIGHT) * rsi_part
-                    + CAP_VOLUME_WEIGHT * clip(s - 1.0, 0.0, 1.0),
+                (1.0 - CAP_VOLUME_WEIGHT) * rsi_part + CAP_VOLUME_WEIGHT * clip(s - 1.0, 0.0, 1.0),
                 0.0,
                 1.0,
             ),
@@ -241,7 +271,11 @@ pub fn compute_contrarian_signal(
     };
 
     let turn = if mom20 > mom60 && mom20 > -0.02 { 1 } else { 0 };
-    let block = if mom20 < -0.12 && vol_ratio > 1.5 { 1 } else { 0 };
+    let block = if mom20 < -0.12 && vol_ratio > 1.5 {
+        1
+    } else {
+        0
+    };
     let mut opp = 0.5 * dip + 0.3 * cap + 0.2 * turn as f64;
     if block == 1 {
         opp = 0.0;
@@ -321,7 +355,10 @@ mod tests {
     const EPS: f64 = 1e-9;
 
     fn assert_close(actual: f64, expected: f64) {
-        assert!((actual - expected).abs() < EPS, "expected {expected}, got {actual}");
+        assert!(
+            (actual - expected).abs() < EPS,
+            "expected {expected}, got {actual}"
+        );
     }
 
     /// Cross-checked against Sentinel's `compute_contrarian_signal` run on the
@@ -388,9 +425,15 @@ mod tests {
 
     #[test]
     fn short_series_is_neutral_not_fabricated() {
-        assert_eq!(compute_contrarian_signal(&[100.0; 100], &[]), neutral_signal());
+        assert_eq!(
+            compute_contrarian_signal(&[100.0; 100], &[]),
+            neutral_signal()
+        );
         assert_eq!(compute_contrarian_signal(&[], &[]), neutral_signal());
-        assert_eq!(compute_contrarian_signal(&[100.0; 129], &[]), neutral_signal());
+        assert_eq!(
+            compute_contrarian_signal(&[100.0; 129], &[]),
+            neutral_signal()
+        );
     }
 
     /// A quiet uptrend followed by violent alternating moves: mom20 < −0.12 and
@@ -438,6 +481,4 @@ mod tests {
         let bare = compute_contrarian_signal(&closes, &[]);
         assert_close(bare.capitulation_score, calm.capitulation_score);
     }
-
-
 }

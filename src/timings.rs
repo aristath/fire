@@ -132,8 +132,8 @@ pub struct StoredTiming {
 
 /// Every stored timing judgment, by conid. A plain read — no schema creation.
 pub fn load_timings(conn: &Connection) -> rusqlite::Result<Vec<StoredTiming>> {
-    let mut stmt = conn
-        .prepare("SELECT conid, score, reasoning, as_of FROM timings ORDER BY conid")?;
+    let mut stmt =
+        conn.prepare("SELECT conid, score, reasoning, as_of FROM timings ORDER BY conid")?;
     let rows = stmt.query_map([], |row| {
         Ok(StoredTiming {
             conid: row.get(0)?,
@@ -182,7 +182,13 @@ mod tests {
         conn.execute_batch(crate::securities::SCHEMA).unwrap();
         crate::securities::upsert(&mut conn, &[fictional(424242)]).unwrap();
 
-        let ts = store_timing(&mut conn, 424242, 0.65, "The washout passed; the moment is favorable.").unwrap();
+        let ts = store_timing(
+            &mut conn,
+            424242,
+            0.65,
+            "The washout passed; the moment is favorable.",
+        )
+        .unwrap();
         assert!(ts > 0);
         // a second store replaces, never duplicates
         store_timing(&mut conn, 424242, 0.3, "Revised: the bounce failed.").unwrap();

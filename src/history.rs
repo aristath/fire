@@ -110,7 +110,8 @@ pub fn store_signal(
     signal: &ContrarianSignal,
     computed_at: i64,
 ) -> rusqlite::Result<()> {
-    let bundle = serde_json::to_string(signal).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))?;
+    let bundle = serde_json::to_string(signal)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))?;
     conn.execute(
         "INSERT INTO contrarian_signals (conid, score, bundle, computed_at)
          VALUES (?1, ?2, ?3, ?4)
@@ -124,7 +125,11 @@ pub fn store_signal(
 fn signal_from_row(row: &rusqlite::Row) -> rusqlite::Result<StoredSignal> {
     let bundle: String = row.get(2)?;
     let parsed = serde_json::from_str(&bundle).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, e.to_string().into())
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            e.to_string().into(),
+        )
     })?;
     Ok(StoredSignal {
         conid: row.get(0)?,
@@ -167,9 +172,7 @@ fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseMember>> {
     )?;
     let rows = stmt.query_map([], |row| {
         let primary: String = row.get(2)?;
-        let venue: String = row
-            .get::<_, Option<String>>(3)?
-            .unwrap_or(primary);
+        let venue: String = row.get::<_, Option<String>>(3)?.unwrap_or(primary);
         Ok(UniverseMember {
             conid: row.get(0)?,
             security: Security {
@@ -283,11 +286,19 @@ mod tests {
         // an upsert of the same days updates, not duplicates
         assert_eq!(upsert_bars(&conn, 424242, &bars).unwrap(), 5);
         let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM price_history WHERE conid = ?1", params![424242], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM price_history WHERE conid = ?1",
+                params![424242],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 5);
         let last_close: f64 = conn
-            .query_row("SELECT close FROM price_history WHERE conid = ?1 ORDER BY day DESC LIMIT 1", params![424242], |r| r.get(0))
+            .query_row(
+                "SELECT close FROM price_history WHERE conid = ?1 ORDER BY day DESC LIMIT 1",
+                params![424242],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(last_close, 104.5);
     }

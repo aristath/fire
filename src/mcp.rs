@@ -270,12 +270,18 @@ fn set_security_switches(args: &Value, db_path: &Path) -> (String, bool) {
     let allow_buy = args.get("allow_buy").and_then(Value::as_bool);
     let allow_sell = args.get("allow_sell").and_then(Value::as_bool);
     if allow_buy.is_none() && allow_sell.is_none() {
-        return ("set_security_switches needs allow_buy and/or allow_sell".into(), true);
+        return (
+            "set_security_switches needs allow_buy and/or allow_sell".into(),
+            true,
+        );
     }
     // A present-but-wrong-typed field is a refusal, not a silent skip.
     for (k, v) in [("allow_buy", allow_buy), ("allow_sell", allow_sell)] {
         if args.get(k).is_some() && v.is_none() {
-            return (format!("set_security_switches: {k} must be a boolean"), true);
+            return (
+                format!("set_security_switches: {k} must be a boolean"),
+                true,
+            );
         }
     }
     let conn = match open(db_path) {
@@ -286,12 +292,19 @@ fn set_security_switches(args: &Value, db_path: &Path) -> (String, bool) {
         Ok(true) => (
             format!(
                 "switches for conid {conid}: allow_buy={}, allow_sell={}",
-                allow_buy.map(|v| v.to_string()).unwrap_or_else(|| "unchanged".into()),
-                allow_sell.map(|v| v.to_string()).unwrap_or_else(|| "unchanged".into())
+                allow_buy
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unchanged".into()),
+                allow_sell
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unchanged".into())
             ),
             false,
         ),
-        Ok(false) => (format!("unknown conid {conid}: not in the securities table"), true),
+        Ok(false) => (
+            format!("unknown conid {conid}: not in the securities table"),
+            true,
+        ),
         Err(e) => (e.to_string(), true),
     }
 }
@@ -306,7 +319,12 @@ fn set_security_venue(args: &Value, db_path: &Path) -> (String, bool) {
     let exchange = match args.get("exchange") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_uppercase()),
-        Some(_) => return ("set_security_venue: exchange must be a venue code string or null".into(), true),
+        Some(_) => {
+            return (
+                "set_security_venue: exchange must be a venue code string or null".into(),
+                true,
+            )
+        }
     };
     let conn = match open(db_path) {
         Ok(c) => c,
@@ -320,7 +338,10 @@ fn set_security_venue(args: &Value, db_path: &Path) -> (String, bool) {
             ),
             false,
         ),
-        Ok(false) => (format!("unknown conid {conid}: not in the securities table"), true),
+        Ok(false) => (
+            format!("unknown conid {conid}: not in the securities table"),
+            true,
+        ),
         Err(e) => (e.to_string(), true),
     }
 }
@@ -731,7 +752,7 @@ mod tests {
                 time_zone_id: "Europe/Test".into(),
                 size_increment: None,
                 suggested_size_increment: None,
-                }],
+            }],
         )
         .unwrap();
 
@@ -777,7 +798,7 @@ mod tests {
                 time_zone_id: "Europe/Test".into(),
                 size_increment: None,
                 suggested_size_increment: None,
-                }],
+            }],
         )
         .unwrap();
 
@@ -843,7 +864,7 @@ mod tests {
                 time_zone_id: "Europe/Test".into(),
                 size_increment: None,
                 suggested_size_increment: None,
-                }],
+            }],
         )
         .unwrap();
 
@@ -925,11 +946,13 @@ mod tests {
         );
         assert!(empty.1);
 
-        let rows: Value =
-            serde_json::from_str(&call("get_timings", &json!({}), &path).0).unwrap();
+        let rows: Value = serde_json::from_str(&call("get_timings", &json!({}), &path).0).unwrap();
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["score"], json!(0.65));
-        assert_eq!(rows[0]["reasoning"], json!("the washout passed and the turn confirmed"));
+        assert_eq!(
+            rows[0]["reasoning"],
+            json!("the washout passed and the turn confirmed")
+        );
     }
 
     #[test]

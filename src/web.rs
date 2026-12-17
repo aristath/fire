@@ -36,7 +36,6 @@ use tokio::net::TcpListener;
 
 use crate::broker::{Broker, IbkrBroker, SearchHit, TradingMode};
 use crate::convictions;
-use crate::timings;
 use crate::fire::{self, FireInputs, FirePlan};
 use crate::fx;
 use crate::fx::to_eur;
@@ -48,6 +47,7 @@ use crate::prices;
 use crate::securities;
 use crate::settings;
 use crate::sync;
+use crate::timings;
 use crate::watchlist;
 
 /// The single-page UI, embedded at compile time.
@@ -259,24 +259,47 @@ async fn set_switches_api(
         Ok(c) => c,
         Err(e) => {
             eprintln!("web: could not open database for switches: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database unavailable"}))).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database unavailable"})),
+            )
+                .into_response();
         }
     };
     let known = match securities::set_switches(&conn, conid, req.allow_buy, req.allow_sell) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("web: could not store switches for {conid}: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"}))).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            )
+                .into_response();
         }
     };
     if !known {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": format!("unknown conid {conid}")}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("unknown conid {conid}")})),
+        )
+            .into_response();
     }
     let sw = securities::load_switches(&conn)
         .ok()
         .and_then(|m| m.get(&conid).copied())
-        .unwrap_or(securities::SecuritySwitches { allow_buy: true, allow_sell: true });
-    (StatusCode::OK, Json(SwitchesResponse { conid, allow_buy: sw.allow_buy, allow_sell: sw.allow_sell })).into_response()
+        .unwrap_or(securities::SecuritySwitches {
+            allow_buy: true,
+            allow_sell: true,
+        });
+    (
+        StatusCode::OK,
+        Json(SwitchesResponse {
+            conid,
+            allow_buy: sw.allow_buy,
+            allow_sell: sw.allow_sell,
+        }),
+    )
+        .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -308,7 +331,13 @@ async fn set_venue_api(
     use axum::http::StatusCode;
     let exchange = match req.exchange {
         Some(e) if e.trim().is_empty() => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "exchange must be a non-empty venue code or null"}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    serde_json::json!({"error": "exchange must be a non-empty venue code or null"}),
+                ),
+            )
+                .into_response();
         }
         Some(e) => Some(e.trim().to_uppercase()),
         None => None,
@@ -317,24 +346,44 @@ async fn set_venue_api(
         Ok(c) => c,
         Err(e) => {
             eprintln!("web: could not open database for venue: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database unavailable"}))).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database unavailable"})),
+            )
+                .into_response();
         }
     };
     let known = match securities::set_venue_override(&conn, conid, exchange.as_deref()) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("web: could not store venue for {conid}: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"}))).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            )
+                .into_response();
         }
     };
     if !known {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": format!("unknown conid {conid}")}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("unknown conid {conid}")})),
+        )
+            .into_response();
     }
     let primary: String = conn
-        .query_row("SELECT exchange FROM securities WHERE conid = ?1", params![conid], |r| r.get(0))
+        .query_row(
+            "SELECT exchange FROM securities WHERE conid = ?1",
+            params![conid],
+            |r| r.get(0),
+        )
         .unwrap_or_default();
     let override_now: Option<String> = conn
-        .query_row("SELECT venue_override FROM securities WHERE conid = ?1", params![conid], |r| r.get(0))
+        .query_row(
+            "SELECT venue_override FROM securities WHERE conid = ?1",
+            params![conid],
+            |r| r.get(0),
+        )
         .ok();
     // load_all applies the override, so its exchange is the effective venue.
     let effective = securities::load_all(&conn)
@@ -342,7 +391,16 @@ async fn set_venue_api(
         .and_then(|v| v.into_iter().find(|d| d.conid == conid))
         .map(|d| d.exchange)
         .unwrap_or_else(|| primary.clone());
-    (StatusCode::OK, Json(VenueResponse { conid, primary, venue_override: override_now, effective })).into_response()
+    (
+        StatusCode::OK,
+        Json(VenueResponse {
+            conid,
+            primary,
+            venue_override: override_now,
+            effective,
+        }),
+    )
+        .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -477,19 +535,23 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         timing_rows.iter().map(|t| (t.conid, t)).collect();
     // The per-security trade switches, read with their own read-only handle so
     // the big tuple above stays untouched.
-    let (switches_by_conid, venue_by_conid) = match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(conn) => {
-            let venues: HashMap<i32, Option<String>> = match conn.prepare("SELECT conid, venue_override FROM securities") {
-                Ok(mut stmt) => stmt
-                    .query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?)))
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default(),
-                Err(_) => HashMap::new(),
-            };
-            (securities::load_switches(&conn).unwrap_or_default(), venues)
-        }
-        Err(_) => (HashMap::new(), HashMap::new()),
-    };
+    let (switches_by_conid, venue_by_conid) =
+        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(conn) => {
+                let venues: HashMap<i32, Option<String>> =
+                    match conn.prepare("SELECT conid, venue_override FROM securities") {
+                        Ok(mut stmt) => stmt
+                            .query_map([], |r| {
+                                Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?))
+                            })
+                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                            .unwrap_or_default(),
+                        Err(_) => HashMap::new(),
+                    };
+                (securities::load_switches(&conn).unwrap_or_default(), venues)
+            }
+            Err(_) => (HashMap::new(), HashMap::new()),
+        };
     let signals_by_conid: HashMap<i32, crate::history::StoredSignal> =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => crate::history::load_all_signals(&conn)
@@ -548,8 +610,14 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 timing_as_of: tim.map(|t| t.as_of),
                 timing_reasoning: tim.map(|t| t.reasoning.clone()),
                 step,
-                allow_buy: switches_by_conid.get(&d.conid).map(|s| s.allow_buy).unwrap_or(true),
-                allow_sell: switches_by_conid.get(&d.conid).map(|s| s.allow_sell).unwrap_or(true),
+                allow_buy: switches_by_conid
+                    .get(&d.conid)
+                    .map(|s| s.allow_buy)
+                    .unwrap_or(true),
+                allow_sell: switches_by_conid
+                    .get(&d.conid)
+                    .map(|s| s.allow_sell)
+                    .unwrap_or(true),
                 venue_override: venue_by_conid.get(&d.conid).cloned().flatten(),
             }
         })
@@ -1300,9 +1368,9 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
                     }
                 })
                 .collect();
-            let cash = sync::load_account(&conn).unwrap_or_default().and_then(|a| {
-                to_eur(a.cash, &a.currency, &rates)
-            });
+            let cash = sync::load_account(&conn)
+                .unwrap_or_default()
+                .and_then(|a| to_eur(a.cash, &a.currency, &rates));
             let params = ideal::params_from(&conn);
             let total = ideal::portfolio_total(&conn).unwrap_or(0.0);
             let hold = params.hold_eur(total);
@@ -1411,7 +1479,8 @@ async fn set_planner_interval_api(
                 let _ = settings::set(&mut conn, planner::INTERVAL_UNIT, &req.unit);
                 if let Some(min) = req.min_trade_value {
                     if min.is_finite() && min >= 0.0 {
-                        let _ = settings::set(&mut conn, settings::PLANNER_MIN_TRADE, &min.to_string());
+                        let _ =
+                            settings::set(&mut conn, settings::PLANNER_MIN_TRADE, &min.to_string());
                     }
                 }
             }

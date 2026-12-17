@@ -194,7 +194,9 @@ pub struct FxRate {
 /// [`BrokerError::TradingDisabled`]. Only an explicit `Live` allows trades.
 /// Planning, pricing, research: all of that keeps working in research mode;
 /// only orders are refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum TradingMode {
     #[default]
@@ -352,14 +354,28 @@ pub enum OrderAction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrderKind {
     Market,
-    Limit { limit_price: f64 },
-    Stop { stop_price: f64 },
-    StopLimit { stop_price: f64, limit_price: f64 },
-    MarketIfTouched { trigger_price: f64 },
-    LimitIfTouched { trigger_price: f64, limit_price: f64 },
+    Limit {
+        limit_price: f64,
+    },
+    Stop {
+        stop_price: f64,
+    },
+    StopLimit {
+        stop_price: f64,
+        limit_price: f64,
+    },
+    MarketIfTouched {
+        trigger_price: f64,
+    },
+    LimitIfTouched {
+        trigger_price: f64,
+        limit_price: f64,
+    },
     MarketToLimit,
     MarketOnClose,
-    LimitOnClose { limit_price: f64 },
+    LimitOnClose {
+        limit_price: f64,
+    },
     /// A type fire does not model, by its wire code (e.g. `"PEG BENCH"`).
     Other(String),
 }
@@ -478,7 +494,10 @@ pub struct Execution {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FillOutcome {
     /// Filled completely.
-    Filled { filled: f64, average_price: Option<f64> },
+    Filled {
+        filled: f64,
+        average_price: Option<f64>,
+    },
     /// Ended without filling completely (cancelled, inactive), possibly
     /// after a partial fill.
     Ended { state: OrderState, filled: f64 },
@@ -657,7 +676,10 @@ pub trait Broker {
 
     /// Orders that reached a terminal state. `api_only` restricts to orders
     /// placed through the API.
-    async fn completed_orders(&self, api_only: bool) -> Result<Vec<CompletedOrderInfo>, BrokerError>;
+    async fn completed_orders(
+        &self,
+        api_only: bool,
+    ) -> Result<Vec<CompletedOrderInfo>, BrokerError>;
 
     /// Execution (fill) reports. `since` bounds the window from below,
     /// `last_n_days` bounds it from above (the broker caps it at 7 days;

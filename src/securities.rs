@@ -63,9 +63,10 @@ pub struct SecuritySwitches {
 }
 
 /// Every security's switches, keyed by conid.
-pub fn load_switches(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i32, SecuritySwitches>> {
-    let mut stmt =
-        conn.prepare("SELECT conid, allow_buy, allow_sell FROM securities")?;
+pub fn load_switches(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashMap<i32, SecuritySwitches>> {
+    let mut stmt = conn.prepare("SELECT conid, allow_buy, allow_sell FROM securities")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, i32>(0)?,
@@ -252,7 +253,9 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
             // The effective venue: the override when the user set one
             // (e.g. a listing whose primary venue has no data subscription),
             // else the broker's primary exchange.
-            exchange: row.get::<_, Option<String>>(15)?.unwrap_or_else(|| row.get(10).unwrap()),
+            exchange: row
+                .get::<_, Option<String>>(15)?
+                .unwrap_or_else(|| row.get(10).unwrap()),
         })
     })?;
     let mut out = Vec::new();
@@ -360,7 +363,10 @@ mod switches_tests {
         let sw = load_switches(&conn).unwrap();
         assert_eq!(
             sw.get(&1),
-            Some(&SecuritySwitches { allow_buy: true, allow_sell: true })
+            Some(&SecuritySwitches {
+                allow_buy: true,
+                allow_sell: true
+            })
         );
     }
 
@@ -375,7 +381,10 @@ mod switches_tests {
         let sw = load_switches(&conn).unwrap();
         assert_eq!(
             sw.get(&1),
-            Some(&SecuritySwitches { allow_buy: false, allow_sell: false })
+            Some(&SecuritySwitches {
+                allow_buy: false,
+                allow_sell: false
+            })
         );
     }
 
@@ -410,14 +419,24 @@ mod venue_tests {
         let conn = conn_with_one_security();
         assert_eq!(load_all(&conn).unwrap()[0].exchange, "HEX");
         assert!(set_venue_override(&conn, 1, Some("GETTEX")).unwrap());
-        assert_eq!(load_all(&conn).unwrap()[0].exchange, "GETTEX", "override wins");
+        assert_eq!(
+            load_all(&conn).unwrap()[0].exchange,
+            "GETTEX",
+            "override wins"
+        );
         // the primary column itself is untouched
         let primary: String = conn
-            .query_row("SELECT exchange FROM securities WHERE conid = 1", [], |r| r.get(0))
+            .query_row("SELECT exchange FROM securities WHERE conid = 1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(primary, "HEX");
         assert!(set_venue_override(&conn, 1, None).unwrap());
-        assert_eq!(load_all(&conn).unwrap()[0].exchange, "HEX", "cleared back to primary");
+        assert_eq!(
+            load_all(&conn).unwrap()[0].exchange,
+            "HEX",
+            "cleared back to primary"
+        );
     }
 
     #[test]
