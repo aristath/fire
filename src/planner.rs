@@ -735,6 +735,9 @@ pub struct PositionState {
     pub scaleout_stage: i64,
     pub tranche_stage: i64,
     pub last_entry_ts: Option<i64>,
+    /// The last entry's fill price, in EUR — the executor converts the
+    /// listing-currency fill at the broker seam, so the exit gain math
+    /// compares it against EUR prices.
     pub last_entry_price: Option<f64>,
 }
 

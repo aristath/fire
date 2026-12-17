@@ -362,6 +362,13 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                             .map(|e| e.average_price)
                             .or(average_price)
                             .unwrap_or(price);
+                        // The trades record keeps the raw broker fill in the
+                        // listing currency; the lifecycle entry price is a
+                        // functional value — it is compared against EUR
+                        // prices (average cost, current price) in the exit
+                        // math — so it is converted here, at the broker seam.
+                        let fill_price_eur =
+                            crate::fx::to_eur(fill_price, &sec.currency, &rates).unwrap_or(fill_price);
                         let exec_id = mine.last().map(|e| e.execution_id.clone()).unwrap_or_default();
                         let id = record_trade(
                             &conn,
@@ -390,7 +397,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                                 last_entry_ts: None,
                                 last_entry_price: None,
                             });
-                        let next = advance_state_on_fill(&state, trade.side, &trade.reason, fill_price, now);
+                        let next = advance_state_on_fill(&state, trade.side, &trade.reason, fill_price_eur, now);
                         planner::upsert_position_state(&conn, &next)?;
                         match trade.side {
                             OrderAction::Buy => {
