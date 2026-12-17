@@ -75,6 +75,10 @@
     .fire-grid input { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .fire-grid input[type="range"] { width: 10rem; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
     .fire-grid select { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
+
+    .cfg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 0.6rem 1rem; margin: 0.6rem 0; }
+    .cfg-grid label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; }
+    .cfg-grid input { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .cash-row { display: flex; gap: 0.3rem; align-items: center; }
     .cash-row select { width: 4.5rem; }
     .cash-row input { width: 6rem; }
@@ -210,7 +214,7 @@
   </style>
   <script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
 </head>
-<body x-data="fire()" x-init="refresh(); loadFire(); loadIdeal(); loadSync(); loadPlannerInterval(); loadTradingMode()">
+<body x-data="fire()" x-init="refresh(); loadFire(); loadIdeal(); loadSync(); loadPlannerInterval(); loadTradingMode(); loadConfig()">
   <header>
     <h1><span class="fire">fire</span> · securities</h1>
     <span class="meta" x-show="rows.length" x-text="rows.length + ' securities'"></span>
@@ -259,6 +263,36 @@
       <template x-if="fireView">
         <div class="fire-out" x-text="fireLine()"></div>
       </template>
+    </div>
+    <div class="card">
+      <h2>Settings</h2>
+      <p class="dim">Every address, path and credential lives here, in plain text by
+      design: this app is local-only and you chose to see what is stored.
+      Changing an IBKR credential regenerates the gateway env file and restarts
+      the gateway, which re-logs-in unattended. Addresses and paths apply on the
+      next restart.</p>
+      <div class="cfg-grid">
+        <label>Gateway address<input type="text" x-model="cfg.gateway_addr"></label>
+        <label>Web address<input type="text" x-model="cfg.web_addr"></label>
+        <label>Work dir<input type="text" x-model="cfg.work_dir"></label>
+        <label>Pipelines dir<input type="text" x-model="cfg.pipelines_dir"></label>
+        <label>Python<input type="text" x-model="cfg.python_bin"></label>
+        <label>Agent<input type="text" x-model="cfg.agent_bin"></label>
+        <label>IBKR user<input type="text" x-model="cfg.ibkr_userid"></label>
+        <label>IBKR password<input type="text" x-model="cfg.ibkr_password"></label>
+        <label>TOTP secret<input type="text" x-model="cfg.totp_secret"></label>
+        <label>EODHD token<input type="text" x-model="cfg.eodhd_api_token"></label>
+        <label>Flex token<input type="text" x-model="cfg.flex_token"></label>
+        <label>Flex query id<input type="text" x-model="cfg.flex_query_id"></label>
+        <label>TWS server<input type="text" x-model="cfg.tws_server"></label>
+        <label>TWS server (paper)<input type="text" x-model="cfg.tws_server_paper"></label>
+        <label>Read-only API<input type="text" x-model="cfg.read_only_api"></label>
+        <label>Master client id<input type="text" x-model="cfg.tws_master_client_id"></label>
+        <label>Controller debug<input type="text" x-model="cfg.controller_debug"></label>
+        <label>Gateway trading mode<input type="text" x-model="cfg.gateway_trading_mode"></label>
+      </div>
+      <p class="dim" x-show="cfgMsg" x-text="cfgMsg"></p>
+      <button @click="saveConfig()">Save settings</button>
     </div>
     <div class="card fire">
       <div class="fire-grid">
@@ -396,6 +430,7 @@
         </tbody>
       </table>
     </div>
+
   </main>
 
   <footer>
@@ -441,6 +476,7 @@
     </div>
   </template>
 
+
   <script>
     function fire() {
       return {
@@ -466,6 +502,9 @@
         projectedDeposits: 0,
         planTotal: 0,
         plannerInterval: { value: 24, unit: "hours", min_trade_value: 300 },
+        cfg: {},
+        cfgVersion: 0,
+        cfgMsg: "",
         fire: { deposit: "", expenses: "", inflation: "", return: "" },
         fireView: null,
         loading: false,
@@ -865,6 +904,52 @@
           const years = Math.ceil(months / 12);
           const date = new Date(Date.now() + months * 30.4375 * 86400000);
           return `Target today ${this.money(p.current_target_eur)} · Reached ${date.getFullYear()} (${years} years) · Monthly income then ${this.money(p.monthly_withdrawal_eur)} (${this.money(p.monthly_income_today_eur)} in today's money).`;
+        },
+
+        async loadConfig() {
+          try {
+            const res = await fetch("/api/config");
+            if (!res.ok) throw new Error("config unreadable");
+            const body = await res.json();
+            this.cfg = {};
+            for (const [k, v] of body.pairs) this.cfg[k] = v;
+            this.cfgVersion = body.version;
+            this.cfgMsg = "";
+          } catch (e) {
+            this.cfgMsg =
+              "settings unreadable — the fields below are blank until reload";
+          }
+        },
+        async saveConfig() {
+          if (Object.keys(this.cfg).length === 0) {
+            this.cfgMsg = "settings unreadable — reload the page before saving";
+            return;
+          }
+          try {
+            const res = await fetch("/api/config", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ values: this.cfg, version: this.cfgVersion }),
+            });
+            if (!res.ok) {
+              const data = await res.json();
+              const msg = data.error || "settings save failed";
+              if (res.status === 502 || res.status === 500) {
+                // The save may have stored values before the failing leg:
+                // reload so the fields show what is really stored, then put
+                // the reason back on screen — a failed recreate is the one
+                // failure the user must never miss.
+                await this.loadConfig();
+              }
+              this.cfgMsg = msg;
+              return;
+            }
+            await this.loadConfig();
+            this.cfgMsg = "saved";
+            setTimeout(() => (this.cfgMsg = ""), 4000);
+          } catch (e) {
+            this.cfgMsg = "settings save failed: " + e;
+          }
         },
         async refresh() {
           this.loading = true;

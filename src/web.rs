@@ -149,13 +149,10 @@ struct SecuritiesResponse {
 }
 
 /// Serve the UI until the process exits.
-pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) {
-    let state = AppState {
-        db_path,
-        broker_addr,
-        next_slot: Arc::new(AtomicUsize::new(0)),
-    };
-    let app = Router::new()
+/// The app's routes, built separately so tests exercise the same wiring the
+/// server serves.
+fn router(state: AppState) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/api/securities", get(securities_api))
         .route("/api/securities/{conid}/switches", put(set_switches_api))
@@ -171,11 +168,21 @@ pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) 
             get(planner_interval_api).put(set_planner_interval_api),
         )
         .route("/api/ideal", get(ideal_api).put(set_ideal_api))
+        .route("/api/config", get(config_api).put(set_config_api))
         .route(
             "/api/trading-mode",
             get(trading_mode_api).put(set_trading_mode_api),
         )
-        .with_state(state);
+        .with_state(state)
+}
+
+pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) {
+    let state = AppState {
+        db_path,
+        broker_addr,
+        next_slot: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = router(state);
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("web: server error: {e}");
     }
@@ -923,7 +930,7 @@ async fn set_fire_api(
 ) -> Json<FireResponse> {
     // Store the stated numbers; non-finite or negative values are refused per
     // key so one bad field cannot poison the rest.
-    let mut conn = match Connection::open(&state.db_path) {
+    let conn = match Connection::open(&state.db_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("web: could not open database for fire settings: {e}");
@@ -938,7 +945,7 @@ async fn set_fire_api(
     ];
     for (key, value) in stated {
         if let Some(v) = value.filter(|v| v.is_finite() && *v >= 0.0) {
-            if let Err(e) = settings::set(&mut conn, key, &v.to_string()) {
+            if let Err(e) = settings::set(&conn, key, &v.to_string()) {
                 eprintln!("web: could not store {key}: {e}");
             }
         }
@@ -1143,16 +1150,16 @@ async fn set_ideal_api(
         && req.cash_value >= 0.0
         && (req.cash_mode != "pct" || req.cash_value <= 100.0);
     if mode_ok && value_ok {
-        let _ = settings::set(&mut conn, settings::IDEAL_CASH_MODE, &req.cash_mode);
+        let _ = settings::set(&conn, settings::IDEAL_CASH_MODE, &req.cash_mode);
         let _ = settings::set(
-            &mut conn,
+            &conn,
             settings::IDEAL_CASH_VALUE,
             &req.cash_value.to_string(),
         );
     }
     for (key, value, (lo, hi)) in stated {
         if value.is_finite() && value >= lo && value <= hi {
-            if let Err(e) = settings::set(&mut conn, key, &value.to_string()) {
+            if let Err(e) = settings::set(&conn, key, &value.to_string()) {
                 eprintln!("web: could not store {key}: {e}");
             }
         }
@@ -1265,9 +1272,9 @@ async fn set_sync_api(
     // A heartbeat of zero or less would mean "never sync"; refuse it.
     if req.interval_minutes >= 1 {
         match Connection::open(&state.db_path) {
-            Ok(mut conn) => {
+            Ok(conn) => {
                 if let Err(e) = settings::set(
-                    &mut conn,
+                    &conn,
                     sync::INTERVAL_MINUTES,
                     &req.interval_minutes.to_string(),
                 ) {
@@ -1474,13 +1481,12 @@ async fn set_planner_interval_api(
     let unit_ok = matches!(req.unit.as_str(), "seconds" | "minutes" | "hours");
     if unit_ok && (0..=360).contains(&req.value) {
         match Connection::open(&state.db_path) {
-            Ok(mut conn) => {
-                let _ = settings::set(&mut conn, planner::INTERVAL_VALUE, &req.value.to_string());
-                let _ = settings::set(&mut conn, planner::INTERVAL_UNIT, &req.unit);
+            Ok(conn) => {
+                let _ = settings::set(&conn, planner::INTERVAL_VALUE, &req.value.to_string());
+                let _ = settings::set(&conn, planner::INTERVAL_UNIT, &req.unit);
                 if let Some(min) = req.min_trade_value {
                     if min.is_finite() && min >= 0.0 {
-                        let _ =
-                            settings::set(&mut conn, settings::PLANNER_MIN_TRADE, &min.to_string());
+                        let _ = settings::set(&conn, settings::PLANNER_MIN_TRADE, &min.to_string());
                     }
                 }
             }
@@ -1488,4 +1494,182 @@ async fn set_planner_interval_api(
         }
     }
     Json(planner_interval_api(State(state)).await.0)
+}
+
+async fn config_api(
+    State(state): State<AppState>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({
+                "pairs": crate::config::all(&conn),
+                "version": crate::config::config_version(&conn),
+            })),
+        ),
+        Err(e) => {
+            eprintln!("web: could not open database for config: {e}");
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ConfigSave {
+    values: std::collections::BTreeMap<String, String>,
+    version: u64,
+}
+
+async fn set_config_api(
+    State(state): State<AppState>,
+    Json(req): Json<ConfigSave>,
+) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+    // A tab holding an older feed must not revert a credential it never saw:
+    // the save carries the version it read; the check itself lives inside
+    // apply's transaction, so two concurrent saves cannot both pass.
+    let db_path = state.db_path.clone();
+    let map = req.values;
+    // The save can shell out to docker for a gateway recreate; that blocking
+    // leg runs off the async runtime so a slow compose never stalls a worker.
+    if !std::path::Path::new(&state.db_path).exists() {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("the database {} is gone — restore it from backup", state.db_path)
+            })),
+        );
+    }
+    let version = req.version;
+    let outcome = tokio::task::spawn_blocking(move || -> Result<_, crate::config::SaveError> {
+        let mut conn = Connection::open(&db_path)
+            .map_err(|e| crate::config::SaveError::Server(e.to_string()))?;
+        crate::config::save_with(
+            &mut conn,
+            &map,
+            &crate::config::gateway_env_path(),
+            &crate::config::restart_gateway,
+            Some(version),
+        )
+    })
+    .await;
+    match outcome {
+        Ok(Ok(outcome)) => (
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({ "stored": outcome.stored })),
+        ),
+        Ok(Err(crate::config::SaveError::Invalid(e))) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        ),
+        Ok(Err(crate::config::SaveError::Recreate(e))) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e })),
+        ),
+        Ok(Err(crate::config::SaveError::Stale)) => (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "settings changed elsewhere — reload and save again"
+            })),
+        ),
+        Ok(Err(crate::config::SaveError::Server(e))) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        ),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("save task failed: {e}") })),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod config_api_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn state_at(root: &std::path::Path) -> AppState {
+        let db = root.join("fire.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        crate::settings::ensure_schema(&conn).unwrap();
+        drop(conn);
+        AppState {
+            db_path: db.to_string_lossy().into_owned(),
+            broker_addr: "127.0.0.1:4001".to_string(),
+            next_slot: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("fire-web-tests").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn router_constructs_without_overlapping_routes() {
+        // axum panics at construction on a duplicate route; that panic would
+        // otherwise land inside a spawned task and take the UI down silently.
+        let root = tmp("router");
+        let state = state_at(&root);
+        let _app = router(state);
+    }
+
+    #[tokio::test]
+    async fn get_returns_every_key_the_ui_renders() {
+        let root = tmp("get");
+        let state = state_at(&root);
+        let (code, Json(body)) = config_api(State(state)).await;
+        assert_eq!(code, axum::http::StatusCode::OK);
+        let pairs = body["pairs"].as_array().expect("array of pairs");
+        let keys: Vec<&str> = pairs.iter().map(|p| p[0].as_str().unwrap()).collect();
+        for key in crate::config::ALL_KEYS {
+            assert!(keys.contains(key), "{key} missing from the config feed");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_refuses_unknown_keys_and_non_loopback_web_addresses() {
+        let state = state_at(&tmp("put-bad"));
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("nope".to_string(), "1".to_string());
+        let (code, _) = set_config_api(
+            State(state.clone()),
+            Json(ConfigSave { values, version: 0 }),
+        )
+        .await;
+        assert_eq!(code, axum::http::StatusCode::BAD_REQUEST);
+
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("web_addr".to_string(), "0.0.0.0:8090".to_string());
+        let (code, Json(body)) = set_config_api(
+            State(state.clone()),
+            Json(ConfigSave { values, version: 0 }),
+        )
+        .await;
+        assert_eq!(code, axum::http::StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("loopback"));
+
+        // A stale version is refused before anything is stored.
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("web_addr".to_string(), "127.0.0.1:8099".to_string());
+        let (code, Json(body)) =
+            set_config_api(State(state), Json(ConfigSave { values, version: 7 })).await;
+        assert_eq!(code, axum::http::StatusCode::CONFLICT);
+        assert!(body["error"].as_str().unwrap().contains("reload"));
+    }
+
+    #[tokio::test]
+    async fn put_stores_a_loopback_web_address_without_touching_the_gateway() {
+        let state = state_at(&tmp("put-ok"));
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("web_addr".to_string(), "127.0.0.1:8099".to_string());
+        let (code, Json(body)) =
+            set_config_api(State(state), Json(ConfigSave { values, version: 0 })).await;
+        assert_eq!(code, axum::http::StatusCode::OK);
+        assert_eq!(body["stored"], serde_json::json!(1));
+    }
 }
