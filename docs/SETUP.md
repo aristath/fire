@@ -100,7 +100,8 @@ Authenticator** (synced to your Google account), the app holds the secret and ca
 
    The definitive check is the login itself (step 4): a wrong secret fails at 2FA.
 7. **Delete the QR screenshot / exported URI** once you have the secret. From here
-   on it lives only in `.env`.
+   on it lives only in fire's settings (and in the gateway env file fire
+   generates from them).
 
 > **IB Key caveat.** If **IB Key** is also enabled, IBKR may send a *push*
 > instead of asking for a TOTP code — and a push needs a human to tap it, which
@@ -117,13 +118,23 @@ git clone https://github.com/aristath/fire.git
 cd fire/deploy/ib-gateway
 ```
 
-### 3.2 Create `.env`
-```bash
-cp .env.example .env
-chmod 600 .env        # this file will hold your password + TOTP secret
-```
+### 3.2 Put the credentials where fire keeps them
 
-Edit `.env`:
+Credentials live in fire's settings table (`~/.fire/fire.sqlite`), not in a
+hand-edited file. Two ways in:
+
+- **Through the app:** run fire once, open the UI, fill the Settings card
+  (IBKR user, password, TOTP secret, servers), save. Fire writes
+  `deploy/ib-gateway/.env` from the database and recreates the gateway.
+- **Or seed it the old way — only before the first fire run:**
+  `cp .env.example .env && chmod 600 .env`, edit it, then run fire once: it
+  imports the values into the settings table and regenerates the file from
+  the database. The import marker is set on that first run, so a file seeded
+  afterwards is ignored: the one-shot import never runs again, and the
+  startup rewrite protects any secret the file holds that the database does
+  not. The hand-edited file is then vestigial.
+
+The fields the gateway stack reads:
 
 ```ini
 TRADING_MODE=live                 # or 'paper' if you have a paper sandbox (note below)
@@ -193,7 +204,7 @@ Look for `"status": "healthy"`, `"state": "MONITORING"`, `"api_port_open": true`
 ```bash
 cd ../..                                   # repo root
 cargo build --release
-IB_GATEWAY_ADDR=127.0.0.1:4001 IB_CLIENT_ID=101 ./target/release/fire
+./target/release/fire
 ```
 
 It prints your **account summary** and **positions** — proof that auth works and
@@ -225,8 +236,10 @@ authenticator, which issues a new secret and needs one re-entry).
 
 ## 6. Security notes
 
-- **`.env` holds your password + TOTP secret.** It is gitignored; keep it
-  `chmod 600` and on a machine only you control.
+- **The database holds your password + TOTP secret**, in plain text, and the
+  settings UI shows them unmasked — by explicit choice: this app is
+  local-only. Keep `~/.fire/fire.sqlite` at `chmod 600` on a machine only you
+  control; the generated gateway `.env` beside it is gitignored the same way.
 - **Ports bind to `127.0.0.1` only** — the Gateway API and health endpoint are not
   exposed to the network.
 - **Both factors on one host** — a host compromise yields both your password and
@@ -248,9 +261,9 @@ authenticator, which issues a new secret and needs one re-entry).
 | TOTP codes rejected | Clock drift | Sync the clock (NTP / `timedatectl`) |
 | Health on the wrong port | `8081` taken | Change the host side of the health mapping in `docker-compose.yml` |
 
-For deeper debugging, set `CONTROLLER_DEBUG=1` in `.env` and
-`docker compose up -d --force-recreate`; ibg-controller then logs full Gateway
-window dumps.
+For deeper debugging, set **Controller debug** in the Settings card (or
+`CONTROLLER_DEBUG=1` in the gateway `.env` by hand) and restart the stack;
+ibg-controller then logs full Gateway window dumps.
 
 ## 8. What comes next
 
