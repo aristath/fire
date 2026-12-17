@@ -1017,7 +1017,9 @@ fn deficit_sells(input: &PlanInput, deficit_eur: f64) -> Vec<PlanSell> {
 /// Sentinel's apply_cash_constraint: the budget is cash on hand minus the
 /// hold plus the net sell proceeds; buys are funded in rank order, fully
 /// until one does not fit (funding sells may raise the budget for it), then
-/// partially down to a lot and the minimum trade.
+/// that buy is scaled down to what actually fits — fixed fee included —
+/// floored to the venue's increment and the minimum trade. The approach to
+/// the ideal is gradual: one ranked name per step, sized to the cash.
 fn cash_constrain(
     input: &PlanInput,
     planning_total: f64,
@@ -1131,10 +1133,14 @@ fn cash_constrain(
             continue;
         }
         let full_cost = rec.value_eur + fee_of(rec.value_eur, p);
+        // Scale down to what fits — the *whole* cost, fixed fee included.
+        // Sentinel's formula is remaining/(1+pct), which works there because
+        // flooring to a whole-share lot absorbs the fixed fee; with fractional
+        // (0.0001) lots it does not, so the fixed fee is subtracted explicitly.
         let desired_eur = if full_cost <= remaining {
             rec.value_eur
         } else {
-            remaining / (1.0 + p.fee_pct.max(0.0))
+            ((remaining - p.fee_fixed_eur.max(0.0)) / (1.0 + p.fee_pct.max(0.0))).max(0.0)
         };
         let qty = (((desired_eur / rec.price_eur) / rec.lot).floor() * rec.lot).min(rec.qty);
         let value_eur = qty * rec.price_eur;
@@ -2090,5 +2096,43 @@ mod switch_tests {
         plan.params.min_trade_eur = 0.0;
         let out = plan_cycle(&plan);
         assert!(out.sells.is_empty(), "no funding sell when allow_sell is off: {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod waterfall_scaling_tests {
+    use super::*;
+    use super::tests::{entry, input};
+
+    /// The ZZZ scenario: the top-ranked buy's whole gap (€1,894) exceeds the
+    /// €460.45 budget. With fractional (0.0001) lots the planner must scale
+    /// the buy down to what fits — fixed fee included — not skip it.
+    #[test]
+    fn a_too_big_top_buy_is_scaled_down_to_the_budget_not_skipped() {
+        let mut sa = crate::contrarian::neutral_signal();
+        sa.dip_score = 0.5;
+        // planning total 10000: force the gap via weight
+        let mut e = {
+            let mut x = entry(1, 797.10, 0.2691, Some(0.2)); // target 2691, gap 1894
+            x.contrarian = Some(0.8);
+            x.price_eur = Some(797.10);
+            x.hard_increment = 0.0001;
+            x.signal = Some(sa.clone());
+            x
+        };
+        e.ideal_weight = 0.2691;
+        let mut plan = input(vec![e], 460.45);
+        plan.params.min_trade_eur = 400.0;
+        let out = plan_cycle(&plan);
+        assert_eq!(out.buys.len(), 1, "{out:?}");
+        let b = &out.buys[0];
+        // desired = (460.45 - 2) / 1.002 = 457.53 -> 0.5741 shares at 797.10
+        let qty = b.quantity.unwrap();
+        assert!((qty - 0.5741).abs() < 0.001, "qty {qty}");
+        assert!((b.amount_eur - qty * 797.10).abs() < 1e-6);
+        assert!(b.amount_eur >= 400.0, "still above the min trade: {}", b.amount_eur);
+        // and the whole cost fits the budget
+        let cost = b.amount_eur + 2.0 + b.amount_eur * 0.002;
+        assert!(cost <= 460.45 + 1e-9, "cost {cost} exceeds budget");
     }
 }
