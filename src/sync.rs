@@ -336,13 +336,13 @@ mod tests {
     fn positions_round_trip_and_replace() {
         let path = std::env::temp_dir().join("fire-sync-positions.sqlite");
         let _ = std::fs::remove_file(&path);
-        let mut conn = Connection::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
         ensure_schema(&conn).unwrap();
-        upsert_position(&mut conn, &pos(1, 100)).unwrap();
-        upsert_position(&mut conn, &pos(2, 100)).unwrap();
+        upsert_position(&conn, &pos(1, 100)).unwrap();
+        upsert_position(&conn, &pos(2, 100)).unwrap();
         let mut changed = pos(1, 200);
         changed.market_price = 90.0;
-        upsert_position(&mut conn, &changed).unwrap();
+        upsert_position(&conn, &changed).unwrap();
         let rows = load_positions(&conn).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].market_price, 90.0);
@@ -354,11 +354,11 @@ mod tests {
     fn account_round_trips_as_one_row() {
         let path = std::env::temp_dir().join("fire-sync-account.sqlite");
         let _ = std::fs::remove_file(&path);
-        let mut conn = Connection::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
         ensure_schema(&conn).unwrap();
         assert!(load_account(&conn).unwrap().is_none());
         upsert_account(
-            &mut conn,
+            &conn,
             &StoredAccount {
                 net_liquidation: 20000.0,
                 cash: 500.0,
@@ -368,7 +368,7 @@ mod tests {
         )
         .unwrap();
         upsert_account(
-            &mut conn,
+            &conn,
             &StoredAccount {
                 net_liquidation: 21000.0,
                 cash: 600.0,
@@ -387,12 +387,12 @@ mod tests {
     fn interval_comes_from_settings_with_a_floor_of_one() {
         let path = std::env::temp_dir().join("fire-sync-interval.sqlite");
         let _ = std::fs::remove_file(&path);
-        let mut conn = Connection::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
         settings::ensure_schema(&conn).unwrap();
         assert_eq!(interval_secs(&conn), DEFAULT_INTERVAL_MINUTES * 60);
-        settings::set(&mut conn, INTERVAL_MINUTES, "0").unwrap();
+        settings::set(&conn, INTERVAL_MINUTES, "0").unwrap();
         assert_eq!(interval_secs(&conn), DEFAULT_INTERVAL_MINUTES * 60);
-        settings::set(&mut conn, INTERVAL_MINUTES, "15").unwrap();
+        settings::set(&conn, INTERVAL_MINUTES, "15").unwrap();
         assert_eq!(interval_secs(&conn), 900);
         std::fs::remove_file(path).ok();
     }

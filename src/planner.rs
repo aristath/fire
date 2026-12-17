@@ -1723,10 +1723,10 @@ pub fn plan_job(db_path: String) -> Job {
                 if budget > 0.0 {
                     if has_eligible {
                         if stuck.is_some() {
-                            let _ = settings::set(&mut conn, STUCK_SINCE, "");
+                            let _ = settings::set(&conn, STUCK_SINCE, "");
                         }
                     } else if stuck.is_none() {
-                        settings::set(&mut conn, STUCK_SINCE, &now.to_string())?;
+                        settings::set(&conn, STUCK_SINCE, &now.to_string())?;
                     }
                 }
 
@@ -1764,7 +1764,7 @@ pub fn plan_job(db_path: String) -> Job {
                     )?;
                 }
                 tx.commit()?;
-                settings::set(&mut conn, LAST_RUN, &now.to_string())?;
+                settings::set(&conn, LAST_RUN, &now.to_string())?;
                 println!(
                     "planner_plan: {} sells, {} buys for {:.2} EUR cash (budget {:.2})",
                     plan.sells.len(),

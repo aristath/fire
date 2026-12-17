@@ -17,73 +17,105 @@
 //! that already-authenticated Gateway. There are no credentials or OAuth
 //! flows inside the app — that is how the personal-account TWS API works.
 //!
-//! # Configuration (env, read from `.env`)
-//! - `IB_GATEWAY_ADDR`  broker API socket host:port. Live IB Gateway is
-//!   `127.0.0.1:4001` (default), paper `127.0.0.1:4002`; TWS uses `7496`/`7497`.
-//! - `FIRE_DB`          SQLite path (default `../fire.sqlite`, one level above
-//!   the repo so account data is never a candidate for committing)
-//! - `WEB_ADDR`         web UI listen address (default `127.0.0.1:8090`)
-//! - `FIRE_WORK`        pipeline workspace root (default `~/fire-work`)
-//! - `FIRE_PIPELINES`   pipeline script directory, relative to the repo
-//!   (default `pipelines`)
-//! - `FIRE_PYTHON`      interpreter for pipeline scripts (default `python3`)
-//! - `FIRE_AGENT`       agent binary for pipeline sessions (default `pi`)
+//! # Configuration
+//!
+//! Every address, path, binary and credential lives in the settings table
+//! under `~/.fire`, read and edited through the settings UI — see
+//! `fire::config` and `docs/design/config-and-secrets.md`. Nothing arrives as
+//! a launch-time environment variable.
 
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fire::config;
 use fire::fx::sync_job as fx_sync_job;
 use fire::pipelines;
 use fire::scheduler::Scheduler;
 use fire::securities::sync_job;
+use fire::settings;
 use fire::web;
+use rusqlite::Connection;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
     env_logger::init();
 
-    let addr = env::var("IB_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:4001".to_string());
-    // The database path is absolutised at startup, once. A relative path
-    // leaks: the scheduler hands it to pipeline scripts, the scripts hand
-    // it to agent sessions, and a session resolving "../fire.sqlite" from
-    // its own working directory creates an orphan database there instead
-    // of writing to the real one. One absolute path, everywhere.
-    let db_raw = env::var("FIRE_DB").unwrap_or_else(|_| "../fire.sqlite".to_string());
-    let db_path = {
-        let p = PathBuf::from(&db_raw);
-        if p.is_absolute() {
-            db_raw
-        } else {
-            std::env::current_dir()
-                .map(|d| d.join(p).to_string_lossy().into_owned())
-                .unwrap_or(db_raw)
-        }
-    };
-    let web_addr = env::var("WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:8090".to_string());
-    let work_root = env::var("FIRE_WORK").unwrap_or_else(|_| {
-        format!(
-            "{}/fire-work",
-            env::var("HOME").unwrap_or_else(|_| ".".to_string())
+    // Everything the runtime needs is configured in the settings table,
+    // under ~/.fire; nothing arrives as a launch-time environment variable.
+    // A missing database is a loss, not a fresh install: fire refuses to
+    // boot into an empty world that would look like zero holdings.
+    if config::fire_home().exists() && !config::db_path().exists() {
+        return Err(format!(
+            "the database {} is gone — restore it from backup; fire will not start empty",
+            config::db_path().display()
         )
-    });
+        .into());
+    }
+    // The home — database and work dir — exists before anything opens it.
+    config::ensure_home()?;
+    let db_path = config::db_path().to_string_lossy().into_owned();
+    let mut conn = Connection::open(&db_path)?;
+    // The database holds every credential in plaintext: owner-only, like the
+    // generated gateway env file. After the open, because a fresh home
+    // creates the file at the umask.
+    config::harden_db(std::path::Path::new(&db_path))
+        .map_err(|e| format!("could not harden the database: {e}"))?;
+    settings::ensure_schema(&conn)?;
+    // A one-time import: credentials that still live only in the legacy
+    // .env files move into the settings table, and only where the table is
+    // silent. After the import the files are vestigial.
+    let repo = config::repo_root();
+    // The import is a convenience, not a precondition: an unreadable legacy
+    // file is skipped silently, but a failure to STORE what was read stops
+    // the boot — the next step rewrites the same file from the database.
+    // The import reads the very file the next step rewrites from the
+    // database: if the import could not store what it read, overwriting is
+    // credential destruction. Boot refuses in that case.
+    let outcome = config::import_legacy(
+        &mut conn,
+        &repo.join(".env"),
+        &repo.join("deploy").join("ib-gateway").join(".env"),
+    )
+    .map_err(|e| format!("legacy import failed: {e}"))?;
+    if outcome.imported > 0 {
+        eprintln!(
+            "config: imported {} legacy values into the settings table",
+            outcome.imported
+        );
+    }
+    // The gateway container's env file is regenerated from the database on
+    // every start, so file and database can never disagree. Failure here is
+    // fatal on purpose: fire ships inside the repository, and a boot from
+    // anywhere else cannot know where the container's credentials live.
+    // A file whose secrets live in files fire cannot read: the pointer is
+    // the only copy, so boot leaves it alone instead of overwriting it.
+    let gateway_env = config::gateway_env_path();
+    if config::file_protects_secrets(
+        &gateway_env,
+        &config::ibkr_password(&conn),
+        &config::totp_secret(&conn),
+    ) {
+        eprintln!(
+            "config: the gateway env file holds secrets the database does not — \
+             leaving it untouched; enter the values in the settings UI"
+        );
+    } else {
+        config::materialize_gateway_env(&conn, &gateway_env)
+            .map_err(|e| format!("could not write the gateway env file: {e}"))?;
+    }
+    let addr = config::gateway_addr(&conn);
+    let web_addr = config::web_addr(&conn);
+    let work_root = config::work_dir(&conn);
+    let pipelines_dir = config::pipelines_dir(&conn);
+    let python = config::python_bin(&conn);
+    let agent_binary = config::agent_bin(&conn);
+    drop(conn);
 
-    // Pipelines are scripts fire spawns. Resolve their paths from the
-    // executable's location (repo/target/debug/fire → repo root) so the
-    // runtime works from any working directory.
+    // Pipelines are scripts fire spawns; the binary beside this one serves
+    // their writes.
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("fire"));
-    let repo_root = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let pipelines_dir =
-        repo_root.join(env::var("FIRE_PIPELINES").unwrap_or_else(|_| "pipelines".to_string()));
-    let python = env::var("FIRE_PYTHON").unwrap_or_else(|_| "python3".to_string());
-    let agent_binary = env::var("FIRE_AGENT").unwrap_or_else(|_| "pi".to_string());
     let fire_mcp = exe
         .parent()
         .map(|p| p.join("fire-mcp"))
@@ -98,7 +130,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         python.clone(),
         pipelines_dir.join("price.py"),
         vec![
-            ("FIRE_DB".to_string(), db_path.clone()),
             ("FIRE_WORK".to_string(), work_root.clone()),
             (
                 "FIRE_MCP".to_string(),
@@ -116,7 +147,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         python.clone(),
         pipelines_dir.join("opportunity.py"),
         vec![
-            ("FIRE_DB".to_string(), db_path.clone()),
             ("FIRE_WORK".to_string(), work_root.clone()),
             (
                 "FIRE_MCP".to_string(),
@@ -133,7 +163,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         python.clone(),
         pipelines_dir.join("conviction.py"),
         vec![
-            ("FIRE_DB".to_string(), db_path.clone()),
             ("FIRE_WORK".to_string(), work_root.clone()),
             (
                 "FIRE_MCP".to_string(),
@@ -151,7 +180,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         python.clone(),
         pipelines_dir.join("timing.py"),
         vec![
-            ("FIRE_DB".to_string(), db_path.clone()),
             ("FIRE_WORK".to_string(), work_root.clone()),
             (
                 "FIRE_MCP".to_string(),
@@ -180,7 +208,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), timing_pipeline (6h), planner_plan (24h), executor (24h). Ctrl-C to stop."
     );
-    tokio::spawn(web::serve(listener, db_path, addr));
+    tokio::spawn(web::serve(listener, db_path.clone(), addr));
+    // A recreate that failed at save time gets its retry here — after the
+    // bind, so a hung docker daemon can never keep the UI from coming up.
+    let retry_path = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let Ok(conn) = Connection::open(&retry_path) else {
+            eprintln!("config: could not open the database for the pending recreate retry");
+            return;
+        };
+        if let Err(e) = config::retry_pending_recreate(&conn, &config::gateway_env_path()) {
+            eprintln!("config: pending gateway recreate failed: {e}");
+        }
+    });
 
     sched.run().await?;
     Ok(())

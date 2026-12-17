@@ -200,10 +200,10 @@ mod tests {
     fn upsert_replaces_the_same_day_and_keeps_order() {
         let path = std::env::temp_dir().join("fire-nav-upsert.sqlite");
         let _ = std::fs::remove_file(&path);
-        let mut conn = Connection::open(&path).unwrap();
-        upsert_day(&mut conn, 20260101, 100.0).unwrap();
-        upsert_day(&mut conn, 20260102, 200.0).unwrap();
-        upsert_day(&mut conn, 20260101, 150.0).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        upsert_day(&conn, 20260101, 100.0).unwrap();
+        upsert_day(&conn, 20260102, 200.0).unwrap();
+        upsert_day(&conn, 20260101, 150.0).unwrap();
         let rows = load_series(&conn).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].net_liquidation_eur, 150.0);
@@ -276,8 +276,8 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0),
                 );
-                let mut conn = Connection::open(&db_path)?;
-                upsert_day(&mut conn, day, value)?;
+                let conn = Connection::open(&db_path)?;
+                upsert_day(&conn, day, value)?;
                 println!("nav_snapshot: recorded {day} at {value:.2} EUR");
                 Ok(())
             })

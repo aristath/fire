@@ -395,7 +395,7 @@ mod refresh_tests {
         crate::convictions::store_conviction(&mut conn, 2, 0.4, "why").unwrap();
         // A lone qualifier at the default 25% cap would hold only a quarter;
         // lift the cap so the test reads the mapping, not the cap.
-        crate::settings::set(&mut conn, crate::settings::IDEAL_MAX_CAP_PCT, "100").unwrap();
+        crate::settings::set(&conn, crate::settings::IDEAL_MAX_CAP_PCT, "100").unwrap();
         crate::ideal::refresh(&mut conn).unwrap();
         let top: f64 = conn
             .query_row(

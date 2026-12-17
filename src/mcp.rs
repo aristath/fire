@@ -229,7 +229,7 @@ pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
         "get_timings" => get_timings(db_path),
         "get_signals" => get_signals(db_path),
         "get_positions" => get_positions(db_path),
-        "call_pipeline" => call_pipeline(args),
+        "call_pipeline" => call_pipeline(args, db_path),
         other => (format!("unknown tool: {other}"), true),
     }
 }
@@ -517,7 +517,11 @@ fn get_positions(db_path: &Path) -> (String, bool) {
 /// Spawn a pipeline script detached, with `args` as JSON on its stdin, and
 /// answer immediately with where its log lives. On-demand means on-demand:
 /// a run can take hours (agent sessions), and no caller should wait for it.
-pub fn call_pipeline(args: &Value) -> (String, bool) {
+pub fn call_pipeline(args: &Value, db_path: &std::path::Path) -> (String, bool) {
+    let conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
     let id = match args.get("pipeline_id").and_then(Value::as_str) {
         Some(i) => i,
         None => return ("call_pipeline needs a pipeline_id".into(), true),
@@ -531,18 +535,16 @@ pub fn call_pipeline(args: &Value) -> (String, bool) {
     {
         return (format!("invalid pipeline id: {id}"), true);
     }
-    let dir = std::env::var("FIRE_PIPELINES").unwrap_or_else(|_| "pipelines".to_string());
-    let script = PathBuf::from(&dir).join(format!("{id}.py"));
+    let dir = crate::config::pipelines_dir(&conn);
+    let script = dir.join(format!("{id}.py"));
     if !script.is_file() {
         return (format!("no such pipeline: {id}"), true);
     }
-    let python = std::env::var("FIRE_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let python = crate::config::python_bin(&conn);
     let stdin_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
 
-    let log_dir = PathBuf::from(
-        std::env::var("FIRE_WORK").unwrap_or_else(|_| format!("{}/fire-work", home())),
-    )
-    .join("pipeline-runs");
+    let work = crate::config::work_dir(&conn);
+    let log_dir = PathBuf::from(&work).join("pipeline-runs");
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         return (format!("could not create {log_dir:?}: {e}"), true);
     }
@@ -561,8 +563,12 @@ pub fn call_pipeline(args: &Value) -> (String, bool) {
         Ok(f) => f,
         Err(e) => return (format!("could not prepare log {log_path:?}: {e}"), true),
     };
+    let fire_mcp = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fire-mcp"));
     let mut child = match Command::new(&python)
         .arg(&script)
+        .env("FIRE_WORK", &work)
+        .env("FIRE_MCP", fire_mcp.to_string_lossy().as_ref())
+        .env("FIRE_AGENT", crate::config::agent_bin(&conn))
         .stdin(std::process::Stdio::piped())
         .stdout(stdout)
         .stderr(log_file)
@@ -584,6 +590,14 @@ pub fn call_pipeline(args: &Value) -> (String, bool) {
 }
 
 fn open(db_path: &Path) -> Result<Connection, String> {
+    // fire refuses to boot into an empty world; its CLI twin must not undo
+    // that by creating the file first.
+    if !db_path.exists() {
+        return Err(format!(
+            "the database {} does not exist yet — start fire once first",
+            db_path.display()
+        ));
+    }
     let conn = Connection::open(db_path).map_err(|e| format!("could not open database: {e}"))?;
     prices::ensure_schema(&conn).map_err(|e| format!("could not prepare prices table: {e}"))?;
     opportunities::ensure_schema(&conn)
@@ -593,10 +607,6 @@ fn open(db_path: &Path) -> Result<Connection, String> {
     timings::ensure_schema(&conn).map_err(|e| format!("could not prepare timings table: {e}"))?;
     securities::ensure(&conn).map_err(|e| format!("could not prepare securities table: {e}"))?;
     Ok(conn)
-}
-
-fn home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
 }
 
 /// One security the broker can price right now, without an agent session.
@@ -618,7 +628,7 @@ pub struct LivePrice {
 pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String> {
     let conn = open(db_path)?;
     let rows = prices::universe(&conn).map_err(|e| format!("could not read the universe: {e}"))?;
-    let addr = std::env::var("IB_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:4001".to_string());
+    let addr = crate::config::gateway_addr(&conn);
     // Carry the stored trading switch on the connection, same as the web UI.
     let mode = crate::settings::get_trading_mode(&conn);
     let broker = crate::broker::IbkrBroker::connect_with_mode(&addr, CLIENT_ID, mode)

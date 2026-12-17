@@ -38,7 +38,26 @@ use std::io::{BufRead, Read, Write};
 use fire::mcp;
 
 fn db_path() -> String {
-    std::env::var("FIRE_DB").unwrap_or_else(|_| "../fire.sqlite".to_string())
+    // No home creation and no file creation here: both would defeat the
+    // startup guard that refuses an empty world. A missing database is a
+    // stop, on every door.
+    let db = fire::config::db_path();
+    if !db.exists() {
+        if fire::config::fire_home().exists() {
+            eprintln!(
+                "fire-mcp: the database {} is gone — restore it from backup; \
+                 fire will not start empty",
+                db.display()
+            );
+        } else {
+            eprintln!(
+                "fire-mcp: the database {} does not exist yet — start fire once first",
+                db.display()
+            );
+        }
+        std::process::exit(1);
+    }
+    db.to_string_lossy().into_owned()
 }
 
 /// One CLI door for the read tools: call, print, exit by error-ness.

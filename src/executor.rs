@@ -253,7 +253,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
             let addr = addr.clone();
             let db_path = db_path.clone();
             Box::pin(async move {
-                let mut conn = Connection::open(&db_path)?;
+                let conn = Connection::open(&db_path)?;
                 ensure_schema(&conn)?;
                 planner::ensure_schema(&conn)?;
                 let now = now_secs();
@@ -359,7 +359,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                             quantity,
                             sec.symbol
                         );
-                        settings::set(&mut conn, LAST_RUN, &now.to_string())?;
+                        settings::set(&conn, LAST_RUN, &now.to_string())?;
                         return Ok(());
                     }
                     Err(e) => {
@@ -370,7 +370,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     }
                 };
                 // A trade was attempted: the window is consumed either way.
-                settings::set(&mut conn, LAST_RUN, &now.to_string())?;
+                settings::set(&conn, LAST_RUN, &now.to_string())?;
                 println!(
                     "executor: placed order {} ({} {} {} market, state {:?})",
                     ticket.order_id,
