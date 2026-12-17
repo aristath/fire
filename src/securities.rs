@@ -37,18 +37,20 @@ CREATE TABLE IF NOT EXISTS securities (
     size_increment REAL,
     suggested_size_increment REAL,
     allow_buy  INTEGER NOT NULL DEFAULT 1,
-    allow_sell INTEGER NOT NULL DEFAULT 1
+    allow_sell INTEGER NOT NULL DEFAULT 1,
+    venue_override TEXT
 );";
 
 /// Databases written before the size-rule columns existed get them once; a
 /// fresh one already carries them above. The abandoned user-step column is
 /// dropped where an earlier build left it behind.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     "ALTER TABLE securities ADD COLUMN size_increment REAL",
     "ALTER TABLE securities ADD COLUMN suggested_size_increment REAL",
     "ALTER TABLE securities DROP COLUMN user_step",
     "ALTER TABLE securities ADD COLUMN allow_buy INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE securities ADD COLUMN allow_sell INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE securities ADD COLUMN venue_override TEXT",
 ];
 
 /// The per-security trade switches — Sentinel's allow_buy / allow_sell. A
@@ -105,6 +107,29 @@ pub fn set_switches(
             params![conid, v as i64],
         )?;
     }
+    Ok(true)
+}
+
+/// Set or clear the venue override for a conid (`None` clears it, back to
+/// the broker's primary exchange). Returns `Ok(false)` for an unknown conid.
+/// The sync upsert never touches this column, so the choice survives re-syncs.
+pub fn set_venue_override(
+    conn: &Connection,
+    conid: i32,
+    exchange: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM securities WHERE conid = ?1",
+        params![conid],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE securities SET venue_override = ?2 WHERE conid = ?1",
+        params![conid, exchange],
+    )?;
     Ok(true)
 }
 
@@ -204,7 +229,7 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
     let mut stmt = conn.prepare(
         "SELECT conid, symbol, isin, cusip, long_name, security_type, industry,
                 category, subcategory, stock_type, exchange, currency, time_zone_id,
-                size_increment, suggested_size_increment
+                size_increment, suggested_size_increment, venue_override
          FROM securities
          ORDER BY symbol",
     )?;
@@ -220,11 +245,14 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
             category: row.get(7)?,
             subcategory: row.get(8)?,
             stock_type: row.get(9)?,
-            exchange: row.get(10)?,
             currency: row.get(11)?,
             time_zone_id: row.get(12)?,
             size_increment: row.get(13)?,
             suggested_size_increment: row.get(14)?,
+            // The effective venue: the override when the user set one
+            // (e.g. a listing whose primary venue has no data subscription),
+            // else the broker's primary exchange.
+            exchange: row.get::<_, Option<String>>(15)?.unwrap_or_else(|| row.get(10).unwrap()),
         })
     })?;
     let mut out = Vec::new();
@@ -356,5 +384,45 @@ mod switches_tests {
         let conn = conn_with_one_security();
         assert!(!set_switches(&conn, 999, Some(false), Some(false)).unwrap());
         assert!(!load_switches(&conn).unwrap().contains_key(&999));
+    }
+}
+
+#[cfg(test)]
+mod venue_tests {
+    use super::*;
+
+    fn conn_with_one_security() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+                category, subcategory, stock_type, exchange, currency, time_zone_id)
+             VALUES (1, 'ZZZ', 'ZZ0000000001', 'ZZZ Oyj', 'STK', 'Tech', 'Hardware', '',
+                'COMMON', 'HEX', 'EUR', 'EET')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn override_applies_in_load_all_and_clear_restores_primary() {
+        let conn = conn_with_one_security();
+        assert_eq!(load_all(&conn).unwrap()[0].exchange, "HEX");
+        assert!(set_venue_override(&conn, 1, Some("GETTEX")).unwrap());
+        assert_eq!(load_all(&conn).unwrap()[0].exchange, "GETTEX", "override wins");
+        // the primary column itself is untouched
+        let primary: String = conn
+            .query_row("SELECT exchange FROM securities WHERE conid = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(primary, "HEX");
+        assert!(set_venue_override(&conn, 1, None).unwrap());
+        assert_eq!(load_all(&conn).unwrap()[0].exchange, "HEX", "cleared back to primary");
+    }
+
+    #[test]
+    fn venue_override_unknown_conid_refused() {
+        let conn = conn_with_one_security();
+        assert!(!set_venue_override(&conn, 42, Some("GETTEX")).unwrap());
     }
 }

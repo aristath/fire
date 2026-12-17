@@ -30,7 +30,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, put};
 use axum::{Json, Router};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
@@ -104,6 +104,8 @@ struct UiRow {
     /// The per-security trade switches (Sentinel's allow_buy / allow_sell).
     allow_buy: bool,
     allow_sell: bool,
+    /// The user's venue override, when set (null = broker's primary venue).
+    venue_override: Option<String>,
     /// When the judgment was learned (unix seconds); null with the score.
     opportunity_as_of: Option<i64>,
     /// The judgment's prose why; null with the score.
@@ -146,6 +148,7 @@ pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) 
         .route("/", get(index))
         .route("/api/securities", get(securities_api))
         .route("/api/securities/{conid}/switches", put(set_switches_api))
+        .route("/api/securities/{conid}/venue", put(set_venue_api))
         .route("/api/search", get(search_api))
         .route("/api/watchlist", get(watchlist_api).post(add_to_watchlist))
         .route("/api/fire", get(fire_api).put(set_fire_api))
@@ -271,6 +274,71 @@ struct SwitchesRequest {
     allow_sell: Option<bool>,
 }
 
+/// One security's venue, as stored.
+#[derive(serde::Serialize)]
+struct VenueResponse {
+    conid: i32,
+    /// The broker's primary exchange for the listing.
+    primary: String,
+    /// The user's override, when set; null means the primary is used.
+    venue_override: Option<String>,
+    /// The venue fire actually routes to: the override when set, else primary.
+    effective: String,
+}
+
+/// Set or clear the venue override: `{"exchange": "GETTEX"}` routes the
+/// security there, `{"exchange": null}` returns to the primary. 404 for an
+/// unknown conid, 400 for an empty exchange string.
+async fn set_venue_api(
+    State(state): State<AppState>,
+    axum::extract::Path(conid): axum::extract::Path<i32>,
+    Json(req): Json<VenueRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    let exchange = match req.exchange {
+        Some(e) if e.trim().is_empty() => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "exchange must be a non-empty venue code or null"}))).into_response();
+        }
+        Some(e) => Some(e.trim().to_uppercase()),
+        None => None,
+    };
+    let conn = match Connection::open(&state.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("web: could not open database for venue: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database unavailable"}))).into_response();
+        }
+    };
+    let known = match securities::set_venue_override(&conn, conid, exchange.as_deref()) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("web: could not store venue for {conid}: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"}))).into_response();
+        }
+    };
+    if !known {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": format!("unknown conid {conid}")}))).into_response();
+    }
+    let primary: String = conn
+        .query_row("SELECT exchange FROM securities WHERE conid = ?1", params![conid], |r| r.get(0))
+        .unwrap_or_default();
+    let override_now: Option<String> = conn
+        .query_row("SELECT venue_override FROM securities WHERE conid = ?1", params![conid], |r| r.get(0))
+        .ok();
+    // load_all applies the override, so its exchange is the effective venue.
+    let effective = securities::load_all(&conn)
+        .ok()
+        .and_then(|v| v.into_iter().find(|d| d.conid == conid))
+        .map(|d| d.exchange)
+        .unwrap_or_else(|| primary.clone());
+    (StatusCode::OK, Json(VenueResponse { conid, primary, venue_override: override_now, effective })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct VenueRequest {
+    exchange: Option<String>,
+}
+
 async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesResponse> {
     // Reference data and FX rates from the database, opened read-only so a GET
     // can never create or modify files. A missing or unreadable DB yields no
@@ -388,11 +456,19 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         conviction_rows.iter().map(|c| (c.conid, c)).collect();
     // The per-security trade switches, read with their own read-only handle so
     // the big tuple above stays untouched.
-    let switches_by_conid: HashMap<i32, securities::SecuritySwitches> =
-        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => securities::load_switches(&conn).unwrap_or_default(),
-            Err(_) => HashMap::new(),
-        };
+    let (switches_by_conid, venue_by_conid) = match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => {
+            let venues: HashMap<i32, Option<String>> = match conn.prepare("SELECT conid, venue_override FROM securities") {
+                Ok(mut stmt) => stmt
+                    .query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?)))
+                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    .unwrap_or_default(),
+                Err(_) => HashMap::new(),
+            };
+            (securities::load_switches(&conn).unwrap_or_default(), venues)
+        }
+        Err(_) => (HashMap::new(), HashMap::new()),
+    };
     let signals_by_conid: HashMap<i32, crate::history::StoredSignal> =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => crate::history::load_all_signals(&conn)
@@ -448,6 +524,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 step,
                 allow_buy: switches_by_conid.get(&d.conid).map(|s| s.allow_buy).unwrap_or(true),
                 allow_sell: switches_by_conid.get(&d.conid).map(|s| s.allow_sell).unwrap_or(true),
+                venue_override: venue_by_conid.get(&d.conid).cloned().flatten(),
             }
         })
         .collect();

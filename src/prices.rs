@@ -133,7 +133,7 @@ pub struct UniverseRow {
 pub fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseRow>> {
     ensure_schema(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT s.conid, s.symbol, s.long_name, s.isin, s.exchange, s.currency,
+        "SELECT s.conid, s.symbol, s.long_name, s.isin, COALESCE(s.venue_override, s.exchange), s.currency,
                 p.price, p.currency, p.fetched_at
          FROM securities s
          LEFT JOIN prices p ON p.conid = s.conid

@@ -361,7 +361,11 @@
           </template>
           <template x-for="r in sortedRows()" :key="r.conid">
             <tr>
-              <td class="sym" x-text="r.symbol"></td>
+              <td class="sym"
+                  :title="r.venue_override ? 'routed to ' + r.venue_override + ' (override; primary would be the broker default) — click to change' : 'primary venue — click to change'"
+                  @click="setVenue(r)"
+                  style="cursor:pointer"
+                  x-text="r.symbol + (r.venue_override ? ' ·' + r.venue_override : '')"></td>
               <td x-text="r.long_name"></td>
               <td class="num" x-text="fmt(r.quantity, 4)"></td>
               <td class="num" x-text="money(r.average_cost)"></td>
@@ -697,6 +701,27 @@
             const r = await fetch("/api/trading-mode");
             if (r.ok) this.tradingMode = (await r.json()).mode;
           } catch (e) { /* the footer keeps the safe default */ }
+        },
+        async setVenue(row) {
+          const cur = row.venue_override || "";
+          const v = prompt(`Route ${row.symbol} to which venue? (e.g. GETTEX, TGATE, VSE, AQEUDE — same ISIN, different venue; empty = back to primary)`, cur);
+          if (v === null) return;
+          try {
+            const r = await fetch(`/api/securities/${row.conid}/venue`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ exchange: v.trim() === "" ? null : v.trim().toUpperCase() }),
+            });
+            if (!r.ok) {
+              const err = await r.json().catch(() => ({}));
+              alert(`could not set venue for ${row.symbol}: ${err.error || r.status}`);
+            } else {
+              const body = await r.json();
+              row.venue_override = body.venue_override;
+            }
+          } catch (e) {
+            alert(`could not set venue for ${row.symbol}: ${e}`);
+          }
         },
         async setSwitch(row, field, value) {
           try {

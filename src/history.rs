@@ -159,14 +159,20 @@ struct UniverseMember {
 }
 
 fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseMember>> {
-    let mut stmt =
-        conn.prepare("SELECT conid, symbol, exchange FROM securities ORDER BY symbol")?;
+    // The effective venue: the user's override when set, else the primary.
+    let mut stmt = conn.prepare(
+        "SELECT conid, symbol, exchange, venue_override FROM securities ORDER BY symbol",
+    )?;
     let rows = stmt.query_map([], |row| {
+        let primary: String = row.get(2)?;
+        let venue: String = row
+            .get::<_, Option<String>>(3)?
+            .unwrap_or(primary);
         Ok(UniverseMember {
             conid: row.get(0)?,
             security: Security {
                 symbol: row.get(1)?,
-                exchange: row.get(2)?,
+                exchange: venue,
             },
         })
     })?;

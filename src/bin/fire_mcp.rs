@@ -78,6 +78,7 @@ fn main() {
         "get-securities" => read_arm("get_fire_securities"),
         "put-price" => write_arm(args.next(), "put_price", "put-price"),
         "set-switches" => write_arm(args.next(), "set_security_switches", "set-switches"),
+        "set-venue" => write_arm(args.next(), "set_security_venue", "set-venue"),
         "save-opportunity" => write_arm(args.next(), "save_opportunity_score", "save-opportunity"),
         "get-opportunities" => read_arm("get_opportunities"),
         "save-conviction" => write_arm(args.next(), "save_conviction", "save-conviction"),
@@ -105,7 +106,7 @@ fn main() {
             std::process::exit(if is_error { 1 } else { 0 });
         }
         other => {
-            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | set-switches | save-opportunity | get-opportunities | save-conviction | get-convictions | call-pipeline | live-prices");
+            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | set-switches | set-venue | save-opportunity | get-opportunities | save-conviction | get-convictions | call-pipeline | live-prices");
             std::process::exit(2);
         }
     }

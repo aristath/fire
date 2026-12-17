@@ -67,6 +67,18 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "set_security_venue",
+            "description": "Route a security to a different listing venue of the same ISIN, e.g. when the primary venue has no market-data subscription (conid 29816875 to GETTEX). Pass exchange null to return to the primary venue. Refused for unknown conids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conid": { "type": "integer", "description": "fire's stable contract id for the security" },
+                    "exchange": { "type": ["string", "null"], "description": "venue code, e.g. GETTEX / TGATE / VSE / AQEUDE; null clears the override" }
+                },
+                "required": ["conid", "exchange"]
+            }
+        },
+        {
             "name": "call_pipeline",
             "description": "Run a fire pipeline on demand, without waiting for it: returns immediately with the path of its log. The run continues in the background.",
             "inputSchema": {
@@ -177,6 +189,7 @@ pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
         },
         "put_price" => put_price(args, db_path),
         "set_security_switches" => set_security_switches(args, db_path),
+        "set_security_venue" => set_security_venue(args, db_path),
         "save_opportunity_score" => save_opportunity_score(args, db_path),
         "get_opportunities" => get_opportunities(db_path),
         "save_conviction" => save_conviction(args, db_path),
@@ -240,6 +253,35 @@ fn set_security_switches(args: &Value, db_path: &Path) -> (String, bool) {
                 "switches for conid {conid}: allow_buy={}, allow_sell={}",
                 allow_buy.map(|v| v.to_string()).unwrap_or_else(|| "unchanged".into()),
                 allow_sell.map(|v| v.to_string()).unwrap_or_else(|| "unchanged".into())
+            ),
+            false,
+        ),
+        Ok(false) => (format!("unknown conid {conid}: not in the securities table"), true),
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+/// Route a conid to another venue of the same listing (override), or clear
+/// the override with a null exchange.
+fn set_security_venue(args: &Value, db_path: &Path) -> (String, bool) {
+    let conid = match args.get("conid").and_then(Value::as_i64) {
+        Some(c) => c as i32,
+        None => return ("set_security_venue needs an integer conid".into(), true),
+    };
+    let exchange = match args.get("exchange") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_uppercase()),
+        Some(_) => return ("set_security_venue: exchange must be a venue code string or null".into(), true),
+    };
+    let conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
+    match securities::set_venue_override(&conn, conid, exchange.as_deref()) {
+        Ok(true) => (
+            format!(
+                "venue for conid {conid}: {}",
+                exchange.unwrap_or_else(|| "<cleared, primary venue>".to_string())
             ),
             false,
         ),
@@ -538,6 +580,7 @@ mod tests {
                 "get_fire_securities",
                 "put_price",
                 "set_security_switches",
+                "set_security_venue",
                 "call_pipeline",
                 "save_opportunity_score",
                 "get_opportunities",
