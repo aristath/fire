@@ -36,6 +36,12 @@ const TICK: Duration = Duration::from_secs(60);
 /// 252-day drawdown window with margin.
 const HISTORY_DAYS: i64 = 365;
 
+/// The market the dip term is measured against: Vanguard's whole-world equity
+/// ETF, routed over SMART (US history permissions cover it; the European
+/// venues this account cannot read).
+const BENCHMARK_SYMBOL: &str = "VT";
+const BENCHMARK_EXCHANGE: &str = "SMART";
+
 pub const INTERVAL_MINUTES: &str = "history_interval_minutes";
 const DEFAULT_INTERVAL_MINUTES: i64 = 360;
 
@@ -47,7 +53,7 @@ fn interval_secs(conn: &Connection) -> i64 {
     minutes * 60
 }
 
-/// The `price_history` and `contrarian_signals` schemas.
+/// The `price_history`, `benchmark_history`, and `contrarian_signals` schemas.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -60,6 +66,10 @@ CREATE TABLE IF NOT EXISTS price_history (
     close  REAL    NOT NULL,
     volume REAL,
     PRIMARY KEY (conid, day)
+);
+CREATE TABLE IF NOT EXISTS benchmark_history (
+    day   INTEGER PRIMARY KEY,
+    close REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS contrarian_signals (
     conid       INTEGER PRIMARY KEY,
@@ -94,6 +104,21 @@ pub fn upsert_bars(conn: &Connection, conid: i32, bars: &[Bar]) -> rusqlite::Res
                 open=excluded.open, high=excluded.high, low=excluded.low,
                 close=excluded.close, volume=excluded.volume",
             params![conid, day_of(b), b.open, b.high, b.low, b.close, b.volume],
+        )?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Upsert the benchmark's daily closes — the market's own series, kept for
+/// audit and charts, keyed by day alone (there is exactly one benchmark).
+pub fn upsert_benchmark(conn: &Connection, bars: &[Bar]) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for b in bars {
+        conn.execute(
+            "INSERT INTO benchmark_history (day, close) VALUES (?1, ?2)
+             ON CONFLICT(day) DO UPDATE SET close = excluded.close",
+            params![day_of(b), b.close],
         )?;
         n += 1;
     }
@@ -215,6 +240,39 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 // restart, no state shared with other jobs.
                 let broker = IbkrBroker::connect(&addr, CLIENT_ID).await?;
                 let members = universe(&conn)?;
+
+                // The market benchmark: the dip term measures each name's
+                // drawdown against the market's own. VT is the whole-world
+                // equity ETF, fetched over SMART like any US listing; its
+                // closes are USD, so the comparison is approximate for
+                // non-USD names — good enough to tell a systemic fall from a
+                // name's own repricing. A failed fetch degrades to Sentinel's
+                // benchmark-free behavior, never blocks the run.
+                let benchmark_request = HistoryRequest {
+                    security: Security {
+                        symbol: BENCHMARK_SYMBOL.to_string(),
+                        exchange: BENCHMARK_EXCHANGE.to_string(),
+                    },
+                    bar_size: BarSize::Day,
+                    span: HistorySpan::Back(time::Duration::days(HISTORY_DAYS)),
+                    series: PriceSeries::Trades,
+                    regular_hours_only: true,
+                };
+                let benchmark_dd252 = match broker.history(&benchmark_request).await {
+                    Ok(mut bars) => {
+                        bars.sort_by_key(|b| b.time);
+                        upsert_benchmark(&conn, &bars)?;
+                        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+                        let dd = crate::contrarian::dd252_from_closes(&closes);
+                        println!("history_sync: benchmark {BENCHMARK_SYMBOL} dd252 {dd:.4}");
+                        Some(dd)
+                    }
+                    Err(e) => {
+                        eprintln!("history_sync: benchmark {BENCHMARK_SYMBOL}: {e}");
+                        None
+                    }
+                };
+
                 let mut done = 0;
                 let mut skipped = 0;
                 for m in &members {
@@ -229,7 +287,9 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                         Ok(mut bars) => {
                             bars.sort_by_key(|b| b.time);
                             let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
-                            let signal = compute_contrarian_signal(&closes);
+                            let volumes: Vec<Option<f64>> = bars.iter().map(|b| b.volume).collect();
+                            let signal =
+                                compute_contrarian_signal(&closes, &volumes, benchmark_dd252);
                             upsert_bars(&conn, m.conid, &bars)?;
                             store_signal(&conn, m.conid, &signal, now)?;
                             done += 1;
