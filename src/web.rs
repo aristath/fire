@@ -36,6 +36,7 @@ use tokio::net::TcpListener;
 
 use crate::broker::{Broker, IbkrBroker, SearchHit, TradingMode};
 use crate::convictions;
+use crate::timings;
 use crate::fire::{self, FireInputs, FirePlan};
 use crate::fx;
 use crate::fx::to_eur;
@@ -117,6 +118,16 @@ struct UiRow {
     conviction_as_of: Option<i64>,
     /// The conviction's prose why; null with the score.
     conviction_reasoning: Option<String>,
+    /// The current timing judgment's score, 0..1 (0.5 neutral, bidirectional:
+    /// low scores are an active sell judgment of the moment); null when fire
+    /// has not judged the moment yet.
+    timing_score: Option<f64>,
+    /// The score's band label — strong sell / sell / hold / buy / strong buy.
+    timing_band: Option<&'static str>,
+    /// When the timing judgment was learned (unix seconds); null with the score.
+    timing_as_of: Option<i64>,
+    /// The judgment's prose why; null with the score.
+    timing_reasoning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -350,6 +361,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         stored,
         opportunity_rows,
         conviction_rows,
+        timing_rows,
         positions,
         account,
         interval,
@@ -372,6 +384,10 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 eprintln!("web: could not load convictions table: {e}");
                 Vec::new()
             });
+            let timing_rows = timings::load_timings(&conn).unwrap_or_else(|e| {
+                eprintln!("web: could not load timings table: {e}");
+                Vec::new()
+            });
             let positions = sync::load_positions(&conn).unwrap_or_else(|e| {
                 eprintln!("web: could not load positions table: {e}");
                 Vec::new()
@@ -388,6 +404,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                     stored,
                     opportunity_rows,
                     conviction_rows,
+                    timing_rows,
                     positions,
                     account,
                     interval,
@@ -401,6 +418,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                         stored,
                         opportunity_rows,
                         conviction_rows,
+                        timing_rows,
                         positions,
                         account,
                         interval,
@@ -414,6 +432,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
             (
                 Vec::new(),
                 HashMap::new(),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -454,6 +473,8 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         opportunity_rows.iter().map(|o| (o.conid, o)).collect();
     let convictions_by_conid: HashMap<i32, &convictions::StoredConviction> =
         conviction_rows.iter().map(|c| (c.conid, c)).collect();
+    let timings_by_conid: HashMap<i32, &timings::StoredTiming> =
+        timing_rows.iter().map(|t| (t.conid, t)).collect();
     // The per-security trade switches, read with their own read-only handle so
     // the big tuple above stays untouched.
     let (switches_by_conid, venue_by_conid) = match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
@@ -502,6 +523,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
             );
             let opp = opportunities_by_conid.get(&d.conid).copied();
             let conv = convictions_by_conid.get(&d.conid).copied();
+            let tim = timings_by_conid.get(&d.conid).copied();
             UiRow {
                 conid: d.conid,
                 symbol: d.symbol,
@@ -521,6 +543,10 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 conviction_score: conv.map(|c| c.score),
                 conviction_as_of: conv.map(|c| c.updated_at),
                 conviction_reasoning: conv.map(|c| c.rationale.clone()),
+                timing_score: tim.map(|t| t.score),
+                timing_band: tim.map(|t| timings::band_of(t.score)),
+                timing_as_of: tim.map(|t| t.as_of),
+                timing_reasoning: tim.map(|t| t.reasoning.clone()),
                 step,
                 allow_buy: switches_by_conid.get(&d.conid).map(|s| s.allow_buy).unwrap_or(true),
                 allow_sell: switches_by_conid.get(&d.conid).map(|s| s.allow_sell).unwrap_or(true),

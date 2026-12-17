@@ -20,9 +20,12 @@ use serde_json::{json, Value};
 
 use crate::broker::Broker;
 use crate::convictions;
+use crate::history;
 use crate::opportunities;
 use crate::prices;
 use crate::securities;
+use crate::sync;
+use crate::timings;
 
 /// The name pi registers the server under; tools arrive as `mcp__fire__<tool>`.
 pub const SERVER_NAME: &str = "fire";
@@ -129,6 +132,34 @@ fn tools() -> Value {
             "name": "get_convictions",
             "description": "Every stored 10-year conviction: conid, score, rationale, and the moment each was learned.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "save_timing",
+            "description": "Store the timing judgment for a security fire knows: is NOW a favorable moment to deploy cash into it, to hold, or to reduce? The score is 0..1 on a five-band scale — 0.00-0.19 strong sell, 0.20-0.39 sell, 0.40-0.60 hold (neutral, no edge), 0.61-0.80 buy, 0.81-1.00 strong buy. Unlike the opportunity score this is bidirectional: a low score is an active sell judgment of the moment. It is the most perishable judgment fire keeps. Refused (with a reason) for unknown conids, scores outside 0..=1, or empty reasoning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conid": { "type": "integer", "description": "fire's stable contract id for the security" },
+                    "score": { "type": "number", "description": "the timing score, 0..1" },
+                    "reasoning": { "type": "string", "description": "one or two sentences of prose: why this moment, now" }
+                },
+                "required": ["conid", "score", "reasoning"]
+            }
+        },
+        {
+            "name": "get_timings",
+            "description": "Every stored timing judgment: conid, score, reasoning, and the moment each was learned.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "get_signals",
+            "description": "Every deterministic contrarian signal: conid, score, the full metric bundle behind it (drawdown, RSI, momentum, volatility, volume surge, turn and freefall flags), and the moment it was computed. The bundle is the audit trail for the score.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "get_positions",
+            "description": "Every held position as last synced from the broker: conid, quantity, average cost, market price and value in the listing currency, unrealized and realized P&L, and the sync moment. A read of the stored broker picture, not a live broker call.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }
     ])
 }
@@ -194,6 +225,10 @@ pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
         "get_opportunities" => get_opportunities(db_path),
         "save_conviction" => save_conviction(args, db_path),
         "get_convictions" => get_convictions(db_path),
+        "save_timing" => save_timing(args, db_path),
+        "get_timings" => get_timings(db_path),
+        "get_signals" => get_signals(db_path),
+        "get_positions" => get_positions(db_path),
         "call_pipeline" => call_pipeline(args),
         other => (format!("unknown tool: {other}"), true),
     }
@@ -380,6 +415,84 @@ fn save_opportunity_score(args: &Value, db_path: &Path) -> (String, bool) {
     }
 }
 
+/// Every stored timing judgment, as the pipeline and the UI read them.
+fn get_timings(db_path: &Path) -> (String, bool) {
+    match open(db_path) {
+        Ok(conn) => match timings::load_timings(&conn) {
+            Ok(rows) => (serde_json::to_string(&rows).unwrap_or_default(), false),
+            Err(e) => (format!("could not read timings: {e}"), true),
+        },
+        Err(e) => (e, true),
+    }
+}
+
+/// Store one timing judgment; the same validation the pipeline's write door
+/// enforces, surfaced to the calling agent as a refusal it can act on.
+fn save_timing(args: &Value, db_path: &Path) -> (String, bool) {
+    let conid = match args.get("conid").and_then(Value::as_i64) {
+        Some(c) => c as i32,
+        None => return ("save_timing needs an integer conid".into(), true),
+    };
+    let score = match args.get("score").and_then(Value::as_f64) {
+        Some(s) => s,
+        None => return ("save_timing needs a numeric score".into(), true),
+    };
+    let reasoning = match args.get("reasoning").and_then(Value::as_str) {
+        Some(r) => r,
+        None => return ("save_timing needs a reasoning string".into(), true),
+    };
+    let mut conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
+    match timings::store_timing(&mut conn, conid, score, reasoning) {
+        Ok(ts) => (
+            format!(
+                "stored timing score {score} ({}) for conid {conid} at {ts}",
+                timings::band_of(score)
+            ),
+            false,
+        ),
+        Err(e) => (e.to_string(), true),
+    }
+}
+
+/// The deterministic contrarian signals with their full bundles — the audit
+/// trail behind each score, in the shape the timing sessions read.
+fn get_signals(db_path: &Path) -> (String, bool) {
+    match open(db_path) {
+        Ok(conn) => match history::load_all_signals(&conn) {
+            Ok(rows) => {
+                let out: Vec<Value> = rows
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "conid": s.conid,
+                            "score": s.score,
+                            "bundle": s.bundle,
+                            "computed_at": s.computed_at,
+                        })
+                    })
+                    .collect();
+                (serde_json::to_string(&out).unwrap_or_default(), false)
+            }
+            Err(e) => (format!("could not read signals: {e}"), true),
+        },
+        Err(e) => (e, true),
+    }
+}
+
+/// The stored broker picture of what fire holds.
+fn get_positions(db_path: &Path) -> (String, bool) {
+    match open(db_path) {
+        Ok(conn) => match sync::load_positions(&conn) {
+            Ok(rows) => (serde_json::to_string(&rows).unwrap_or_default(), false),
+            Err(e) => (format!("could not read positions: {e}"), true),
+        },
+        Err(e) => (e, true),
+    }
+}
+
 /// Spawn a pipeline script detached, with `args` as JSON on its stdin, and
 /// answer immediately with where its log lives. On-demand means on-demand:
 /// a run can take hours (agent sessions), and no caller should wait for it.
@@ -456,6 +569,7 @@ fn open(db_path: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("could not prepare opportunities table: {e}"))?;
     convictions::ensure_schema(&conn)
         .map_err(|e| format!("could not prepare convictions table: {e}"))?;
+    timings::ensure_schema(&conn).map_err(|e| format!("could not prepare timings table: {e}"))?;
     securities::ensure(&conn).map_err(|e| format!("could not prepare securities table: {e}"))?;
     Ok(conn)
 }
@@ -585,7 +699,11 @@ mod tests {
                 "save_opportunity_score",
                 "get_opportunities",
                 "save_conviction",
-                "get_convictions"
+                "get_convictions",
+                "save_timing",
+                "get_timings",
+                "get_signals",
+                "get_positions"
             ]
         );
     }
@@ -755,6 +873,63 @@ mod tests {
             serde_json::from_str(&call("get_convictions", &json!({}), &path).0).unwrap();
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["score"], json!(0.75));
+    }
+
+    #[test]
+    fn save_timing_tool_round_trips_and_refuses() {
+        let (_db, path) = fictional_db("save_timing");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::upsert(
+            &mut conn,
+            &[crate::broker::SecurityDetails {
+                conid: 424242,
+                symbol: "FAKE".into(),
+                isin: "TESTNOTREAL".into(),
+                cusip: None,
+                long_name: "Fictional Holdings".into(),
+                security_type: "STK".into(),
+                industry: "Test".into(),
+                category: "Test".into(),
+                subcategory: "Test".into(),
+                stock_type: "Common".into(),
+                exchange: "TEST".into(),
+                currency: "EUR".into(),
+                time_zone_id: "Europe/Test".into(),
+                size_increment: None,
+                suggested_size_increment: None,
+            }],
+        )
+        .unwrap();
+
+        let ok = call(
+            "save_timing",
+            &json!({"conid": 424242, "score": 0.65, "reasoning": "the washout passed and the turn confirmed"}),
+            &path,
+        );
+        assert!(!ok.1, "{}", ok.0);
+        assert!(ok.0.contains("buy"), "the band rides along: {}", ok.0);
+
+        let hot = call(
+            "save_timing",
+            &json!({"conid": 424242, "score": 1.4, "reasoning": "why"}),
+            &path,
+        );
+        assert!(hot.1);
+        assert!(hot.0.contains("not a score"), "{}", hot.0);
+
+        let empty = call(
+            "save_timing",
+            &json!({"conid": 424242, "score": 0.5, "reasoning": "  "}),
+            &path,
+        );
+        assert!(empty.1);
+
+        let rows: Value =
+            serde_json::from_str(&call("get_timings", &json!({}), &path).0).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["score"], json!(0.65));
+        assert_eq!(rows[0]["reasoning"], json!("the washout passed and the turn confirmed"));
     }
 
     #[test]

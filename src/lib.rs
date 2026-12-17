@@ -67,5 +67,6 @@ pub mod scheduler;
 pub mod securities;
 pub mod settings;
 pub mod sync;
+pub mod timings;
 pub mod watchlist;
 pub mod web;

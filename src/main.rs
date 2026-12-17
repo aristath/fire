@@ -127,6 +127,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("FIRE_AGENT".to_string(), agent_binary.clone()),
         ],
     ))?;
+    // The timing pipeline judges the moment for every stale security once a
+    // day (the script's own freshness window); the interval is how often fire
+    // looks. It is the most perishable judgment fire keeps.
+    sched.register(pipelines::script_job(
+        "timing_pipeline",
+        Duration::from_secs(6 * 3600),
+        python.clone(),
+        pipelines_dir.join("timing.py"),
+        vec![
+            ("FIRE_DB".to_string(), db_path.clone()),
+            ("FIRE_WORK".to_string(), work_root.clone()),
+            (
+                "FIRE_MCP".to_string(),
+                fire_mcp.to_string_lossy().into_owned(),
+            ),
+            ("FIRE_AGENT".to_string(), agent_binary.clone()),
+        ],
+    ))?;
     // The broker picture, copied into the database on a configurable
     // heartbeat. Every read path in the app reads the database, never the
     // broker, so the app keeps working when IBKR is down or busy.

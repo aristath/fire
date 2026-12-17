@@ -15,6 +15,14 @@
 //!   store a 10-year conviction; prints the refusal reason and exits
 //!   non-zero when the write did not land.
 //! - `fire-mcp get-convictions`     print the stored convictions as JSON.
+//! - `fire-mcp save-timing '<json>'`
+//!   store a timing judgment; prints the refusal reason and exits non-zero
+//!   when the write did not land.
+//! - `fire-mcp get-timings`         print the stored timing judgments as JSON.
+//! - `fire-mcp get-signals`         print the deterministic contrarian signals
+//!   with their full bundles as JSON.
+//! - `fire-mcp get-positions`       print the stored broker picture of the
+//!   holdings as JSON.
 //! - `fire-mcp call-pipeline <id> [args-json]`
 //!   start a pipeline run detached; prints its log.
 //! - `fire-mcp live-prices`         print the securities the broker can price
@@ -83,6 +91,10 @@ fn main() {
         "get-opportunities" => read_arm("get_opportunities"),
         "save-conviction" => write_arm(args.next(), "save_conviction", "save-conviction"),
         "get-convictions" => read_arm("get_convictions"),
+        "save-timing" => write_arm(args.next(), "save_timing", "save-timing"),
+        "get-timings" => read_arm("get_timings"),
+        "get-signals" => read_arm("get_signals"),
+        "get-positions" => read_arm("get_positions"),
         "live-prices" => match fire::mcp::live_prices(std::path::Path::new(&db_path())) {
             Ok(rows) => {
                 println!("{}", serde_json::to_string(&rows).unwrap_or_default());
@@ -106,7 +118,7 @@ fn main() {
             std::process::exit(if is_error { 1 } else { 0 });
         }
         other => {
-            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | set-switches | set-venue | save-opportunity | get-opportunities | save-conviction | get-convictions | call-pipeline | live-prices");
+            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | set-switches | set-venue | save-opportunity | get-opportunities | save-conviction | get-convictions | save-timing | get-timings | get-signals | get-positions | call-pipeline | live-prices");
             std::process::exit(2);
         }
     }
