@@ -46,7 +46,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
     let addr = env::var("IB_GATEWAY_ADDR").unwrap_or_else(|_| "127.0.0.1:4001".to_string());
-    let db_path = env::var("FIRE_DB").unwrap_or_else(|_| "../fire.sqlite".to_string());
+    // The database path is absolutised at startup, once. A relative path
+    // leaks: the scheduler hands it to pipeline scripts, the scripts hand
+    // it to agent sessions, and a session resolving "../fire.sqlite" from
+    // its own working directory creates an orphan database there instead
+    // of writing to the real one. One absolute path, everywhere.
+    let db_raw = env::var("FIRE_DB").unwrap_or_else(|_| "../fire.sqlite".to_string());
+    let db_path = {
+        let p = PathBuf::from(&db_raw);
+        if p.is_absolute() {
+            db_raw
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(p).to_string_lossy().into_owned())
+                .unwrap_or(db_raw)
+        }
+    };
     let web_addr = env::var("WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:8090".to_string());
     let work_root = env::var("FIRE_WORK").unwrap_or_else(|_| {
         format!(
