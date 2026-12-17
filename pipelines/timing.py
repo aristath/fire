@@ -49,6 +49,9 @@ SESSION_TIMEOUT_SECS = 3600
 
 WORK_ROOT = Path(os.environ.get("FIRE_WORK", str(Path.home() / "fire-work")))
 AGENT = os.environ.get("FIRE_AGENT", "pi")
+# The fire-mcp binary reads go through: same env knob as the prompt's write
+# path, so a scheduled run and a manual run agree on which binary they use.
+MCP = os.environ.get("FIRE_MCP", "fire-mcp")
 # The tool surface a judging session may declare: fire's tools plus the two
 # built-ins it needs to look things up. Everything else pi knows about (other
 # MCP servers included) stays connected but undeclared, so a judging session
