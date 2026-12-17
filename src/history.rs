@@ -32,9 +32,11 @@ const CLIENT_ID: i32 = 133;
 
 /// The job wakes every minute and syncs when the configured interval passed.
 const TICK: Duration = Duration::from_secs(60);
-/// How far back each history pull reaches: a year of daily bars covers the
-/// 252-day drawdown window with margin.
-const HISTORY_DAYS: i64 = 365;
+/// How far back each history pull reaches: as much as the vendor will serve,
+/// capped at ten years. Every computation reads trailing windows out of the
+/// stored series, so more history never changes a signal — it makes the raw
+/// material complete for anything that wants the long view.
+const HISTORY_DAYS: i64 = 3_650;
 
 pub const INTERVAL_MINUTES: &str = "history_interval_minutes";
 const DEFAULT_INTERVAL_MINUTES: i64 = 360;

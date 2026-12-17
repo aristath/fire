@@ -308,7 +308,11 @@ fn ib_bar_size(size: BarSize) -> IbBarSize {
 fn ib_history_duration(span: time::Duration) -> IbHistoryDuration {
     const DAY: i64 = 86_400;
     let secs = span.whole_seconds().clamp(1, i64::from(i32::MAX));
-    if secs <= DAY {
+    // Vendor fact (error 321, verified live): durations longer than 365 days
+    // must be requested in years, not days.
+    if secs > 365 * DAY {
+        IbHistoryDuration::years(((secs + 365 * DAY - 1) / (365 * DAY)) as i32)
+    } else if secs <= DAY {
         IbHistoryDuration::seconds(secs as i32)
     } else if secs % DAY == 0 {
         IbHistoryDuration::days((secs / DAY) as i32)
