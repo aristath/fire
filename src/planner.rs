@@ -1037,6 +1037,9 @@ fn cash_constrain(
     if buys.is_empty() {
         return (sells, Vec::new());
     }
+    // Sentinel keeps the caller's sells apart: funding rotations exist only to
+    // support selected demand, so they are dropped again if no buy survives.
+    let base_sells = sells.clone();
 
     let net_sell_proceeds = |sells: &[PlanSell]| -> f64 {
         sells.iter().map(|s| s.value_eur - fee_of(s.value_eur, p)).sum()
@@ -1158,6 +1161,11 @@ fn cash_constrain(
             fallback,
         });
         remaining -= cost;
+    }
+    // Sentinel's `if not final_buys: return base_sells` — a funding rotation
+    // with no buy to fund is not a trade.
+    if out.is_empty() {
+        return (base_sells, out);
     }
     (sells, out)
 }
@@ -2134,5 +2142,67 @@ mod waterfall_scaling_tests {
         // and the whole cost fits the budget
         let cost = b.amount_eur + 2.0 + b.amount_eur * 0.002;
         assert!(cost <= 460.45 + 1e-9, "cost {cost} exceeds budget");
+    }
+
+    /// Sentinel's `if not final_buys: return base_sells`: when the waterfall
+    /// cannot fund any buy (here the scaled buy lands under the min trade),
+    /// the funding sells that were raised for it are dropped again — a
+    /// rotation with no buy to fund is not a trade.
+    #[test]
+    fn funding_sells_are_dropped_when_no_buy_survives() {
+        let mut sa = crate::contrarian::neutral_signal();
+        sa.dip_score = 0.5;
+        // buy: gap 9000 (weight 0.9 of 10000), price 100 -> 90 whole shares
+        let mut buy = entry(1, 0.0, 0.9, Some(0.2));
+        buy.contrarian = Some(0.8); // blended 0.5 -> core, timing-eligible
+        buy.signal = Some(sa);
+        // holding: overweight (8000 vs target 1000), low conviction ->
+        // would be the funding source
+        let hold = entry(2, 8_000.0, 0.1, Some(0.1));
+        let mut plan = input(vec![buy, hold], 1_000.0);
+        // after the 7000 funding sell the scaled buy would be ~7900 EUR,
+        // under this min trade -> no buy survives
+        plan.params.min_trade_eur = 8_500.0;
+        let out = plan_cycle(&plan);
+        assert!(out.buys.is_empty(), "{out:?}");
+        assert!(
+            !out.sells.iter().any(|s| s.reason == SellReason::FundingRotation),
+            "funding sell must be dropped when no buy survives: {out:?}"
+        );
+    }
+
+    /// Overweight for funding rotation is measured against the *projected*
+    /// planning total (today + 12 months of deposits), not today's portfolio.
+    /// Sentinel: overweight_value = eur_value - target_alloc * planning_value.
+    #[test]
+    fn funding_overweight_is_measured_against_the_planning_projection() {
+        let mut sa = crate::contrarian::neutral_signal();
+        sa.dip_score = 0.5;
+        let mk = |projected: f64| {
+            let mut buy = entry(1, 0.0, 0.5, Some(0.2));
+            buy.contrarian = Some(0.8);
+            buy.signal = Some(sa.clone());
+            // holding: 9000 vs weight 0.5 — overweight by 4000 against today's
+            // 10000 portfolio, but *under* the 10000 target once the 10000 of
+            // projected deposits are included (planning total 20000)
+            let hold = entry(2, 9_000.0, 0.5, Some(0.1));
+            let mut plan = input(vec![buy, hold], 1_000.0);
+            plan.projected_deposits_eur = projected;
+            plan.params.min_trade_eur = 0.0;
+            plan
+        };
+        // against the projection: not overweight -> no funding sell
+        let out = plan_cycle(&mk(10_000.0));
+        assert!(out.buys.iter().any(|b| b.conid == 1), "{out:?}");
+        assert!(
+            !out.sells.iter().any(|s| s.reason == SellReason::FundingRotation),
+            "overweight must be measured vs the planning total: {out:?}"
+        );
+        // control: with no projection the same holding is overweight -> sell
+        let out = plan_cycle(&mk(0.0));
+        assert!(
+            out.sells.iter().any(|s| s.conid == 2 && s.reason == SellReason::FundingRotation),
+            "{out:?}"
+        );
     }
 }
