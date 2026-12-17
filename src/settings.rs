@@ -68,6 +68,18 @@ pub fn set_trading_mode(
 }
 
 /// One setting's value, or None when unset.
+/// The checked read: a failed query is an error, not an unset key. Callers
+/// that must not mistake a busy lock for "never stored" use this.
+pub fn get_checked(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    ensure_schema(conn)?;
+    let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+    let mut rows = stmt.query_map(rusqlite::params![key], |row| row.get::<_, String>(0))?;
+    match rows.next() {
+        Some(v) => Ok(Some(v?)),
+        None => Ok(None),
+    }
+}
+
 pub fn get(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row(
         "SELECT value FROM settings WHERE key = ?1",
@@ -78,7 +90,7 @@ pub fn get(conn: &Connection, key: &str) -> Option<String> {
 }
 
 /// Store one setting, replacing any prior value.
-pub fn set(conn: &mut Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+pub fn set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     ensure_schema(conn)?;
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -96,11 +108,11 @@ mod tests {
     fn set_then_get_round_trips_and_replaces() {
         let path = std::env::temp_dir().join("fire-settings-round-trip.sqlite");
         let _ = std::fs::remove_file(&path);
-        let mut conn = Connection::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
         assert!(get(&conn, MONTHLY_DEPOSIT_EUR).is_none());
-        set(&mut conn, MONTHLY_DEPOSIT_EUR, "500").unwrap();
+        set(&conn, MONTHLY_DEPOSIT_EUR, "500").unwrap();
         assert_eq!(get(&conn, MONTHLY_DEPOSIT_EUR).as_deref(), Some("500"));
-        set(&mut conn, MONTHLY_DEPOSIT_EUR, "750").unwrap();
+        set(&conn, MONTHLY_DEPOSIT_EUR, "750").unwrap();
         assert_eq!(get(&conn, MONTHLY_DEPOSIT_EUR).as_deref(), Some("750"));
         std::fs::remove_file(path).ok();
     }
@@ -120,7 +132,7 @@ mod tests {
         set_trading_mode(&mut conn, TradingMode::Research).unwrap();
         assert_eq!(get_trading_mode(&conn), TradingMode::Research);
         // garbage in the table still reads as research
-        set(&mut conn, TRADING_MODE, "banana").unwrap();
+        set(&conn, TRADING_MODE, "banana").unwrap();
         assert_eq!(get_trading_mode(&conn), TradingMode::Research);
     }
 }
