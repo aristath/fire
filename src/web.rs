@@ -1202,10 +1202,25 @@ struct NextTrade {
 /// The planner's current plan plus the trades ledger: what the incoming
 /// money would buy, what the exit lifecycle wants to sell, what fire has
 /// actually traded — and exactly what the executor would do next.
+/// One planned sell, as the UI shows it: units plus the EUR value and the
+/// share of the current holding the sale represents.
+#[derive(Serialize)]
+struct SellRow {
+    conid: i32,
+    symbol: String,
+    quantity: f64,
+    reason: planner::SellReason,
+    updated_at: i64,
+    /// The sale's value in the display currency, when a price is known.
+    amount_eur: Option<f64>,
+    /// quantity / current holding, 0..1, when the position is known.
+    pct_of_position: Option<f64>,
+}
+
 #[derive(Serialize)]
 struct PlanResponse {
     buys: Vec<planner::StoredPlanBuy>,
-    sells: Vec<planner::StoredPlanSell>,
+    sells: Vec<SellRow>,
     trades: Vec<crate::executor::StoredTrade>,
     /// Cash on hand, in the display currency.
     cash_eur: Option<f64>,
@@ -1223,9 +1238,42 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
     match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(conn) => {
             let buys = planner::load_plan(&conn).unwrap_or_default();
-            let sells = planner::load_sells(&conn).unwrap_or_default();
+            let raw_sells = planner::load_sells(&conn).unwrap_or_default();
             let trades = crate::executor::load_trades(&conn, 50).unwrap_or_default();
             let rates = fx::load_rates(&conn).unwrap_or_default();
+            let positions = sync::load_positions(&conn).unwrap_or_default();
+            let stored_prices = prices::load_prices(&conn).unwrap_or_default();
+            // Each sell's EUR value and its share of the holding, so the UI can
+            // badge it as "SELL €125 NVD (11%)".
+            let sells: Vec<SellRow> = raw_sells
+                .iter()
+                .map(|s| {
+                    let pos = positions.iter().find(|p| p.conid == s.conid);
+                    let (price, currency) = match pos {
+                        Some(p) => (Some(p.market_price), p.currency.clone()),
+                        None => stored_prices
+                            .iter()
+                            .find(|p| p.conid == s.conid)
+                            .map(|p| (Some(p.price), p.currency.clone()))
+                            .unwrap_or((None, DISPLAY_CURRENCY.to_string())),
+                    };
+                    let amount_eur = price
+                        .filter(|p| *p > 0.0)
+                        .and_then(|p| to_eur(p * s.quantity, &currency, &rates));
+                    let pct_of_position = pos
+                        .filter(|p| p.quantity > 0.0)
+                        .map(|p| (s.quantity / p.quantity).clamp(0.0, 1.0));
+                    SellRow {
+                        conid: s.conid,
+                        symbol: s.symbol.clone(),
+                        quantity: s.quantity,
+                        reason: s.reason,
+                        updated_at: s.updated_at,
+                        amount_eur,
+                        pct_of_position,
+                    }
+                })
+                .collect();
             let cash = sync::load_account(&conn).unwrap_or_default().and_then(|a| {
                 to_eur(a.cash, &a.currency, &rates)
             });
@@ -1238,7 +1286,7 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
                 .unwrap_or(crate::fire::DEFAULT_MONTHLY_DEPOSIT_EUR)
                 * planner::HORIZON_MONTHS;
             let plan_total_eur = buys.iter().map(|b| b.amount_eur).sum();
-            let next_trade = crate::executor::pick_trade(&sells, &buys).map(|t| {
+            let next_trade = crate::executor::pick_trade(&raw_sells, &buys).map(|t| {
                 let symbol = securities::load_all(&conn)
                     .unwrap_or_default()
                     .into_iter()

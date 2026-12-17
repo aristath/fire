@@ -287,9 +287,6 @@
     </div>
     <div class="card fire">
       <div class="fire-grid">
-        <span x-text="planLabel()"></span>
-        <span class="sep">·</span>
-        <span x-text="nextTradeLabel()"></span>
         <label>Replan every<input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"></label>
         <label>Unit<select x-model="plannerInterval.unit">
           <option value="seconds">seconds</option>
@@ -304,7 +301,9 @@
           <span class="badge" :class="[t.side === 'buy' ? 'buy' : 'sell', { next: i === 0 }]"
                 :title="(t.side === 'buy' ? 'BUY ' + money(t.amount_eur) : 'SELL ' + fmt(t.quantity, 4) + ' units') + ' — ' + t.reason + (i === 0 ? ' — next trade' : '')">
             <span x-text="t.side.toUpperCase()"></span>
-            <span class="what" x-text="t.side === 'buy' ? money(t.amount_eur) + ' ' + t.symbol : fmt(t.quantity, 4) + ' ' + t.symbol"></span>
+            <span class="what" x-text="t.side === 'buy'
+              ? money(t.amount_eur) + ' ' + t.symbol
+              : (t.amount_eur != null ? money(t.amount_eur) : fmt(t.quantity, 4) + ' units') + ' ' + t.symbol + (t.pct != null ? ' (' + Math.round(t.pct * 100) + '%)' : '')"></span>
           </span>
         </template>
       </div>
@@ -613,36 +612,19 @@
             return cmp * dir;
           });
         },
-        planLabel() {
-          // The plan is a 12-month projection: it includes future deposits,
-          // so the total is NOT money on hand. What is deployable now is
-          // budgetNow; what the executor does next is nextTrade.
-          const total = this.plan.reduce((sum, b) => sum + b.amount_eur, 0);
-          const buys = this.plan.length
-            ? `deploy ${this.money(total)} across ${this.plan.length} names (incl. ${this.money(this.projectedDeposits)} future deposits)`
-            : "no buys this cycle";
-          const sells = this.sells.length ? `, ${this.sells.length} sells pending` : "";
-          return `Plan: ${buys}${sells} · budget now ${this.money(this.budgetNow)}`;
-        },
         // The planned trades as one execution-ordered sequence: sells rank
         // ahead of buys (the executor takes them first), each side in rank
         // order — exactly what would go over the wire if mode were live.
         executionSequence() {
           const sells = this.sells.map((sl) => ({
             conid: sl.conid, side: "sell", symbol: sl.symbol,
-            quantity: sl.quantity, amount_eur: null, reason: sl.reason,
+            quantity: sl.quantity, amount_eur: sl.amount_eur, pct: sl.pct_of_position, reason: sl.reason,
           }));
           const buys = this.plan.map((b) => ({
             conid: b.conid, side: "buy", symbol: b.symbol,
             quantity: b.quantity, amount_eur: b.amount_eur, reason: b.reason,
           }));
           return sells.concat(buys);
-        },
-        nextTradeLabel() {
-          const t = this.nextTrade;
-          if (!t) return "Next trade: none planned";
-          const size = t.quantity != null ? `${this.fmt(t.quantity, 4)} units` : this.money(t.amount_eur);
-          return `Next trade (one per window, market): ${t.side.toUpperCase()} ${size} ${t.symbol} — ${t.reason}`;
         },
         syncedLabel() {
           if (!this.syncedAt) return "no broker picture yet";
