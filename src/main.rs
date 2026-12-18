@@ -85,6 +85,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             outcome.imported
         );
     }
+    // The planner's blend knobs went away with the blend itself: any stored
+    // rows are dead keys and are removed so the table holds only live settings.
+    fire::planner::prune_removed_settings(&conn)
+        .map_err(|e| format!("could not prune removed settings: {e}"))?;
     // The gateway container's env file is regenerated from the database on
     // every start, so file and database can never disagree. Failure here is
     // fatal on purpose: fire ships inside the repository, and a boot from

@@ -126,13 +126,6 @@ pub const FALLBACK_DAYS: &str = "planner_fallback_days";
 /// clears. Sentinel's FALLBACK_WAIT_STARTED_KEY.
 pub const STUCK_SINCE: &str = "planner_stuck_since";
 
-/// The share of the timing score that comes from the deterministic contrarian
-/// signal (the rest comes from the agent-judged opportunity). 0.5 is an equal
-/// mix; 0 is opportunity only; 1 is contrarian only. Sentinel's priority blend
-/// used a contrarian weight of 25%.
-pub const TIMING_CONTRARIAN_WEIGHT: &str = "planner_timing_contrarian_weight";
-pub const DEFAULT_TIMING_CONTRARIAN_WEIGHT: f64 = 0.5;
-
 /// Days without progress after entry at which a holding is sold anyway
 /// (Sentinel's time-stop rotation). Default 90.
 pub const TIME_STOP_DAYS: &str = "planner_time_stop_days";
@@ -185,10 +178,6 @@ pub const FUNDING_CONVICTION_BIAS: &str = "planner_funding_conviction_bias";
 pub const DEFAULT_FUNDING_CONVICTION_BIAS: f64 = 1.0;
 pub const BALANCE_BUFFER_EUR: &str = "planner_balance_buffer_eur";
 pub const DEFAULT_BALANCE_BUFFER_EUR: f64 = 10.0;
-/// The contrarian weight in the priority blend, percent (Sentinel's
-/// calculate_priority default 25%).
-pub const PRIORITY_CONTRARIAN_WEIGHT_PCT: &str = "planner_priority_contrarian_weight_pct";
-pub const DEFAULT_PRIORITY_CONTRARIAN_WEIGHT_PCT: f64 = 25.0;
 /// The coarse-lot conviction bar above which stacking is allowed (0.8).
 pub const COARSE_STACK_SCORE: f64 = 0.8;
 
@@ -221,9 +210,7 @@ pub struct PlanParams {
     pub max_funding_turnover_pct: f64,
     pub funding_conviction_bias: f64,
     pub balance_buffer_eur: f64,
-    pub timing_contrarian_weight: f64,
     pub time_stop_days: i64,
-    pub priority_contrarian_weight_pct: f64,
 }
 
 impl Default for PlanParams {
@@ -254,31 +241,30 @@ impl Default for PlanParams {
             max_funding_turnover_pct: DEFAULT_MAX_FUNDING_TURNOVER_PCT,
             funding_conviction_bias: DEFAULT_FUNDING_CONVICTION_BIAS,
             balance_buffer_eur: DEFAULT_BALANCE_BUFFER_EUR,
-            timing_contrarian_weight: DEFAULT_TIMING_CONTRARIAN_WEIGHT,
             time_stop_days: DEFAULT_TIME_STOP_DAYS,
-            priority_contrarian_weight_pct: DEFAULT_PRIORITY_CONTRARIAN_WEIGHT_PCT,
         }
     }
 }
 
-/// The timing score that orders buys: the opportunity and contrarian scores
-/// blended by the configured weight. When only one is known it stands alone;
-/// when neither is, the score is -1 so the name sorts after every real one.
-pub fn effective_timing(
-    opportunity: Option<f64>,
-    contrarian: Option<f64>,
-    contrarian_weight: f64,
-) -> f64 {
-    let w = contrarian_weight.clamp(0.0, 1.0);
-    match (opportunity, contrarian) {
-        (Some(o), Some(c)) => (1.0 - w) * o + w * c,
-        (Some(o), None) => o,
-        (None, Some(c)) => c,
-        (None, None) => -1.0,
-    }
+/// How much the timing score moves the priority of a recommendation, percent
+/// (Sentinel's calculate_priority default 25%).
+const PRIORITY_SCORE_WEIGHT_PCT: f64 = 25.0;
+
+/// Sentinel's calculate_priority: the EUR gap times a bounded score
+/// multiplier (buys rise with the score, sells fall with it).
+pub fn calculate_priority(action_buy: bool, value_delta_eur: f64, score: f64) -> f64 {
+    let base = value_delta_eur.abs();
+    let s = score.clamp(0.0, 1.0);
+    let w = (PRIORITY_SCORE_WEIGHT_PCT / 100.0).clamp(0.0, 1.0);
+    let multiplier = if action_buy {
+        1.0 - w + 2.0 * w * s
+    } else {
+        1.0 + w - 2.0 * w * s
+    };
+    base * multiplier
 }
 
-/// Sentinel's two sleeves: a name whose blended score clears the minimum is
+/// Sentinel's two sleeves: a name whose timing score clears the minimum is
 /// an opportunity (tranche-gated entries, forced exits); the rest is core
 /// (timing-eligible gated entries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,9 +288,11 @@ pub struct Entry {
     pub symbol: String,
     pub current_value_eur: f64,
     pub ideal_weight: f64,
-    pub opportunity: Option<f64>,
-    /// The deterministic contrarian opp_score, when history was synced.
-    pub contrarian: Option<f64>,
+    /// The timing pipeline's moment score for this name; None until it has
+    /// been judged, which reads as neutral 0.5 for ordering.
+    pub timing: Option<f64>,
+    /// The research rating (the convictions table); None reads as 0.5.
+    pub conviction: Option<f64>,
     /// The signal bundle behind the contrarian score (drawdown, momentum,
     /// dip, turn) — the tranche and rollover gates read it.
     pub signal: Option<ContrarianSignal>,
@@ -329,11 +317,11 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn timing(&self, weight: f64) -> f64 {
-        effective_timing(self.opportunity, self.contrarian, weight)
+    fn timing(&self) -> f64 {
+        self.timing.unwrap_or(0.5).clamp(0.0, 1.0)
     }
     fn sleeve(&self, p: &PlanParams) -> Sleeve {
-        if self.timing(p.timing_contrarian_weight) >= p.min_opp_score {
+        if self.timing() >= p.min_opp_score {
             Sleeve::Opportunity
         } else {
             Sleeve::Core
@@ -342,7 +330,7 @@ impl Entry {
     /// The stored research rating is the conviction (Sentinel's
     /// ai_research_multiplier, normalized); 0.5 when fire has none.
     fn conviction(&self) -> f64 {
-        self.opportunity.unwrap_or(0.5).clamp(0.0, 1.0)
+        self.conviction.unwrap_or(0.5).clamp(0.0, 1.0)
     }
     fn lot(&self) -> f64 {
         if self.hard_increment > 0.0 {
@@ -427,25 +415,6 @@ pub fn desired_tranche_stage(dd252: f64, t1: f64, t2: f64, t3: f64) -> i64 {
     } else {
         0
     }
-}
-
-/// Sentinel's calculate_priority: the EUR gap times a bounded score
-/// multiplier (buys rise with the score, sells fall with it).
-pub fn calculate_priority(
-    action_buy: bool,
-    value_delta_eur: f64,
-    score: f64,
-    weight_pct: f64,
-) -> f64 {
-    let base = value_delta_eur.abs();
-    let s = score.clamp(0.0, 1.0);
-    let w = (weight_pct / 100.0).clamp(0.0, 1.0);
-    let multiplier = if action_buy {
-        1.0 - w + 2.0 * w * s
-    } else {
-        1.0 + w - 2.0 * w * s
-    };
-    base * multiplier
 }
 
 /// Sentinel's buy_rank_key: timing first, then how much of the target is
@@ -572,7 +541,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
         return None;
     }
     let lot = e.lot();
-    let score = e.timing(p.timing_contrarian_weight);
+    let score = e.timing();
     let sleeve = e.sleeve(p);
 
     // Pre-compute the opportunity-sleeve tranche intent; a tranche-raising buy
@@ -865,7 +834,7 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
         let tranche = |q: f64| ((q * 0.30 / lot).floor() * lot).max(lot);
         let all = |q: f64| (q / lot).floor() * lot;
         let stage = e.state.scaleout_stage;
-        let score = e.timing(p.timing_contrarian_weight);
+        let score = e.timing();
         let raw_delta = e.ideal_weight * planning - e.current_value_eur;
 
         let (quantity, reason) = if stage < 1 && gain >= 0.10 {
@@ -898,7 +867,7 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
             quantity,
             reason,
             value_eur,
-            priority: calculate_priority(false, raw_delta, score, p.priority_contrarian_weight_pct),
+            priority: calculate_priority(false, raw_delta, score),
         });
     }
     // Sells execute by descending priority.
@@ -969,7 +938,7 @@ fn funding_sells(
             (
                 std::cmp::Reverse(ow(e)),
                 e.conviction() * e.conviction() * p.funding_conviction_bias,
-                e.timing(p.timing_contrarian_weight),
+                e.timing(),
                 e.current_value_eur,
             )
         };
@@ -1000,13 +969,13 @@ fn funding_sells(
             continue;
         }
         let value = sell_qty * price;
-        let score = c.timing(p.timing_contrarian_weight);
+        let score = c.timing();
         out.push(PlanSell {
             conid: c.conid,
             quantity: sell_qty,
             reason: SellReason::FundingRotation,
             value_eur: value,
-            priority: calculate_priority(false, value, score, p.priority_contrarian_weight_pct),
+            priority: calculate_priority(false, value, score),
         });
         remaining -= value - fee_of(value, p);
     }
@@ -1026,7 +995,7 @@ fn deficit_sells(input: &PlanInput, deficit_eur: f64) -> Vec<PlanSell> {
         })
         .collect();
     cands.sort_by(|a, b| {
-        let key = |e: &Entry| (e.timing(p.timing_contrarian_weight), e.current_value_eur);
+        let key = |e: &Entry| (e.timing(), e.current_value_eur);
         key(a)
             .partial_cmp(&key(b))
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -1044,13 +1013,13 @@ fn deficit_sells(input: &PlanInput, deficit_eur: f64) -> Vec<PlanSell> {
             continue;
         }
         let value = sell_qty * price;
-        let score = c.timing(p.timing_contrarian_weight);
+        let score = c.timing();
         out.push(PlanSell {
             conid: c.conid,
             quantity: sell_qty,
             reason: SellReason::CashDeficit,
             value_eur: value,
-            priority: calculate_priority(false, value, score, p.priority_contrarian_weight_pct),
+            priority: calculate_priority(false, value, score),
         });
         remaining -= value - fee_of(value, p);
     }
@@ -1433,6 +1402,19 @@ fn param_i64(conn: &Connection, key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+/// The planner's blend knobs were removed together with the blend itself.
+/// Any stored rows for them are dead keys: delete them so the settings table
+/// holds only live settings.
+pub fn prune_removed_settings(conn: &Connection) -> rusqlite::Result<()> {
+    for key in [
+        "planner_timing_contrarian_weight",
+        "planner_priority_contrarian_weight_pct",
+    ] {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    }
+    Ok(())
+}
+
 /// The params the planner reads, from settings with Sentinel's defaults.
 pub fn params_from(conn: &Connection) -> PlanParams {
     let p = PlanParams::default();
@@ -1474,17 +1456,7 @@ pub fn params_from(conn: &Connection) -> PlanParams {
             p.funding_conviction_bias,
         ),
         balance_buffer_eur: param_f64(conn, BALANCE_BUFFER_EUR, p.balance_buffer_eur),
-        timing_contrarian_weight: param_f64(
-            conn,
-            TIMING_CONTRARIAN_WEIGHT,
-            p.timing_contrarian_weight,
-        ),
         time_stop_days: param_i64(conn, TIME_STOP_DAYS, p.time_stop_days),
-        priority_contrarian_weight_pct: param_f64(
-            conn,
-            PRIORITY_CONTRARIAN_WEIGHT_PCT,
-            p.priority_contrarian_weight_pct,
-        ),
     }
 }
 
@@ -1578,11 +1550,13 @@ pub fn plan_job(db_path: String) -> Job {
                 let secs = crate::securities::load_all(&conn)?;
                 let sec_by_conid: std::collections::HashMap<i32, crate::broker::SecurityDetails> =
                     secs.into_iter().map(|d| (d.conid, d)).collect();
-                let opportunities: std::collections::HashMap<i32, f64> =
-                    crate::opportunities::load_opportunities(&conn)?
+                let timings: std::collections::HashMap<i32, f64> =
+                    crate::timings::load_timings(&conn)?
                         .into_iter()
-                        .map(|o| (o.conid, o.score))
+                        .map(|t| (t.conid, t.score))
                         .collect();
+                let ratings: std::collections::HashMap<i32, f64> =
+                    convictions.iter().map(|c| (c.conid, c.score)).collect();
                 let signals: std::collections::HashMap<i32, ContrarianSignal> =
                     crate::history::load_all_signals(&conn)?
                         .into_iter()
@@ -1669,8 +1643,8 @@ pub fn plan_job(db_path: String) -> Job {
                         symbol: sec.symbol.clone(),
                         current_value_eur,
                         ideal_weight,
-                        opportunity: opportunities.get(&conid).copied(),
-                        contrarian: signals.get(&conid).map(|s| s.opp_score),
+                        timing: timings.get(&conid).copied(),
+                        conviction: ratings.get(&conid).copied(),
                         signal: signals.get(&conid).cloned(),
                         price_eur,
                         hard_increment: sec.size_increment.unwrap_or(0.0001),
@@ -1782,14 +1756,14 @@ pub fn plan_job(db_path: String) -> Job {
 mod tests {
     use super::*;
 
-    pub(super) fn entry(conid: i32, value: f64, weight: f64, opp: Option<f64>) -> Entry {
+    pub(super) fn entry(conid: i32, value: f64, weight: f64, timing: Option<f64>) -> Entry {
         Entry {
             conid,
             symbol: format!("S{conid}"),
             current_value_eur: value,
             ideal_weight: weight,
-            opportunity: opp,
-            contrarian: None,
+            timing,
+            conviction: None,
             signal: None,
             price_eur: Some(100.0),
             hard_increment: 1.0,
@@ -1827,17 +1801,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_timing_blends_and_falls_back() {
-        assert!((effective_timing(Some(0.8), Some(0.4), 0.5) - 0.6).abs() < 1e-12);
-        assert!((effective_timing(Some(0.8), Some(0.4), 0.0) - 0.8).abs() < 1e-12);
-        assert!((effective_timing(Some(0.8), Some(0.4), 1.0) - 0.4).abs() < 1e-12);
-        assert!((effective_timing(Some(0.8), Some(0.4), 7.0) - 0.4).abs() < 1e-12);
-        assert!((effective_timing(Some(0.8), None, 0.5) - 0.8).abs() < 1e-12);
-        assert!((effective_timing(None, Some(0.4), 0.5) - 0.4).abs() < 1e-12);
-        assert_eq!(effective_timing(None, None, 0.5), -1.0);
-    }
-
-    #[test]
     fn desired_tranche_stage_maps_drawdowns() {
         assert_eq!(desired_tranche_stage(-0.30, -0.10, -0.16, -0.22), 3);
         assert_eq!(desired_tranche_stage(-0.20, -0.10, -0.16, -0.22), 2);
@@ -1848,10 +1811,9 @@ mod tests {
     #[test]
     fn budget_is_cash_only_never_the_projection() {
         // 460 EUR cash, but a 12k projection: the plan may only spend 460.
-        // Core sleeve (blended 0.15 < 0.55), no dip -> not timing-eligible, so
+        // Core sleeve (timing 0.15 < 0.55), no dip -> not timing-eligible, so
         // only the patience stretch can deploy it.
-        let mut e = entry(1, 0.0, 0.5, Some(0.1));
-        e.contrarian = Some(0.2);
+        let e = entry(1, 0.0, 0.5, Some(0.15));
         let mut plan = input(vec![e], 460.0);
         plan.projected_deposits_eur = 12_000.0;
         plan.fallback_due = true; // patience stretch: the convergence buy may go
@@ -1875,8 +1837,7 @@ mod tests {
     #[test]
     fn the_whole_gap_floors_into_whole_lots() {
         // Gap 1500 at price 100 with lot 1: 15 shares, exactly.
-        let mut e = entry(1, 0.0, 0.15, Some(0.2));
-        e.contrarian = Some(0.2); // core sleeve, but not timing-eligible without a dip
+        let e = entry(1, 0.0, 0.15, Some(0.2)); // core sleeve, but not timing-eligible without a dip
         let mut plan = input(vec![e], 2_000.0);
         plan.fallback_due = true;
         let out = plan_cycle(&plan);
@@ -1892,21 +1853,12 @@ mod tests {
         // it is not placed.
         let plan = input(vec![entry(1, 9_700.0, 1.0, Some(0.2))], 2_000.0);
         let mut plan = plan;
-        plan.entries[0].contrarian = Some(0.2);
         plan.params.min_trade_eur = 400.0;
         plan.fallback_due = true;
         assert!(plan_cycle(&plan).buys.is_empty());
         // A 4000 gap next to it goes instead.
-        let a = {
-            let mut e = entry(1, 9_700.0, 1.0, Some(0.4));
-            e.contrarian = Some(0.4);
-            e
-        };
-        let b = {
-            let mut e = entry(2, 5_000.0, 0.9, Some(0.3));
-            e.contrarian = Some(0.3);
-            e
-        };
+        let a = entry(1, 9_700.0, 1.0, Some(0.4));
+        let b = entry(2, 5_000.0, 0.9, Some(0.3));
         let mut plan = input(vec![a, b], 2_000.0);
         plan.params.min_trade_eur = 400.0;
         plan.fallback_due = true;
@@ -1922,8 +1874,7 @@ mod tests {
     fn hard_per_symbol_cap_limits_the_buy() {
         // 25% of 10000 = 2500 max in one name; it holds 0, target weight 0.9
         // (gap 9000): the buy caps at 2500 -> 25 shares at 100.
-        let mut e = entry(1, 0.0, 0.9, Some(0.2));
-        e.contrarian = Some(0.2);
+        let e = entry(1, 0.0, 0.9, Some(0.2));
         let mut plan = input(vec![e], 9_000.0);
         plan.params.max_position_pct = 25.0;
         plan.fallback_due = true;
@@ -1948,7 +1899,6 @@ mod tests {
         let mut s = crate::contrarian::neutral_signal();
         s.dd252 = -0.12;
         e.signal = Some(s);
-        e.contrarian = Some(0.9);
         let mut plan = input(vec![e], 5_000.0);
         plan.params.min_trade_eur = 0.0;
         let out = plan_cycle(&plan);
@@ -1963,7 +1913,6 @@ mod tests {
         let mut s = crate::contrarian::neutral_signal();
         s.dd252 = -0.12;
         e.signal = Some(s);
-        e.contrarian = Some(0.9);
         e.last_trade = Some(LastTrade {
             buy: false,
             ts: 1_800_000_000 - 3 * 86_400,
@@ -1986,7 +1935,6 @@ mod tests {
         let mut s = crate::contrarian::neutral_signal();
         s.dd252 = -0.12;
         e.signal = Some(s);
-        e.contrarian = Some(0.9);
         e.anomaly_blocked = true;
         let mut plan = input(vec![e], 5_000.0);
         plan.params.min_trade_eur = 0.0;
@@ -1997,10 +1945,8 @@ mod tests {
     fn fallback_tries_candidates_in_rank_order_and_keeps_the_min_trade() {
         // Two core names, neither timing-eligible. The higher-scored one is
         // tried first; with a min trade above its gap, the next one goes.
-        let mut a = entry(1, 9_700.0, 1.0, Some(0.4)); // gap 300, higher score
-        a.contrarian = Some(0.4);
-        let mut b = entry(2, 8_500.0, 0.95, Some(0.3)); // gap 1000, lower score
-        b.contrarian = Some(0.3);
+        let a = entry(1, 9_700.0, 1.0, Some(0.4)); // gap 300, higher score
+        let b = entry(2, 8_500.0, 0.95, Some(0.3)); // gap 1000, lower score
         let mut plan = input(vec![a, b], 2_000.0);
         plan.params.min_trade_eur = 500.0;
         plan.fallback_due = true;
@@ -2017,8 +1963,7 @@ mod tests {
     fn cash_waterfall_partially_funds_the_first_buy_that_does_not_fit() {
         // One timing-eligible core name with a 3000 gap and a 2000 budget: the
         // buy is scaled down to what fits after the fee — 19 shares, 1900 EUR.
-        let mut a = entry(1, 0.0, 0.30, Some(0.2));
-        a.contrarian = Some(0.8); // blended 0.5, core (0.5 < 0.55)
+        let mut a = entry(1, 0.0, 0.30, Some(0.5)); // timing 0.5, core (0.5 < 0.55)
         let mut sa = crate::contrarian::neutral_signal();
         sa.dip_score = 0.5; // timing-eligible
         a.signal = Some(sa);
@@ -2037,12 +1982,13 @@ mod tests {
         // Buy candidate: name 1 target 5000, current 0 (gap 5000). Budget 1000.
         // Name 2: held 8000, goal weight 0.1 (target 1000) -> overweight 7000,
         // low conviction -> funding sell covers the deficit.
-        let mut buy = entry(1, 0.0, 0.5, Some(0.2));
-        buy.contrarian = Some(0.8); // blended 0.5 -> core, timing-eligible via dip
+        let mut buy = entry(1, 0.0, 0.5, Some(0.5)); // timing 0.5 -> core, timing-eligible via dip
         let mut s = crate::contrarian::neutral_signal();
         s.dip_score = 0.5;
         buy.signal = Some(s);
-        let hold = entry(2, 8_000.0, 0.1, Some(0.1));
+        buy.conviction = Some(0.2);
+        let mut hold = entry(2, 8_000.0, 0.1, Some(0.1));
+        hold.conviction = Some(0.1);
         let plan = input(vec![buy, hold], 1_000.0);
         let mut plan = plan;
         plan.params.min_trade_eur = 0.0;
@@ -2060,8 +2006,7 @@ mod tests {
 
     #[test]
     fn negative_cash_triggers_a_deficit_sell() {
-        let mut hold = entry(1, 8_000.0, 0.1, Some(0.1));
-        hold.contrarian = Some(0.1);
+        let hold = entry(1, 8_000.0, 0.1, Some(0.1));
         let plan = input(vec![hold], -500.0);
         let out = plan_cycle(&plan);
         assert!(
@@ -2074,7 +2019,7 @@ mod tests {
 
     #[test]
     fn forced_exits_only_for_the_opportunity_sleeve() {
-        // +10% gain, stage 0: scale-out fires only when the blended score clears 0.55.
+        // +10% gain, stage 0: scale-out fires only when the timing score clears 0.55.
         let mut e = entry(1, 1_000.0, 0.1, Some(0.9));
         e.average_cost_eur = 100.0;
         e.price_eur = Some(110.0);
@@ -2085,8 +2030,7 @@ mod tests {
         assert!((out.sells[0].quantity - 3.0).abs() < 1e-9);
         // core sleeve: no forced exit
         let mut e2 = e.clone();
-        e2.opportunity = Some(0.1);
-        e2.contrarian = Some(0.1);
+        e2.timing = Some(0.1);
         assert!(plan_cycle(&input(vec![e2], 0.0)).sells.is_empty());
     }
 
@@ -2152,7 +2096,6 @@ mod tests {
             let mut s = crate::contrarian::neutral_signal();
             s.dd252 = -0.12;
             e.signal = Some(s);
-            e.contrarian = Some(0.9);
             e
         };
         let plan = input(vec![mk(1, 0.9), mk(2, 0.8)], 20_000.0);
@@ -2170,11 +2113,104 @@ mod tests {
     #[test]
     fn priority_blend_matches_sentinel() {
         // w = 25%: buy multiplier 1 - w + 2ws; sell 1 + w - 2ws.
-        assert!((calculate_priority(true, 1000.0, 0.5, 25.0) - 1000.0).abs() < 1e-9);
-        assert!((calculate_priority(true, 1000.0, 1.0, 25.0) - 1250.0).abs() < 1e-9);
-        assert!((calculate_priority(true, 1000.0, 0.0, 25.0) - 750.0).abs() < 1e-9);
-        assert!((calculate_priority(false, 1000.0, 0.0, 25.0) - 1250.0).abs() < 1e-9);
-        assert!((calculate_priority(false, 1000.0, 1.0, 25.0) - 750.0).abs() < 1e-9);
+        assert!((calculate_priority(true, 1000.0, 0.5) - 1000.0).abs() < 1e-9);
+        assert!((calculate_priority(true, 1000.0, 1.0) - 1250.0).abs() < 1e-9);
+        assert!((calculate_priority(true, 1000.0, 0.0) - 750.0).abs() < 1e-9);
+        assert!((calculate_priority(false, 1000.0, 0.0) - 1250.0).abs() < 1e-9);
+        assert!((calculate_priority(false, 1000.0, 1.0) - 750.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn high_conviction_holdings_are_not_funding_sources() {
+        // The funding cap is the best funded buy's conviction: a holding
+        // rated above it stays put even when it is the overweight one.
+        let mut buy = entry(1, 0.0, 0.5, Some(0.5));
+        buy.conviction = Some(0.9);
+        let mut s = crate::contrarian::neutral_signal();
+        s.dip_score = 0.5;
+        buy.signal = Some(s);
+        let mut hold = entry(2, 8_000.0, 0.1, Some(0.1));
+        hold.conviction = Some(0.95);
+        let mut plan = input(vec![buy, hold], 1_000.0);
+        plan.params.min_trade_eur = 0.0;
+        let out = plan_cycle(&plan);
+        assert!(
+            !out.sells
+                .iter()
+                .any(|s| s.reason == SellReason::FundingRotation),
+            "{out:?}"
+        );
+        assert!(out.buys.iter().any(|b| b.conid == 1), "{out:?}");
+    }
+
+    #[test]
+    fn timing_is_neutral_when_the_pipeline_has_no_row() {
+        // A name the timing pipeline has not judged yet is neutral for
+        // ordering: 0.5 sorts in the middle, and lands in the core sleeve.
+        let e = entry(1, 0.0, 0.5, None);
+        assert!((e.timing() - 0.5).abs() < 1e-12);
+        assert_eq!(e.sleeve(&PlanParams::default()), Sleeve::Core);
+    }
+
+    #[test]
+    fn sleeve_follows_the_timing_score() {
+        let p = PlanParams::default();
+        assert_eq!(
+            entry(1, 0.0, 0.5, Some(0.6)).sleeve(&p),
+            Sleeve::Opportunity
+        );
+        assert_eq!(entry(1, 0.0, 0.5, Some(0.4)).sleeve(&p), Sleeve::Core);
+    }
+
+    #[test]
+    fn conviction_reads_the_research_rating() {
+        // The gate reads the convictions table, not the opportunity score.
+        assert!((entry(1, 0.0, 0.5, None).conviction() - 0.5).abs() < 1e-12);
+        let mut e = entry(1, 0.0, 0.5, Some(0.9));
+        e.conviction = Some(0.7);
+        assert!((e.conviction() - 0.7).abs() < 1e-12);
+    }
+
+    #[test]
+    fn buy_rank_puts_the_higher_timing_score_first_when_budget_fits_one() {
+        // Two opportunity names, one tranche stage each, one budget: the
+        // better-timed one takes it. The symbol tie-break would pick the
+        // other if the score key stopped varying.
+        let sig = || {
+            let mut s = crate::contrarian::neutral_signal();
+            s.dd252 = -0.12;
+            s
+        };
+        let mut a = entry(2, 0.0, 0.3, Some(0.9));
+        a.signal = Some(sig());
+        let mut b = entry(1, 0.0, 0.3, Some(0.6));
+        b.signal = Some(sig());
+        let mut plan = input(vec![a, b], 600.0);
+        plan.params.min_trade_eur = 0.0;
+        let out = plan_cycle(&plan);
+        assert_eq!(out.buys.len(), 1, "{out:?}");
+        assert_eq!(out.buys[0].conid, 2, "{out:?}");
+    }
+
+    #[test]
+    fn prune_removes_the_dead_blend_keys_and_nothing_else() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::settings::ensure_schema(&conn).unwrap();
+        crate::settings::set(&conn, "planner_timing_contrarian_weight", "0.5").unwrap();
+        crate::settings::set(&conn, "planner_priority_contrarian_weight_pct", "25").unwrap();
+        crate::settings::set(&conn, "planner_min_trade_value", "300").unwrap();
+        prune_removed_settings(&conn).unwrap();
+        prune_removed_settings(&conn).unwrap(); // idempotent
+        let keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT key FROM settings ORDER BY key")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|k| k.unwrap())
+                .collect()
+        };
+        assert_eq!(keys, vec!["planner_min_trade_value".to_string()]);
     }
 }
 
@@ -2189,7 +2225,6 @@ mod switch_tests {
         let mut s = crate::contrarian::neutral_signal();
         s.dd252 = -0.12;
         e.signal = Some(s);
-        e.contrarian = Some(0.9);
         e.allow_buy = false;
         let mut plan = input(vec![e], 5_000.0);
         plan.params.min_trade_eur = 0.0;
@@ -2208,10 +2243,10 @@ mod switch_tests {
         assert!(plan_cycle(&input(vec![e], 0.0)).sells.is_empty());
         // And an overweight holding is not sold as a funding source either.
         let mut buy = entry(2, 0.0, 0.5, Some(0.2));
-        buy.contrarian = Some(0.8);
         let mut sb = crate::contrarian::neutral_signal();
         sb.dip_score = 0.5;
         buy.signal = Some(sb);
+        buy.conviction = Some(0.2);
         let mut hold = entry(3, 8_000.0, 0.1, Some(0.1));
         hold.allow_sell = false;
         let mut plan = input(vec![buy, hold], 1_000.0);
@@ -2238,8 +2273,7 @@ mod waterfall_scaling_tests {
         sa.dip_score = 0.5;
         // planning total 10000: force the gap via weight
         let mut e = {
-            let mut x = entry(1, 797.10, 0.2691, Some(0.2)); // target 2691, gap 1894
-            x.contrarian = Some(0.8);
+            let mut x = entry(1, 797.10, 0.2691, Some(0.5)); // target 2691, gap 1894
             x.price_eur = Some(797.10);
             x.hard_increment = 0.0001;
             x.signal = Some(sa.clone());
@@ -2274,12 +2308,12 @@ mod waterfall_scaling_tests {
         let mut sa = crate::contrarian::neutral_signal();
         sa.dip_score = 0.5;
         // buy: gap 9000 (weight 0.9 of 10000), price 100 -> 90 whole shares
-        let mut buy = entry(1, 0.0, 0.9, Some(0.2));
-        buy.contrarian = Some(0.8); // blended 0.5 -> core, timing-eligible
+        let mut buy = entry(1, 0.0, 0.9, Some(0.5)); // timing 0.5 -> core, timing-eligible
         buy.signal = Some(sa);
         // holding: overweight (8000 vs target 1000), low conviction ->
         // would be the funding source
-        let hold = entry(2, 8_000.0, 0.1, Some(0.1));
+        let mut hold = entry(2, 8_000.0, 0.1, Some(0.1));
+        hold.conviction = Some(0.1);
         let mut plan = input(vec![buy, hold], 1_000.0);
         // after the 7000 funding sell the scaled buy would be ~7900 EUR,
         // under this min trade -> no buy survives
@@ -2302,13 +2336,13 @@ mod waterfall_scaling_tests {
         let mut sa = crate::contrarian::neutral_signal();
         sa.dip_score = 0.5;
         let mk = |projected: f64| {
-            let mut buy = entry(1, 0.0, 0.5, Some(0.2));
-            buy.contrarian = Some(0.8);
+            let mut buy = entry(1, 0.0, 0.5, Some(0.5));
             buy.signal = Some(sa.clone());
             // holding: 9000 vs weight 0.5 — overweight by 4000 against today's
             // 10000 portfolio, but *under* the 10000 target once the 10000 of
             // projected deposits are included (planning total 20000)
-            let hold = entry(2, 9_000.0, 0.5, Some(0.1));
+            let mut hold = entry(2, 9_000.0, 0.5, Some(0.1));
+            hold.conviction = Some(0.1);
             let mut plan = input(vec![buy, hold], 1_000.0);
             plan.projected_deposits_eur = projected;
             plan.params.min_trade_eur = 0.0;

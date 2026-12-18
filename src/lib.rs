@@ -40,7 +40,7 @@
 //! - [`sync`] — the broker picture copied into the database on a heartbeat:
 //!   positions and account totals, so the app never calls the broker to draw.
 //! - [`planner`] — how incoming money approaches the ideal portfolio: gaps,
-//!   the timing blend, the patience fallback, and the exit lifecycle's sells.
+//!   the timing score, the patience fallback, and the exit lifecycle's sells.
 //! - [`executor`] — the only place a plan becomes an order: one trade per
 //!   window, sells before buys, fills confirmed from broker executions, and
 //!   the research/live switch gating the broker seam.
