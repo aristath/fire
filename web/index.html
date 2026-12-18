@@ -538,6 +538,100 @@
   </template>
 
 
+  <template x-if="planSettingsOpen">
+    <div class="modal-overlay" id="plan-settings" @click.self="closePlanSettings()" @keydown.escape.window="closePlanSettings()">
+      <div class="modal wide">
+        <div class="modal-head">
+          <strong>Plan settings</strong>
+          <button @click="closePlanSettings()" aria-label="Close">✕</button>
+        </div>
+        <div class="detail-body">
+          <div class="fire-grid">
+            <label>Conviction gate <span x-text="ideal.threshold"></span>
+              <input type="range" min="0" max="1" step="0.01" x-model.number="ideal.threshold" @input="previewIdeal()"></label>
+            <label>Spread <span x-text="ideal.strength"></span>
+              <input type="range" min="0" max="50" step="0.5" x-model.number="ideal.strength" @input="previewIdeal()"></label>
+            <label>Max per name % <span x-text="ideal.maxCap"></span>
+              <input type="range" min="0" max="100" step="1" x-model.number="ideal.maxCap" @input="previewIdeal()"></label>
+            <label>Cash hold
+              <span class="cash-row">
+                <select x-model="ideal.cashMode" @input="previewIdeal()">
+                  <option value="pct">%</option>
+                  <option value="eur">€</option>
+                </select>
+                <input type="number" step="any" min="0" x-model.number="ideal.cashValue" @input="previewIdeal()">
+              </span></label>
+            <button @click="saveIdeal()">Save</button>
+          </div>
+          <div class="fire-grid">
+            <label>Replan every<input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"></label>
+            <label>Unit<select x-model="plannerInterval.unit">
+              <option value="seconds">seconds</option>
+              <option value="minutes">minutes</option>
+              <option value="hours">hours</option>
+            </select></label>
+            <label>Min trade €<input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></label>
+            <label>Trade window min<input type="number" min="1" max="1440" step="1" x-model.number="executorMinutes"></label>
+            <button @click="savePlannerInterval()">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <template x-if="settingsOpen">
+    <div class="modal-overlay" id="cfg-settings" @click.self="closeSettings()" @keydown.escape.window="closeSettings()">
+      <div class="modal wide">
+        <div class="modal-head">
+          <strong>Settings</strong>
+          <button @click="closeSettings()" aria-label="Close">✕</button>
+        </div>
+        <div class="detail-body">
+          <p class="dim">Every address, path and credential lives here, in plain text by
+          design: this app is local-only and you chose to see what is stored.
+          Changing an IBKR credential regenerates the gateway env file and restarts
+          the gateway, which re-logs-in unattended. Addresses and paths apply on the
+          next restart.</p>
+          <h3>App</h3>
+          <div class="cfg-grid">
+            <label>Web address<input type="text" x-model="cfg.web_addr"></label>
+            <label>Work dir<input type="text" x-model="cfg.work_dir"></label>
+            <label>Pipelines dir<input type="text" x-model="cfg.pipelines_dir"></label>
+            <label>Python<input type="text" x-model="cfg.python_bin"></label>
+            <label>Agent<input type="text" x-model="cfg.agent_bin"></label>
+          </div>
+          <h3>IBKR gateway &amp; API</h3>
+          <div class="cfg-grid">
+            <label>Gateway address<input type="text" x-model="cfg.gateway_addr"></label>
+            <label>IBKR user<input type="text" x-model="cfg.ibkr_userid"></label>
+            <label>IBKR password<input type="text" x-model="cfg.ibkr_password"></label>
+            <label>TOTP secret<input type="text" x-model="cfg.totp_secret"></label>
+            <label>TWS server<input type="text" x-model="cfg.tws_server"></label>
+            <label>TWS server (paper)<input type="text" x-model="cfg.tws_server_paper"></label>
+            <label>Read-only API<input type="text" x-model="cfg.read_only_api"></label>
+            <label>Master client id<input type="text" x-model="cfg.tws_master_client_id"></label>
+            <label>Controller debug<input type="text" x-model="cfg.controller_debug"></label>
+            <label>Gateway trading mode<input type="text" x-model="cfg.gateway_trading_mode"></label>
+          </div>
+          <h3>Data feeds</h3>
+          <div class="cfg-grid">
+            <label>EODHD token<input type="text" x-model="cfg.eodhd_api_token"></label>
+            <label>Flex token<input type="text" x-model="cfg.flex_token"></label>
+            <label>Flex query id<input type="text" x-model="cfg.flex_query_id"></label>
+          </div>
+          <h3>Broker sync</h3>
+          <div class="fire-grid">
+            <label>Broker sync every (min)<input type="number" min="1" step="1" x-model="syncInterval"></label>
+            <button @click="saveSync()">Save</button>
+          </div>
+          <p class="dim" x-show="cfgMsg" x-text="cfgMsg"></p>
+          <p class="dim" x-show="cfgPending != null" x-text="'settings changed elsewhere (v' + cfgPending + ') — applied when you click outside the fields'"></p>
+          <button @click="saveConfig()">Save settings</button>
+        </div>
+      </div>
+    </div>
+  </template>
+
   <script>
     function fire() {
       return {
@@ -559,6 +653,8 @@
         sells: [],
         trades: [],
         nextTrade: null,
+        nextWindowAt: null,
+        nowSec: Math.floor(Date.now() / 1000),
         budgetNow: null,
         projectedDeposits: 0,
         planTotal: 0,
@@ -608,6 +704,10 @@
             this.loadConfig(),
           ]);
           this.startPolling();
+          // 1s clock so the plan card's countdown ticks.
+          this._clock = setInterval(() => {
+            this.nowSec = Math.floor(Date.now() / 1000);
+          }, 1000);
           // Poll only while the tab is visible; coming back refreshes at once.
           document.addEventListener("visibilitychange", () => {
             if (document.hidden) this.stopPolling();
@@ -752,6 +852,20 @@
         },
         closeDetail() {
           this.detailOpen = false;
+        },
+        planSettingsOpen: false,
+        openPlanSettings() {
+          this.planSettingsOpen = true;
+        },
+        closePlanSettings() {
+          this.planSettingsOpen = false;
+        },
+        settingsOpen: false,
+        openSettings() {
+          this.settingsOpen = true;
+        },
+        closeSettings() {
+          this.settingsOpen = false;
         },
         onAddInput() {
           const q = this.addQuery.trim();
@@ -912,7 +1026,7 @@
           try {
             const res = await fetch("/api/planner");
             const data = await res.json();
-            if (!this.editingIn("#card-planner")) this.plannerInterval = data;
+            if (!this.editingIn("#plan-settings")) this.plannerInterval = data;
           } catch (e) {
             /* the next load shows the truth */
           }
@@ -921,7 +1035,7 @@
           try {
             const res = await fetch("/api/executor");
             const data = await res.json();
-            if (!this.editingIn("#card-planner")) this.executorMinutes = data.minutes;
+            if (!this.editingIn("#plan-settings")) this.executorMinutes = data.minutes;
           } catch (e) {
             /* the next load shows the truth */
           }
@@ -1014,7 +1128,7 @@
           try {
             const res = await fetch("/api/sync");
             const data = await res.json();
-            if (!this.editingIn("#card-sync")) this.syncInterval = data.interval_minutes;
+            if (!this.editingIn("#cfg-settings")) this.syncInterval = data.interval_minutes;
           } catch (e) {
             /* the next load shows the truth */
           }
@@ -1038,7 +1152,7 @@
             // The weights move server-side (conviction jobs) and always
             // refresh; the sliders only move through this card's Save, so a
             // poll must not drag them while the user is editing.
-            if (!this.editingIn("#card-ideal")) {
+            if (!this.editingIn("#plan-settings")) {
               this.ideal.threshold = data.params.threshold;
               this.ideal.strength = data.params.strength;
               this.ideal.maxCap = data.params.max_cap_pct;
@@ -1146,7 +1260,7 @@
             const body = await res.json();
             // The feed is versioned: an unchanged version means nothing to do.
             if (this.cfgLoaded && body.version === this.cfgVersion) return;
-            if (this.cfgLoaded && this.editingIn("#card-settings")) {
+            if (this.cfgLoaded && this.editingIn("#cfg-settings")) {
               // Changed elsewhere while the user is editing: do not clobber
               // half-typed values — note it and apply once editing stops.
               this.cfgPending = body.version;
@@ -1217,6 +1331,7 @@
             this.sells = planData.sells;
             this.trades = planData.trades;
             this.nextTrade = planData.next_trade;
+            this.nextWindowAt = planData.next_window_at;
             this.budgetNow = planData.budget_now_eur;
             this.projectedDeposits = planData.projected_deposits_eur;
             this.planTotal = planData.plan_total_eur;
@@ -1267,6 +1382,17 @@
             `<path class="below" d="${pts}" clip-path="url(#${id}b)"/>` +
             `</svg>`
           );
+        },
+
+        // Countdown to the next executor window, driven by the 1s clock.
+        countdownLabel() {
+          if (!this.nextWindowAt) return "—";
+          const s = Math.max(0, this.nextWindowAt - this.nowSec);
+          const p = (n) => String(n).padStart(2, "0");
+          const h = Math.floor(s / 3600);
+          return h > 0
+            ? `${h}:${p(Math.floor((s % 3600) / 60))}:${p(s % 60)}`
+            : `${p(Math.floor(s / 60))}:${p(s % 60)}`;
         },
 
         // The Signal column's glyph: a triangle for the directional bands
