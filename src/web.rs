@@ -1512,6 +1512,10 @@ struct PlanResponse {
     /// The full plan's total, in EUR — a projection, not money on hand.
     plan_total_eur: f64,
     next_trade: Option<NextTrade>,
+    /// Unix seconds when the next executor window opens (last run + the
+    /// configured interval), for the plan card's countdown; null when the
+    /// executor has never run.
+    next_window_at: Option<i64>,
 }
 
 async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
@@ -1606,10 +1610,14 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
                     reason: planner::humanize_reason(&t.reason),
                 }
             });
+            let next_window_at = settings::get(&conn, crate::executor::LAST_RUN)
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(|t| t + crate::executor::interval_minutes(&conn) * 60);
             Json(PlanResponse {
                 buys: ui_buys,
                 sells,
                 trades: ui_trades,
+                next_window_at,
                 cash_eur: cash,
                 budget_now_eur,
                 projected_deposits_eur,
@@ -1628,6 +1636,7 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
                 projected_deposits_eur: 0.0,
                 plan_total_eur: 0.0,
                 next_trade: None,
+                next_window_at: None,
             })
         }
     }
