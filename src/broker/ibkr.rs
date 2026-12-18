@@ -679,15 +679,21 @@ impl From<ibapi::Error> for BrokerError {
     }
 }
 
+/// 10243 — "Fractional-sized order cannot be placed via API": on a fresh
+/// `place_order` stream this rejects the order outright (the crate files the
+/// code under change-rejections because the same text also answers modifies;
+/// here the order id is brand new, so nothing exists at the broker).
+const FRACTIONAL_ORDER_CODE: i32 = 10243;
+
 /// Classify an error arriving on a `place_order` stream. A notice TWS
 /// classifies as an order rejection (10311 direct-route precaution, 201
-/// margin, 461 lot size, ...) means TWS discarded the order — no order
-/// exists at the broker, so the caller must not hot-retry the identical
-/// order; surface it as [`BrokerError::OrderRejected`] instead. Anything else
-/// is transient or unknown and keeps the generic mapping.
+/// margin, 461 lot size, 10243 fractional size, ...) means TWS discarded the
+/// order — no order exists at the broker, so the caller must not hot-retry the
+/// identical order; surface it as [`BrokerError::OrderRejected`] instead.
+/// Anything else is transient or unknown and keeps the generic mapping.
 fn order_stream_error(e: ibapi::Error) -> BrokerError {
     if let ibapi::Error::Notice(n) = &e {
-        if n.is_order_rejection() {
+        if n.is_order_rejection() || n.code == FRACTIONAL_ORDER_CODE {
             return BrokerError::OrderRejected(format!("[{}] {}", n.code, n.message));
         }
     }
@@ -1744,6 +1750,14 @@ mod market_hours_tests {
         match order_stream_error(notice(201, "margin exceeded")) {
             BrokerError::OrderRejected(m) => assert!(m.contains("[201]")),
             other => panic!("201 must classify as OrderRejected, got {other:?}"),
+        }
+        // fractional size on a fresh order stream is a rejection too
+        match order_stream_error(notice(
+            10243,
+            "Fractional-sized order cannot be placed via API",
+        )) {
+            BrokerError::OrderRejected(m) => assert!(m.contains("[10243]")),
+            other => panic!("10243 must classify as OrderRejected, got {other:?}"),
         }
         // 200 on an order stream is also a rejection per the crate (the
         // contract could not be resolved, so no order was created)...
