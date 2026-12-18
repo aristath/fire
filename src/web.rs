@@ -1459,11 +1459,21 @@ struct SellRow {
     pct_of_position: Option<f64>,
 }
 
+/// A ledger row as the UI sees it: the stored trade plus its filled value
+/// converted to the display currency.
+#[derive(Serialize)]
+struct TradeRow {
+    #[serde(flatten)]
+    trade: crate::executor::StoredTrade,
+    /// quantity × price converted to the display currency; null without a rate.
+    amount_eur: Option<f64>,
+}
+
 #[derive(Serialize)]
 struct PlanResponse {
     buys: Vec<planner::StoredPlanBuy>,
     sells: Vec<SellRow>,
-    trades: Vec<crate::executor::StoredTrade>,
+    trades: Vec<TradeRow>,
     /// Cash on hand, in the display currency.
     cash_eur: Option<f64>,
     /// Cash deployable right now (cash minus the goal's cash hold) — what a
@@ -1493,6 +1503,18 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
                 .collect();
             let rates = fx::load_rates(&conn).unwrap_or_default();
             let positions = sync::load_positions(&conn).unwrap_or_default();
+            // Trades too, plus each fill's value in the display currency.
+            let ui_trades: Vec<TradeRow> = trades
+                .iter()
+                .map(|t| {
+                    let mut t = t.clone();
+                    t.reason = planner::humanize_reason(&t.reason);
+                    TradeRow {
+                        amount_eur: to_eur(t.quantity * t.price, &t.currency, &rates),
+                        trade: t,
+                    }
+                })
+                .collect();
             let stored_prices = prices::load_prices(&conn).unwrap_or_default();
             // Each sell's EUR value and its share of the holding, so the UI can
             // badge it as "SELL €125 NVD (11%)".
@@ -1559,7 +1581,7 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
             Json(PlanResponse {
                 buys: ui_buys,
                 sells,
-                trades,
+                trades: ui_trades,
                 cash_eur: cash,
                 budget_now_eur,
                 projected_deposits_eur,

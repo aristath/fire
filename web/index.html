@@ -387,6 +387,7 @@
             <th>Trade</th>
             <th>Symbol</th>
             <th class="num">Qty</th>
+            <th class="num">Amount</th>
             <th class="num">Price</th>
             <th class="num">Reason</th>
             <th class="num">Filled</th>
@@ -398,7 +399,8 @@
               <td><span class="badge" :class="t.side === 'buy' ? 'buy' : 'sell'" x-text="t.side.toUpperCase()"></span></td>
               <td x-text="t.symbol"></td>
               <td class="num" x-text="fmt(t.quantity, 4)"></td>
-              <td class="num" x-text="t.price.toFixed(4) + ' ' + t.currency"></td>
+              <td class="num" x-text="money(t.amount_eur)"></td>
+              <td class="num" x-text="priceCur(t.price, t.currency)"></td>
               <td class="num" x-text="t.reason"></td>
               <td class="num" x-text="new Date(t.filled_at * 1000).toLocaleString()"></td>
             </tr>
