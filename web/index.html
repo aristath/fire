@@ -167,7 +167,7 @@
     .sym { font-weight: 650; color: var(--lavender); }
     .pos { color: var(--green); }
     .neg { color: var(--red); }
-    /* The todo column's arrows: up green, down red, flat blue. */
+    /* The Signal column's arrows: up green, down red, flat blue. */
     .up { color: var(--green); }
     .down { color: var(--red); }
     .flat { color: var(--blue); }
@@ -420,7 +420,7 @@
             <th class="num" title="recent daily closes in €; the dashed line is the average cost">Chart</th>
             <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
-            <th class="num sortable" @click="sortBy('timing')" title="the timing judgment of the moment">todo<span class="arrow" x-text="sort.key === 'timing' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('timing')" title="the timing signal of the moment — when to act">Signal<span class="arrow" x-text="sort.key === 'timing' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('conviction')">Conviction<span class="arrow" x-text="sort.key === 'conviction' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num" title="allow buying this security">Buy</th>
             <th class="num" title="allow selling this security">Sell</th>
@@ -1226,7 +1226,7 @@
           );
         },
 
-        // The todo column's glyph: a triangle for the directional bands
+        // The Signal column's glyph: a triangle for the directional bands
         // (buy → up, sell → down) and a thick dash for hold/flat. The score
         // and prose stay on the cell's tooltip.
         timingGlyph(r) {
