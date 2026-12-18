@@ -175,6 +175,14 @@ pub fn resolve_quantity(
     hard_increment: f64,
 ) -> Option<f64> {
     if let Some(q) = trade.quantity {
+        // A planned quantity still has to respect the lot: IBKR rejects
+        // fractional orders via the API (10243), so floor to whole lots.
+        let lot = if hard_increment > 0.0 {
+            hard_increment
+        } else {
+            1.0
+        };
+        let q = (q / lot).floor() * lot;
         return (q > 0.0).then_some(q);
     }
     let amount = trade.amount_eur?;
@@ -330,7 +338,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     &sec.currency,
                     price,
                     &rates,
-                    sec.size_increment.unwrap_or(0.0),
+                    crate::securities::effective_step(&sec),
                 ) else {
                     eprintln!(
                         "executor: cannot size conid {} at price {price}, skipped",
@@ -606,15 +614,17 @@ mod tests {
             [(("HKD".to_string(), "EUR".to_string()), 0.12)]
                 .into_iter()
                 .collect();
-        // planned quantity wins
+        // planned quantity wins, but is floored to the lot: 7.5 with lot 1 -> 7
         let t = PlannedTrade {
             conid: 1,
             side: OrderAction::Buy,
-            quantity: Some(7.0),
+            quantity: Some(7.5),
             amount_eur: Some(1000.0),
             reason: "plan".into(),
         };
-        assert_eq!(resolve_quantity(&t, "HKD", 55.0, &rates, 100.0), Some(7.0));
+        assert_eq!(resolve_quantity(&t, "HKD", 55.0, &rates, 1.0), Some(7.0));
+        // planned quantity below one lot rounds to zero -> not placeable
+        assert_eq!(resolve_quantity(&t, "HKD", 55.0, &rates, 100.0), None);
         // no planned qty: 600 EUR at 0.12 HKD->EUR = 5000 HKD at 50 HKD = 100 shares,
         // floored into 100-share lots -> 100
         let t = PlannedTrade {

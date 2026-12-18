@@ -1680,7 +1680,11 @@ pub fn plan_job(db_path: String) -> Job {
                         conviction: ratings.get(&conid).copied(),
                         signal: signals.get(&conid).cloned(),
                         price_eur,
-                        hard_increment: sec.size_increment.unwrap_or(0.0001),
+                        // The lot to round quantities to: the suggested size
+                        // increment (board lot), never finer than the hard
+                        // increment — not the price tick, which would leave
+                        // fractional share counts IBKR rejects with 10243.
+                        hard_increment: crate::securities::effective_step(sec),
                         quantity,
                         average_cost_eur,
                         state: states.get(&conid).cloned().unwrap_or(PositionState {
