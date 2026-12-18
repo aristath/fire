@@ -51,6 +51,22 @@ pub const IDEAL_CASH_VALUE: &str = "ideal_cash_value";
 /// every order at the broker seam; only an explicit `live` allows trades.
 pub const TRADING_MODE: &str = "trading_mode";
 
+/// UI: the color theme — `"system"` (default), `"latte"` or `"mocha"`.
+/// `"system"` follows the OS preference, resolved client-side so the page
+/// never paints in the wrong theme before Alpine loads.
+pub const UI_THEME: &str = "ui_theme";
+/// The theme values the write door accepts; anything else reads as "system".
+pub const UI_THEMES: [&str; 3] = ["system", "latte", "mocha"];
+
+/// UI: how often the page polls the API, in seconds; 0 disables polling.
+pub const UI_REFRESH_SECONDS: &str = "ui_refresh_seconds";
+/// The poll interval the UI starts with when nothing is stored: often enough
+/// to feel live, slow enough to leave the per-request broker connections
+/// alone.
+pub const DEFAULT_UI_REFRESH_SECONDS: u64 = 30;
+/// The largest poll interval accepted; a day is plenty for a background tab.
+pub const MAX_UI_REFRESH_SECONDS: u64 = 86_400;
+
 /// The stored mode, parsed fail-safe: missing or unknown values are research.
 pub fn get_trading_mode(conn: &Connection) -> crate::broker::TradingMode {
     get(conn, TRADING_MODE)
@@ -65,6 +81,35 @@ pub fn set_trading_mode(
     mode: crate::broker::TradingMode,
 ) -> rusqlite::Result<()> {
     set(conn, TRADING_MODE, mode.as_str())
+}
+
+/// The stored UI theme, parsed fail-safe: missing or unknown values are
+/// "system", never a half-valid theme string reaching the page.
+pub fn get_ui_theme(conn: &Connection) -> &'static str {
+    match get(conn, UI_THEME).as_deref() {
+        Some("latte") => "latte",
+        Some("mocha") => "mocha",
+        _ => "system",
+    }
+}
+
+/// Store the UI theme. Callers validate against [`UI_THEMES`] first.
+pub fn set_ui_theme(conn: &Connection, theme: &str) -> rusqlite::Result<()> {
+    set(conn, UI_THEME, theme)
+}
+
+/// The stored poll interval in seconds, parsed fail-safe: missing, unparsable
+/// or absurd values fall back to the default, and 0 (off) stays 0.
+pub fn get_ui_refresh_seconds(conn: &Connection) -> u64 {
+    get(conn, UI_REFRESH_SECONDS)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s <= MAX_UI_REFRESH_SECONDS)
+        .unwrap_or(DEFAULT_UI_REFRESH_SECONDS)
+}
+
+/// Store the poll interval. Callers validate the range first.
+pub fn set_ui_refresh_seconds(conn: &Connection, seconds: u64) -> rusqlite::Result<()> {
+    set(conn, UI_REFRESH_SECONDS, &seconds.to_string())
 }
 
 /// One setting's value, or None when unset.
@@ -134,5 +179,29 @@ mod tests {
         // garbage in the table still reads as research
         set(&conn, TRADING_MODE, "banana").unwrap();
         assert_eq!(get_trading_mode(&conn), TradingMode::Research);
+    }
+
+    /// UI prefs: defaults are system theme + the default poll interval, both
+    /// parse fail-safe, and both round-trip through the table.
+    #[test]
+    fn ui_prefs_default_round_trip_and_fail_safe() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        // unset -> system / default interval
+        assert_eq!(get_ui_theme(&conn), "system");
+        assert_eq!(get_ui_refresh_seconds(&conn), DEFAULT_UI_REFRESH_SECONDS);
+        // round trip
+        set_ui_theme(&conn, "mocha").unwrap();
+        set_ui_refresh_seconds(&conn, 0).unwrap();
+        assert_eq!(get_ui_theme(&conn), "mocha");
+        assert_eq!(get_ui_refresh_seconds(&conn), 0); // 0 (off) is kept, not defaulted
+                                                      // garbage reads as the safe defaults
+        set(&conn, UI_THEME, "banana").unwrap();
+        set(&conn, UI_REFRESH_SECONDS, "soon").unwrap();
+        assert_eq!(get_ui_theme(&conn), "system");
+        assert_eq!(get_ui_refresh_seconds(&conn), DEFAULT_UI_REFRESH_SECONDS);
+        // an absurd interval is clamped to the default by the read
+        set(&conn, UI_REFRESH_SECONDS, "999999999").unwrap();
+        assert_eq!(get_ui_refresh_seconds(&conn), DEFAULT_UI_REFRESH_SECONDS);
     }
 }

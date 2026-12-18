@@ -5,12 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>fire · securities</title>
   <script>
-    // Apply the persisted (or system-preferred) theme before anything paints.
+    // Apply the stored (or system-preferred) theme before anything paints.
+    // The server replaces __FIRE_UI_THEME__ with the theme from the settings
+    // table ("system" when unset), so the first paint is already themed.
     (function () {
-      var t = localStorage.getItem("fire-theme");
-      if (t !== "latte" && t !== "mocha") {
-        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "mocha" : "latte";
-      }
+      var stored = "__FIRE_UI_THEME__";
+      var t = stored === "latte" || stored === "mocha"
+        ? stored
+        : window.matchMedia("(prefers-color-scheme: dark)").matches ? "mocha" : "latte";
       document.documentElement.dataset.theme = t;
     })();
   </script>
@@ -55,6 +57,13 @@
     }
     header h1 { font-size: 16px; margin: 0; font-weight: 650; white-space: nowrap; }
     header h1 .fire { color: var(--peach); }
+    header select {
+      font: inherit; font-size: 12.5px;
+      background: var(--surface0); color: var(--text);
+      border: 1px solid var(--surface1); border-radius: 6px;
+      padding: 3px 6px;
+    }
+    header label.meta { display: flex; align-items: center; gap: 4px; cursor: pointer; }
     footer {
       display: flex; align-items: center; gap: 10px;
       padding: 8px 16px;
@@ -214,12 +223,21 @@
   </style>
   <script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
 </head>
-<body x-data="fire()" x-init="refresh(); loadFire(); loadIdeal(); loadSync(); loadPlannerInterval(); loadTradingMode(); loadConfig()">
-  <header>
+<body x-data="fire()" x-init="init()">
+  <header id="app-header">
     <h1><span class="fire">fire</span> · securities</h1>
     <span class="meta" x-show="rows.length" x-text="rows.length + ' securities'"></span>
     <span class="meta" x-show="lastUpdated" x-text="'updated ' + lastUpdated"></span>
+    <span class="meta" x-show="stale" style="color: var(--red)" title="the last poll failed — showing the last good data">stale</span>
     <span class="spacer"></span>
+    <label class="meta" title="Poll the API this often; off = manual refresh only. Saved in the settings table, not this browser.">auto
+      <select x-ref="refreshSelect" x-model.number="ui.refreshSeconds" @change="setRefresh(ui.refreshSeconds)">
+        <option :value="0">off</option>
+        <option :value="10">10s</option>
+        <option :value="30">30s</option>
+        <option :value="60">60s</option>
+      </select>
+    </label>
     <button @click="openAdd()">+ Add security</button>
     <button @click="refresh()" :disabled="loading" x-text="loading ? 'Loading…' : 'Refresh'"></button>
     <button @click="toggleTheme()" x-text="theme === 'mocha' ? '🌻 Latte' : '🌿 Mocha'"></button>
@@ -252,7 +270,7 @@
       <span class="sep">·</span>
       <span x-text="syncedLabel()"></span>
     </div>
-    <div class="card fire">
+    <div class="card fire" id="card-fire">
       <div class="fire-grid">
         <label>Monthly deposit (€)<input type="number" step="any" x-model="fire.deposit"></label>
         <label>Retirement expenses / month (€)<input type="number" step="any" x-model="fire.expenses"></label>
@@ -264,7 +282,7 @@
         <div class="fire-out" x-text="fireLine()"></div>
       </template>
     </div>
-    <div class="card">
+    <div class="card" id="card-settings">
       <h2>Settings</h2>
       <p class="dim">Every address, path and credential lives here, in plain text by
       design: this app is local-only and you chose to see what is stored.
@@ -292,15 +310,16 @@
         <label>Gateway trading mode<input type="text" x-model="cfg.gateway_trading_mode"></label>
       </div>
       <p class="dim" x-show="cfgMsg" x-text="cfgMsg"></p>
+      <p class="dim" x-show="cfgPending != null" x-text="'settings changed elsewhere (v' + cfgPending + ') — applied when you click outside the fields'"></p>
       <button @click="saveConfig()">Save settings</button>
     </div>
-    <div class="card fire">
+    <div class="card fire" id="card-sync">
       <div class="fire-grid">
         <label>Broker sync every (min)<input type="number" min="1" step="1" x-model="syncInterval"></label>
         <button @click="saveSync()">Save</button>
       </div>
     </div>
-    <div class="card fire">
+    <div class="card fire" id="card-ideal">
       <div class="fire-grid">
         <label>Conviction gate <span x-text="ideal.threshold"></span>
           <input type="range" min="0" max="1" step="0.01" x-model.number="ideal.threshold" @input="previewIdeal()"></label>
@@ -319,7 +338,7 @@
         <button @click="saveIdeal()">Save</button>
       </div>
     </div>
-    <div class="card fire">
+    <div class="card fire" id="card-planner">
       <div class="fire-grid">
         <label>Replan every<input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"></label>
         <label>Unit<select x-model="plannerInterval.unit">
@@ -522,13 +541,144 @@
         added: [],
         _searchSeq: 0,
 
-        toggleTheme() {
-          this.setTheme(this.theme === "mocha" ? "latte" : "mocha");
+        // Live updates: one poll tick drives every loader, so nothing on the
+        // page needs a reload to change. The interval is a setting in the
+        // database (never localStorage); 0 means manual refresh only.
+        ui: { theme: "system", refreshSeconds: 30 },
+        pollTimer: null,
+        _pollInflight: false,
+        _themeLock: false,
+        _refreshLock: false,
+        _modeLock: false,
+        stale: false,
+        cfgLoaded: false,
+        cfgPending: null,
+
+        async init() {
+          await this.loadUi();
+          await Promise.allSettled([
+            this.refresh(), this.loadFire(), this.loadIdeal(), this.loadSync(),
+            this.loadPlannerInterval(), this.loadTradingMode(), this.loadConfig(),
+          ]);
+          this.startPolling();
+          // Poll only while the tab is visible; coming back refreshes at once.
+          document.addEventListener("visibilitychange", () => {
+            if (document.hidden) this.stopPolling();
+            else { this.startPolling(); this.refresh(); }
+          });
+          window.addEventListener("focus", () => this.refresh());
+          // If the OS theme flips while the stored pref is "system", follow it.
+          window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+            if (this.ui.theme === "system") this.applyTheme(this.resolveTheme("system"));
+          });
         },
-        setTheme(t) {
+        startPolling() {
+          this.stopPolling();
+          const secs = Number(this.ui.refreshSeconds) || 0;
+          if (secs > 0) this.pollTimer = setInterval(() => this.pollAll(), secs * 1000);
+        },
+        stopPolling() {
+          if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
+        },
+        restartPolling() { this.startPolling(); },
+        // One tick, every loader — the whole page live-updates. A slow or
+        // failing endpoint never blocks the others, and a tick still running
+        // when the next one fires is skipped.
+        async pollAll() {
+          if (this._pollInflight) return;
+          this._pollInflight = true;
+          try {
+            await Promise.allSettled([
+              this.refresh(),
+              this.loadTradingMode(),
+              this.loadConfig(),
+              this.loadIdeal(),
+              this.loadFire(),
+              this.loadSync(),
+              this.loadPlannerInterval(),
+              this.loadUi(),
+              this.loadWatchlist(),
+            ]);
+          } finally {
+            this._pollInflight = false;
+          }
+        },
+        async loadWatchlist() {
+          if (!this.addOpen) return; // only the open modal shows this list
+          try {
+            const r = await fetch("/api/watchlist");
+            const d = await r.json();
+            this.added = d.conids || [];
+          } catch (e) { /* the next tick retries */ }
+        },
+        async loadUi() {
+          try {
+            const r = await fetch("/api/ui");
+            const d = await r.json();
+            if (!this._themeLock && d.theme !== this.ui.theme) {
+              this.ui.theme = d.theme;
+              this.applyTheme(this.resolveTheme(d.theme));
+            }
+            if (!this._refreshLock && !this.editingIn("#app-header") &&
+                d.refresh_seconds !== this.ui.refreshSeconds) {
+              this.ui.refreshSeconds = d.refresh_seconds;
+              this.restartPolling();
+            }
+          } catch (e) { /* the next tick retries */ }
+        },
+        setRefresh(secs) {
+          this._refreshLock = true;
+          fetch("/api/ui", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ refresh_seconds: Number(secs) }),
+          })
+            .then(async (r) => {
+              if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+              return r.json();
+            })
+            .then((d) => {
+              this.ui.refreshSeconds = d.refresh_seconds;
+              this.restartPolling();
+            })
+            .catch((e) => alert("could not save the refresh interval: " + e))
+            .finally(() => { this._refreshLock = false; });
+        },
+        // True while the user is typing in a field inside the given element —
+        // a poll must not overwrite a half-edited value. Buttons (Save etc.)
+        // do not count: after clicking one, the fresh values should apply.
+        editingIn(sel) {
+          const el = document.activeElement;
+          return !!(el && el.closest && el.closest(sel) && el.closest("input, select, textarea"));
+        },
+
+        toggleTheme() {
+          const next = this.theme === "mocha" ? "latte" : "mocha";
+          this._themeLock = true;
+          fetch("/api/ui", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ theme: next }),
+          })
+            .then(async (r) => {
+              if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+              return r.json();
+            })
+            .then((d) => {
+              this.ui.theme = d.theme;
+              this.applyTheme(this.resolveTheme(d.theme));
+            })
+            .catch((e) => alert("could not save the theme: " + e))
+            .finally(() => { this._themeLock = false; });
+        },
+        resolveTheme(stored) {
+          return stored === "latte" || stored === "mocha"
+            ? stored
+            : window.matchMedia("(prefers-color-scheme: dark)").matches ? "mocha" : "latte";
+        },
+        applyTheme(t) {
           this.theme = t;
           document.documentElement.dataset.theme = t;
-          localStorage.setItem("fire-theme", t);
         },
 
         openAdd() {
@@ -706,7 +856,8 @@
         async loadPlannerInterval() {
           try {
             const res = await fetch("/api/planner");
-            this.plannerInterval = await res.json();
+            const data = await res.json();
+            if (!this.editingIn("#card-planner")) this.plannerInterval = data;
           } catch (e) {
             /* the next load shows the truth */
           }
@@ -726,7 +877,8 @@
         async loadTradingMode() {
           try {
             const r = await fetch("/api/trading-mode");
-            if (r.ok) this.tradingMode = (await r.json()).mode;
+            // A poll must not flip the badge back while a toggle is in flight.
+            if (r.ok && !this._modeLock) this.tradingMode = (await r.json()).mode;
           } catch (e) { /* the footer keeps the safe default */ }
         },
         async setVenue(row) {
@@ -777,6 +929,7 @@
               !confirm("Switch fire to LIVE? Orders will be placed on the real IBKR account.")) {
             return;
           }
+          this._modeLock = true;
           try {
             const r = await fetch("/api/trading-mode", {
               method: "PUT",
@@ -785,12 +938,13 @@
             });
             if (r.ok) this.tradingMode = (await r.json()).mode;
           } catch (e) { /* the next load shows the truth */ }
+          finally { this._modeLock = false; }
         },
         async loadSync() {
           try {
             const res = await fetch("/api/sync");
             const data = await res.json();
-            this.syncInterval = data.interval_minutes;
+            if (!this.editingIn("#card-sync")) this.syncInterval = data.interval_minutes;
           } catch (e) {
             /* the next load shows the truth */
           }
@@ -811,11 +965,16 @@
           try {
             const res = await fetch("/api/ideal");
             const data = await res.json();
-            this.ideal.threshold = data.params.threshold;
-            this.ideal.strength = data.params.strength;
-            this.ideal.maxCap = data.params.max_cap_pct;
-            this.ideal.cashMode = data.params.cash_mode;
-            this.ideal.cashValue = data.params.cash_value;
+            // The weights move server-side (conviction jobs) and always
+            // refresh; the sliders only move through this card's Save, so a
+            // poll must not drag them while the user is editing.
+            if (!this.editingIn("#card-ideal")) {
+              this.ideal.threshold = data.params.threshold;
+              this.ideal.strength = data.params.strength;
+              this.ideal.maxCap = data.params.max_cap_pct;
+              this.ideal.cashMode = data.params.cash_mode;
+              this.ideal.cashValue = data.params.cash_value;
+            }
             this.idealWeights = data.weights;
           } catch (e) {
             /* the next load shows the truth */
@@ -862,11 +1021,15 @@
             const res = await fetch("/api/fire");
             const data = await res.json();
             this.fireView = data;
-            const num = (v) => (v === null || v === undefined ? "" : String(v));
-            this.fire.deposit = num(data.inputs.monthly_deposit_eur);
-            this.fire.expenses = num(data.inputs.monthly_expenses_eur);
-            this.fire.inflation = num(data.inputs.inflation_pct);
-            this.fire.return = num(data.inputs.return_pct);
+            // The computed line always refreshes; the four input fields only
+            // when the user is not editing them right now.
+            if (!this.editingIn("#card-fire")) {
+              const num = (v) => (v === null || v === undefined ? "" : String(v));
+              this.fire.deposit = num(data.inputs.monthly_deposit_eur);
+              this.fire.expenses = num(data.inputs.monthly_expenses_eur);
+              this.fire.inflation = num(data.inputs.inflation_pct);
+              this.fire.return = num(data.inputs.return_pct);
+            }
           } catch (e) {
             this.fireView = null;
           }
@@ -911,9 +1074,19 @@
             const res = await fetch("/api/config");
             if (!res.ok) throw new Error("config unreadable");
             const body = await res.json();
+            // The feed is versioned: an unchanged version means nothing to do.
+            if (this.cfgLoaded && body.version === this.cfgVersion) return;
+            if (this.cfgLoaded && this.editingIn("#card-settings")) {
+              // Changed elsewhere while the user is editing: do not clobber
+              // half-typed values — note it and apply once editing stops.
+              this.cfgPending = body.version;
+              return;
+            }
             this.cfg = {};
             for (const [k, v] of body.pairs) this.cfg[k] = v;
             this.cfgVersion = body.version;
+            this.cfgLoaded = true;
+            this.cfgPending = null;
             this.cfgMsg = "";
           } catch (e) {
             this.cfgMsg =
@@ -952,6 +1125,7 @@
           }
         },
         async refresh() {
+          if (this.loading) return; // a poll and a manual refresh never overlap
           this.loading = true;
           try {
             const res = await fetch("/api/securities");
@@ -972,8 +1146,12 @@
             this.planTotal = planData.plan_total_eur;
             this.ratesError = data.rates_error;
             this.lastUpdated = new Date().toLocaleTimeString();
+            this.stale = false;
           } catch (err) {
-            this.liveError = String(err);
+            // A failed poll keeps the last good data and just flags stale;
+            // only the very first load surfaces the error as a banner.
+            this.stale = true;
+            if (!this.lastUpdated) this.liveError = String(err);
           } finally {
             this.loading = false;
           }

@@ -1,9 +1,12 @@
 //! The web UI server.
 //!
-//! A tiny Axum app with four routes:
+//! A tiny Axum app. The page plus a JSON API:
 //!
 //! - `GET /`                 the Alpine.js page (embedded at compile time, so
-//!   the binary has no runtime file dependencies)
+//!   the binary has no runtime file dependencies); the stored UI theme is
+//!   injected into it so the first paint is already themed
+//! - `GET/PUT /api/ui`       the UI's own preferences (theme, poll interval),
+//!   stored in the `settings` table — the page keeps nothing in localStorage
 //! - `GET /api/securities`   everything fire knows about its holdings, as JSON
 //! - `GET /api/search?q=`    security search (ticker prefix, company name, or
 //!   ISIN) for the add-security modal
@@ -173,6 +176,7 @@ fn router(state: AppState) -> Router {
             "/api/trading-mode",
             get(trading_mode_api).put(set_trading_mode_api),
         )
+        .route("/api/ui", get(ui_prefs_api).put(set_ui_prefs_api))
         .with_state(state)
 }
 
@@ -188,7 +192,12 @@ pub async fn serve(listener: TcpListener, db_path: String, broker_addr: String) 
     }
 }
 
-async fn index() -> impl axum::response::IntoResponse {
+/// The placeholder in the page's inline theme script that the stored theme
+/// replaces at serve time; if left unreplaced the script falls back to the
+/// OS preference.
+const UI_THEME_PLACEHOLDER: &str = "__FIRE_UI_THEME__";
+
+async fn index(State(state): State<AppState>) -> (axum::http::HeaderMap, Html<String>) {
     // The page is embedded at compile time and changes often; never let a
     // browser keep a stale copy of it.
     let mut headers = axum::http::HeaderMap::new();
@@ -196,7 +205,18 @@ async fn index() -> impl axum::response::IntoResponse {
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
-    (headers, Html(INDEX_HTML))
+    // Inject the stored theme so the very first paint is already themed —
+    // reading it client-side from the API would flash the wrong theme.
+    // The value is fail-safe ("system" at worst) and validated to one of
+    // three words, so it cannot break out of the string literal.
+    let theme = Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()
+        .map(|conn| settings::get_ui_theme(&conn))
+        .unwrap_or("system");
+    (
+        headers,
+        Html(INDEX_HTML.replace(UI_THEME_PLACEHOLDER, theme)),
+    )
 }
 
 /// The price a row shows, and where it came from: the broker's live feed when
@@ -1219,6 +1239,85 @@ async fn trading_mode_api(State(state): State<AppState>) -> Json<TradingModeResp
     })
 }
 
+/// The UI's own preferences as the page reads them: the theme and how often
+/// it polls, both fail-safe defaults when nothing is stored or the database
+/// cannot be opened.
+#[derive(Serialize, Debug)]
+struct UiPrefsResponse {
+    theme: String,
+    refresh_seconds: u64,
+}
+
+async fn ui_prefs_api(State(state): State<AppState>) -> Json<UiPrefsResponse> {
+    let (theme, refresh_seconds) =
+        Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .map(|conn| {
+                (
+                    settings::get_ui_theme(&conn).to_string(),
+                    settings::get_ui_refresh_seconds(&conn),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    settings::UI_THEMES[0].to_string(),
+                    settings::DEFAULT_UI_REFRESH_SECONDS,
+                )
+            });
+    Json(UiPrefsResponse {
+        theme,
+        refresh_seconds,
+    })
+}
+
+/// Partial update: only the fields present are written, everything else keeps
+/// its stored value.
+#[derive(Deserialize)]
+struct UiPrefsRequest {
+    theme: Option<String>,
+    refresh_seconds: Option<u64>,
+}
+
+/// The write door for the UI prefs: invalid values are a 400, never coerced.
+async fn set_ui_prefs_api(
+    State(state): State<AppState>,
+    Json(req): Json<UiPrefsRequest>,
+) -> Result<Json<UiPrefsResponse>, (StatusCode, String)> {
+    if let Some(theme) = &req.theme {
+        if !settings::UI_THEMES.contains(&theme.as_str()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "theme must be \"system\", \"latte\" or \"mocha\"".to_string(),
+            ));
+        }
+    }
+    if let Some(secs) = req.refresh_seconds {
+        if secs > settings::MAX_UI_REFRESH_SECONDS {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "refresh_seconds must be 0 (off) or at most {secs_max}",
+                    secs_max = settings::MAX_UI_REFRESH_SECONDS
+                ),
+            ));
+        }
+    }
+    match Connection::open(&state.db_path) {
+        Ok(conn) => {
+            if let Some(theme) = &req.theme {
+                settings::set_ui_theme(&conn, theme)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+            if let Some(secs) = req.refresh_seconds {
+                settings::set_ui_refresh_seconds(&conn, secs)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+        }
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+    Ok(Json(ui_prefs_api(State(state)).await.0))
+}
+
 #[derive(Deserialize)]
 struct TradingModeRequest {
     mode: String,
@@ -1671,5 +1770,69 @@ mod config_api_tests {
             set_config_api(State(state), Json(ConfigSave { values, version: 0 })).await;
         assert_eq!(code, axum::http::StatusCode::OK);
         assert_eq!(body["stored"], serde_json::json!(1));
+    }
+
+    #[tokio::test]
+    async fn ui_prefs_default_round_trip_and_refuse_bad_values() {
+        let state = state_at(&tmp("ui"));
+        // Defaults: system theme, default poll interval.
+        let Json(prefs) = ui_prefs_api(State(state.clone())).await;
+        assert_eq!(prefs.theme, "system");
+        assert_eq!(prefs.refresh_seconds, settings::DEFAULT_UI_REFRESH_SECONDS);
+
+        // Round trip, partial update.
+        let prefs = set_ui_prefs_api(
+            State(state.clone()),
+            Json(UiPrefsRequest {
+                theme: Some("mocha".to_string()),
+                refresh_seconds: Some(0),
+            }),
+        )
+        .await
+        .expect("valid prefs are accepted")
+        .0;
+        assert_eq!(prefs.theme, "mocha");
+        assert_eq!(prefs.refresh_seconds, 0);
+        let Json(prefs) = ui_prefs_api(State(state.clone())).await;
+        assert_eq!(prefs.theme, "mocha");
+        assert_eq!(prefs.refresh_seconds, 0);
+
+        // Bad theme and an absurd interval are refused, nothing stored.
+        let err = set_ui_prefs_api(
+            State(state.clone()),
+            Json(UiPrefsRequest {
+                theme: Some("banana".to_string()),
+                refresh_seconds: None,
+            }),
+        )
+        .await
+        .expect_err("bad theme refused");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        let err = set_ui_prefs_api(
+            State(state),
+            Json(UiPrefsRequest {
+                theme: None,
+                refresh_seconds: Some(settings::MAX_UI_REFRESH_SECONDS + 1),
+            }),
+        )
+        .await
+        .expect_err("absurd interval refused");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn index_injects_the_stored_theme_into_the_page() {
+        let state = state_at(&tmp("index-theme"));
+        // Default: the placeholder is replaced with "system".
+        let (_headers, Html(html)) = index(State(state.clone())).await;
+        assert!(!html.contains(UI_THEME_PLACEHOLDER));
+        assert!(html.contains("\"system\""));
+
+        // A stored theme reaches the inline script verbatim.
+        let conn = Connection::open(&state.db_path).unwrap();
+        settings::set_ui_theme(&conn, "latte").unwrap();
+        drop(conn);
+        let (_headers, Html(html)) = index(State(state)).await;
+        assert!(html.contains("var stored = \"latte\";"));
     }
 }
