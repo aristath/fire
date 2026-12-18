@@ -41,12 +41,24 @@
     }
 
     * { box-sizing: border-box; }
+    /* Type scale: 1.25 per step, floor 1rem — the only font sizes in the
+       UI, as variables; everything inherits the body's --step-0. */
+    :root {
+      --step-0: 1rem;
+      --step-1: calc(var(--step-0) * 1.25);
+      --step-2: calc(var(--step-1) * 1.25);
+    }
+
     body {
       margin: 0;
       background: var(--crust);
       color: var(--text);
-      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+      font: var(--step-0)/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
     }
+
+    h1 { font-size: var(--step-2); }
+    h2 { font-size: var(--step-1); }
+    h3 { font-size: var(--step-0); }
 
     header {
       display: flex; align-items: center; gap: 12px;
@@ -55,10 +67,10 @@
       border-bottom: 1px solid var(--surface0);
       position: sticky; top: 0; z-index: 10;
     }
-    header h1 { font-size: 16px; margin: 0; font-weight: 650; white-space: nowrap; }
+    header h1 { margin: 0; font-weight: 650; white-space: nowrap; }
     header h1 .fire { color: var(--peach); }
     header select {
-      font: inherit; font-size: 12.5px;
+      font: inherit;
       background: var(--surface0); color: var(--text);
       border: 1px solid var(--surface1); border-radius: 6px;
       padding: 3px 6px;
@@ -70,23 +82,22 @@
       background: var(--mantle);
       border-top: 1px solid var(--surface0);
       position: sticky; bottom: 0;
-      font-size: 12.5px;
     }
     footer .mode-badge { font-weight: 700; letter-spacing: 0.04em; }
     footer .mode-badge.live { color: var(--red); }
     footer .mode-badge.research { color: var(--green); }
-    .meta { color: var(--subtext0); font-size: 12.5px; white-space: nowrap; }
+    .meta { color: var(--subtext0); white-space: nowrap; }
     .spacer { flex: 1; }
     .stats { display: flex; gap: 0.5rem; align-items: baseline; margin-bottom: 1rem; flex-wrap: wrap; }
     .stats .sep { opacity: 0.4; }
     .fire-grid { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 0.6rem; }
-    .fire-grid label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.8rem; }
+    .fire-grid label { display: flex; flex-direction: column; gap: 0.2rem; }
     .fire-grid input { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .fire-grid input[type="range"] { width: 10rem; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
     .fire-grid select { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
 
     .cfg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 0.6rem 1rem; margin: 0.6rem 0; }
-    .cfg-grid label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; }
+    .cfg-grid label { display: flex; flex-direction: column; gap: 0.2rem; }
     .cfg-grid input { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .cash-row { display: flex; gap: 0.3rem; align-items: center; }
     .cash-row select { width: 4.5rem; }
@@ -95,7 +106,6 @@
     th.sortable { cursor: pointer; user-select: none; }
     th.sortable:hover { color: var(--accent); }
     th.sortable .arrow { opacity: 0.8; }
-    .fire-out { font-size: 0.95rem; }
     /* The per-security sparkline — a port of Sentinel's sentinel-chart.js:
        a hand-rolled SVG line in a fixed 200x50 viewBox, colors from the theme
        so they follow the latte/mocha switch. */
@@ -117,18 +127,16 @@
     .modal.wide { width: min(760px, 100%); }
     .detail-body { overflow-y: auto; padding: 12px 14px 14px; }
     .detail-body h3 {
-      font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em;
-      color: var(--subtext0); margin: 14px 0 6px;
+      text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--subtext0); margin: 16px 0 6px; padding-top: 12px;
+      border-top: 1px solid var(--surface0); /* separator between sections */
     }
-    .detail-body h3:first-child { margin-top: 0; }
-    .detail-grid {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
-      gap: 7px 16px;
-    }
+    .detail-body h3:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+    .detail-grid { display: flex; flex-direction: column; gap: 7px; }
     .kv { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-    .kv .k { font-size: 11.5px; color: var(--subtext0); }
-    .kv .v { font-size: 13.5px; overflow-wrap: break-word; }
-    .reason { font-size: 12.5px; color: var(--subtext1); margin: 2px 0 0; }
+    .kv .k { color: var(--subtext0); }
+    .kv .v { overflow-wrap: break-word; }
+    .reason { color: var(--subtext1); margin: 2px 0 0; }
     .detail-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
     button {
@@ -137,7 +145,7 @@
       border: 1px solid var(--surface1);
       border-radius: 7px;
       padding: 5px 12px;
-      font: inherit; font-size: 13px;
+      font: inherit;
       cursor: pointer;
       white-space: nowrap;
     }
@@ -152,7 +160,6 @@
       border-left: 3px solid var(--peach);
       border-radius: 8px;
       color: var(--subtext1);
-      font-size: 13px;
     }
 
     main { padding: 16px; }
@@ -164,7 +171,14 @@
       margin: 1rem 0;
       padding: 0.5rem;
     }
-    table { border-collapse: collapse; width: 100%; }
+    .card h2 {
+      font-weight: 650;
+      color: var(--subtext1);
+      margin: 0 0 8px;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    button.cog { padding: 2px 9px; }
+    table { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
     th, td {
       padding: 6px 10px;
       text-align: left;
@@ -173,7 +187,6 @@
     thead th {
       background: var(--mantle);
       border-bottom: 1px solid var(--surface1);
-      font-size: 12px;
       font-weight: 600;
       color: var(--subtext1);
       text-transform: uppercase;
@@ -197,14 +210,17 @@
     .badge {
       display: inline-flex; align-items: baseline; gap: 6px;
       padding: 3px 10px; border-radius: 999px;
-      font-size: 12.5px; font-weight: 700; letter-spacing: 0.03em;
+      font-weight: 700; letter-spacing: 0.03em;
       border: 1px solid transparent;
     }
     .badge .who { font-weight: 650; }
     .badge .what { font-weight: 500; opacity: 0.9; }
+    .badge .countdown { font-size: 0.7rem; font-weight: 500; opacity: 0.85; }
     .badge.buy  { color: var(--green); border-color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
     .badge.sell { color: var(--red);   border-color: var(--red);   background: color-mix(in srgb, var(--red) 12%, transparent); }
     .badge.next { outline: 2px solid var(--peach); outline-offset: 1px; }
+    details.executed { margin-top: 0.5rem; }
+    details.executed summary { cursor: pointer; color: var(--subtext0); }
 
     /* Add-security modal */
     .modal-overlay {
@@ -240,7 +256,7 @@
       font: inherit;
     }
     .modal input:focus { outline: 2px solid var(--lavender); outline-offset: -1px; }
-    .modal-note { padding: 5px 14px 0; font-size: 12.5px; color: var(--subtext0); }
+    .modal-note { padding: 5px 14px 0; color: var(--subtext0); }
     .modal-note.err { color: var(--red); }
     .modal-note.ok { color: var(--green); }
     .modal-hits {
@@ -258,8 +274,8 @@
     }
     .hit:hover:not(:disabled) { background: var(--surface0); }
     .hit-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-    .hit-venue { color: var(--subtext0); font-size: 12px; }
-    .hit-added { color: var(--green); font-size: 12px; }
+    .hit-venue { color: var(--subtext0); }
+    .hit-added { color: var(--green); }
   </style>
   <script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
 </head>
@@ -278,6 +294,7 @@
         <option :value="60">60s</option>
       </select>
     </label>
+    <button @click="openSettings()">Settings</button>
     <button @click="openAdd()">+ Add security</button>
     <button @click="refresh()" :disabled="loading" x-text="loading ? 'Loading…' : 'Refresh'"></button>
     <button @click="toggleTheme()" x-text="theme === 'mocha' ? '🌻 Latte' : '🌿 Mocha'"></button>
