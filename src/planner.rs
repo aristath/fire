@@ -2264,7 +2264,7 @@ mod waterfall_scaling_tests {
     use super::tests::{entry, input};
     use super::*;
 
-    /// The ZZZ scenario: the top-ranked buy's whole gap (€1,894) exceeds the
+    /// The fractional-lot scenario: the top-ranked buy's whole gap (€1,894) exceeds the
     /// €460.45 budget. With fractional (0.0001) lots the planner must scale
     /// the buy down to what fits — fixed fee included — not skip it.
     #[test]

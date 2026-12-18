@@ -406,7 +406,7 @@ mod venue_tests {
         conn.execute(
             "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
                 category, subcategory, stock_type, exchange, currency, time_zone_id)
-             VALUES (1, 'ZZZ', 'ZZ0000000001', 'ZZZ Oyj', 'STK', 'Tech', 'Hardware', '',
+             VALUES (1, 'ZZZ', 'ZZ0000000001', 'Test Oyj', 'STK', 'Tech', 'Hardware', '',
                 'COMMON', 'HEX', 'EUR', 'EET')",
             [],
         )
