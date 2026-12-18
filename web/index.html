@@ -347,6 +347,7 @@
           <option value="hours">hours</option>
         </select></label>
         <label>Min trade €<input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></label>
+        <label>Trade window min<input type="number" min="1" max="1440" step="1" x-model.number="executorMinutes"></label>
         <button @click="savePlannerInterval()">Save</button>
       </div>
       <div class="trade-seq" x-show="executionSequence().length">
@@ -521,6 +522,7 @@
         projectedDeposits: 0,
         planTotal: 0,
         plannerInterval: { value: 24, unit: "hours", min_trade_value: 300 },
+        executorMinutes: 30,
         cfg: {},
         cfgVersion: 0,
         cfgMsg: "",
@@ -558,7 +560,8 @@
           await this.loadUi();
           await Promise.allSettled([
             this.refresh(), this.loadFire(), this.loadIdeal(), this.loadSync(),
-            this.loadPlannerInterval(), this.loadTradingMode(), this.loadConfig(),
+            this.loadPlannerInterval(), this.loadExecutor(), this.loadTradingMode(),
+            this.loadConfig(),
           ]);
           this.startPolling();
           // Poll only while the tab is visible; coming back refreshes at once.
@@ -596,6 +599,7 @@
               this.loadFire(),
               this.loadSync(),
               this.loadPlannerInterval(),
+              this.loadExecutor(),
               this.loadUi(),
               this.loadWatchlist(),
             ]);
@@ -862,6 +866,15 @@
             /* the next load shows the truth */
           }
         },
+        async loadExecutor() {
+          try {
+            const res = await fetch("/api/executor");
+            const data = await res.json();
+            if (!this.editingIn("#card-planner")) this.executorMinutes = data.minutes;
+          } catch (e) {
+            /* the next load shows the truth */
+          }
+        },
         async savePlannerInterval() {
           try {
             await fetch("/api/planner", {
@@ -869,7 +882,13 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(this.plannerInterval),
             });
+            await fetch("/api/executor", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ minutes: this.executorMinutes }),
+            });
             this.loadPlannerInterval();
+            this.loadExecutor();
           } catch (e) {
             /* the next load shows the truth */
           }

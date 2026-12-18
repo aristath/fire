@@ -1,7 +1,7 @@
 //! The executor — the only place fire turns a plan into an order.
 //!
 //! Sentinel's safety model, kept whole:
-//! - **one trade per window** (a configurable interval, default 24h);
+//! - **one trade per window** (a configurable interval, default 30m);
 //! - **sells before buys** — the window's one trade is the biggest planned
 //!   sell if any, else the biggest planned buy;
 //! - **the broker confirms every fill** — after `await_fill`, the fill is
@@ -32,9 +32,10 @@ use crate::settings;
 /// This job's API client id — unique per connection, per the gateway.
 const CLIENT_ID: i32 = 134;
 
-/// How often a trade window opens, in hours; 0 means only at startup.
-pub const INTERVAL_HOURS: &str = "executor_interval_hours";
-pub const DEFAULT_INTERVAL_HOURS: i64 = 24;
+/// How often a trade window opens, in minutes; the door accepts 1..=1440
+/// and anything else reads as the default.
+pub const INTERVAL_MINUTES: &str = "executor_interval_minutes";
+pub const DEFAULT_INTERVAL_MINUTES: i64 = 30;
 /// When the last window's trade was attempted, unix seconds.
 pub const LAST_RUN: &str = "executor_last_run";
 /// How long to wait for a placed order to fill before cancelling it.
@@ -235,6 +236,36 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether a trade window is open: the first window opens at once; after
+/// that, once `minutes * 60` seconds have passed since the last attempt. A
+/// degenerate interval never opens one — the second lock behind the door's
+/// validation.
+pub fn window_due(last: Option<i64>, now: i64, minutes: i64) -> bool {
+    match last {
+        None => true,
+        Some(t) => minutes > 0 && now.saturating_sub(t) >= minutes.saturating_mul(60),
+    }
+}
+
+/// The stored window in minutes: missing, unparseable or out of range reads
+/// as the default, so a hand-edited database cannot widen the window to one
+/// trade per tick.
+pub fn interval_minutes(conn: &Connection) -> i64 {
+    settings::get(conn, INTERVAL_MINUTES)
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|m| (1..=1440).contains(m))
+        .unwrap_or(DEFAULT_INTERVAL_MINUTES)
+}
+
+/// The hours key went away with the hours window: any stored row is dead.
+pub fn prune_removed_settings(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM settings WHERE key = 'executor_interval_hours'",
+        [],
+    )?;
+    Ok(())
+}
+
 fn setting_i64(conn: &Connection, key: &str, default: i64) -> i64 {
     settings::get(conn, key)
         .and_then(|v| v.parse::<i64>().ok())
@@ -258,12 +289,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                 planner::ensure_schema(&conn)?;
                 let now = now_secs();
                 let last = settings::get(&conn, LAST_RUN).and_then(|v| v.parse::<i64>().ok());
-                let interval = setting_i64(&conn, INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS) * 3600;
-                let due = match last {
-                    None => true,
-                    Some(t) => interval <= 0 || now - t >= interval,
-                };
-                if !due {
+                if !window_due(last, now, interval_minutes(&conn)) {
                     return Ok(());
                 }
 
@@ -618,6 +644,65 @@ mod tests {
         // rollover/time-stop do not raise the stage
         let r = advance_state_on_fill(&after_buy, OrderAction::Sell, "exit_momentum", 60.0, 4_000);
         assert_eq!(r.scaleout_stage, 0);
+    }
+
+    #[test]
+    fn window_due_pins_the_clock() {
+        // A fresh install opens its first window at once.
+        assert!(window_due(None, 1_000, 30));
+        // Pending: less than one window has passed since the last attempt.
+        assert!(!window_due(Some(1_000), 1_000 + 30 * 60 - 1, 30));
+        // Due: exactly one window passed, and far beyond it.
+        assert!(window_due(Some(1_000), 1_000 + 30 * 60, 30));
+        assert!(window_due(Some(1_000), 1_000 + 24 * 3600, 30));
+        // A degenerate interval never opens a window: the door refuses it,
+        // and this is the second lock.
+        assert!(!window_due(Some(1_000), i64::MAX, 0));
+        assert!(!window_due(Some(1_000), i64::MAX, -5));
+        // A garbage interval must not overflow the multiplication.
+        assert!(!window_due(Some(1_000), 2_000, i64::MAX));
+    }
+
+    #[test]
+    fn interval_minutes_falls_back_on_missing_or_bad_values() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::settings::ensure_schema(&conn).unwrap();
+        assert_eq!(interval_minutes(&conn), DEFAULT_INTERVAL_MINUTES);
+        for bad in ["0", "-5", "1441", "abc", ""] {
+            crate::settings::set(&conn, INTERVAL_MINUTES, bad).unwrap();
+            assert_eq!(interval_minutes(&conn), DEFAULT_INTERVAL_MINUTES, "{bad}");
+        }
+        for good in [1, 45, 1440] {
+            crate::settings::set(&conn, INTERVAL_MINUTES, &good.to_string()).unwrap();
+            assert_eq!(interval_minutes(&conn), good);
+        }
+    }
+
+    #[test]
+    fn prune_removes_the_dead_hours_key_and_nothing_else() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::settings::ensure_schema(&conn).unwrap();
+        crate::settings::set(&conn, "executor_interval_hours", "24").unwrap();
+        crate::settings::set(&conn, INTERVAL_MINUTES, "30").unwrap();
+        crate::settings::set(&conn, FILL_TIMEOUT_SECS, "300").unwrap();
+        prune_removed_settings(&conn).unwrap();
+        prune_removed_settings(&conn).unwrap(); // idempotent
+        let keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT key FROM settings ORDER BY key")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|k| k.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            keys,
+            vec![
+                "executor_fill_timeout_secs".to_string(),
+                "executor_interval_minutes".to_string()
+            ]
+        );
     }
 
     #[test]

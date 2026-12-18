@@ -170,6 +170,10 @@ fn router(state: AppState) -> Router {
             "/api/planner",
             get(planner_interval_api).put(set_planner_interval_api),
         )
+        .route(
+            "/api/executor",
+            get(executor_interval_api).put(set_executor_interval_api),
+        )
         .route("/api/ideal", get(ideal_api).put(set_ideal_api))
         .route("/api/config", get(config_api).put(set_config_api))
         .route(
@@ -1595,6 +1599,51 @@ async fn set_planner_interval_api(
     Json(planner_interval_api(State(state)).await.0)
 }
 
+#[derive(serde::Serialize)]
+struct ExecutorInterval {
+    minutes: i64,
+}
+
+#[derive(Deserialize)]
+struct ExecutorIntervalRequest {
+    minutes: i64,
+}
+
+async fn executor_interval_api(State(state): State<AppState>) -> Json<ExecutorInterval> {
+    match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => Json(ExecutorInterval {
+            minutes: crate::executor::interval_minutes(&conn),
+        }),
+        Err(e) => {
+            eprintln!("web: could not open database for executor interval: {e}");
+            Json(ExecutorInterval {
+                minutes: crate::executor::DEFAULT_INTERVAL_MINUTES,
+            })
+        }
+    }
+}
+
+async fn set_executor_interval_api(
+    State(state): State<AppState>,
+    Json(req): Json<ExecutorIntervalRequest>,
+) -> Json<ExecutorInterval> {
+    // Out of range is refused; the stored clock is whatever the last valid
+    // save said.
+    if (1..=1440).contains(&req.minutes) {
+        match Connection::open(&state.db_path) {
+            Ok(conn) => {
+                let _ = settings::set(
+                    &conn,
+                    crate::executor::INTERVAL_MINUTES,
+                    &req.minutes.to_string(),
+                );
+            }
+            Err(e) => eprintln!("web: could not open database for executor interval: {e}"),
+        }
+    }
+    Json(executor_interval_api(State(state)).await.0)
+}
+
 async fn config_api(
     State(state): State<AppState>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
@@ -1834,5 +1883,57 @@ mod config_api_tests {
         drop(conn);
         let (_headers, Html(html)) = index(State(state)).await;
         assert!(html.contains("var stored = \"latte\";"));
+    }
+}
+
+#[cfg(test)]
+mod executor_api_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn state_at(root: &std::path::Path) -> AppState {
+        let db = root.join("fire.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        crate::settings::ensure_schema(&conn).unwrap();
+        drop(conn);
+        AppState {
+            db_path: db.to_string_lossy().into_owned(),
+            broker_addr: "127.0.0.1:4001".to_string(),
+            next_slot: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("fire-web-tests").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn executor_door_defaults_validates_and_echoes() {
+        let state = state_at(&tmp("executor-door"));
+        // No stored row yet: the code default answers.
+        let Json(got) = executor_interval_api(State(state.clone())).await;
+        assert_eq!(got.minutes, crate::executor::DEFAULT_INTERVAL_MINUTES);
+
+        let Json(got) = set_executor_interval_api(
+            State(state.clone()),
+            Json(ExecutorIntervalRequest { minutes: 45 }),
+        )
+        .await;
+        assert_eq!(got.minutes, 45);
+
+        // Out of range is refused: the stored clock does not move.
+        for bad in [0i64, -5, 1441, i64::MAX] {
+            let Json(got) = set_executor_interval_api(
+                State(state.clone()),
+                Json(ExecutorIntervalRequest { minutes: bad }),
+            )
+            .await;
+            assert_eq!(got.minutes, 45, "bad {bad} was accepted");
+        }
+        let Json(got) = executor_interval_api(State(state)).await;
+        assert_eq!(got.minutes, 45);
     }
 }

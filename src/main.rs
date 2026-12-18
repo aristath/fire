@@ -89,6 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // rows are dead keys and are removed so the table holds only live settings.
     fire::planner::prune_removed_settings(&conn)
         .map_err(|e| format!("could not prune removed settings: {e}"))?;
+    fire::executor::prune_removed_settings(&conn)
+        .map_err(|e| format!("could not prune removed settings: {e}"))?;
     // The gateway container's env file is regenerated from the database on
     // every start, so file and database can never disagree. Failure here is
     // fatal on purpose: fire ships inside the repository, and a boot from
@@ -210,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&web_addr).await?;
     println!("fire · web UI at http://{web_addr}");
     println!(
-        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), timing_pipeline (6h), planner_plan (24h), executor (24h). Ctrl-C to stop."
+        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), timing_pipeline (6h), planner_plan (configurable), executor (configurable). Ctrl-C to stop."
     );
     tokio::spawn(web::serve(listener, db_path.clone(), addr));
     // A recreate that failed at save time gets its retry here — after the
