@@ -679,6 +679,21 @@ impl From<ibapi::Error> for BrokerError {
     }
 }
 
+/// Classify an error arriving on a `place_order` stream. A notice TWS
+/// classifies as an order rejection (10311 direct-route precaution, 201
+/// margin, 461 lot size, ...) means TWS discarded the order — no order
+/// exists at the broker, so the caller must not hot-retry the identical
+/// order; surface it as [`BrokerError::OrderRejected`] instead. Anything else
+/// is transient or unknown and keeps the generic mapping.
+fn order_stream_error(e: ibapi::Error) -> BrokerError {
+    if let ibapi::Error::Notice(n) = &e {
+        if n.is_order_rejection() {
+            return BrokerError::OrderRejected(format!("[{}] {}", n.code, n.message));
+        }
+    }
+    BrokerError::from(e)
+}
+
 impl Broker for IbkrBroker {
     async fn holdings(&self) -> Result<Vec<Position>, BrokerError> {
         // The account-updates feed carries the full position picture — quantity,
@@ -1072,12 +1087,16 @@ impl Broker for IbkrBroker {
         // broker has not committed to the order.
         let deadline = tokio::time::Instant::now() + ORDER_ACK_TIMEOUT;
         loop {
-            let item = tokio::time::timeout_at(deadline, stream.next())
-                .await
-                .map_err(|_| BrokerError::Timeout(format!("ack of order {order_id}")))?
-                .ok_or_else(|| {
-                    BrokerError::Other(format!("order {order_id} stream ended before ack"))
-                })??;
+            let item = match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(Ok(item))) => item,
+                Ok(Some(Err(e))) => return Err(order_stream_error(e)),
+                Ok(None) => {
+                    return Err(BrokerError::Other(format!(
+                        "order {order_id} stream ended before ack"
+                    )))
+                }
+                Err(_) => return Err(BrokerError::Timeout(format!("ack of order {order_id}"))),
+            };
             if let PlaceOrder::OrderStatus(s) = item {
                 if s.status.is_active() || s.status.is_terminal() {
                     // Dropping the stream releases the update subscription;
@@ -1701,5 +1720,48 @@ mod market_hours_tests {
     fn unknown_zone_is_an_error_not_a_guess() {
         let hours = vec!["20261216:0900-20261216:1745".to_string()];
         assert!(sessions_to_utc(&hours, "Mars/Olympus").is_err());
+    }
+
+    /// Order-stream errors: a TWS order-rejection notice (10311 direct-route
+    /// precaution, 201 margin, 461 lot size) maps to `OrderRejected` — the order
+    /// was discarded, no retry of the identical order is useful — while any
+    /// other error keeps the generic mapping.
+    #[test]
+    fn order_stream_errors_classify_rejections_apart() {
+        let notice = |code: i32, message: &str| {
+            ibapi::Error::Notice(ibapi::notices::Notice {
+                request_id: Some(7),
+                code,
+                message: message.to_string(),
+                error_time: None,
+                advanced_order_reject_json: None,
+            })
+        };
+        match order_stream_error(notice(10311, "directly routed to SBF")) {
+            BrokerError::OrderRejected(m) => assert!(m.contains("[10311]")),
+            other => panic!("10311 must classify as OrderRejected, got {other:?}"),
+        }
+        match order_stream_error(notice(201, "margin exceeded")) {
+            BrokerError::OrderRejected(m) => assert!(m.contains("[201]")),
+            other => panic!("201 must classify as OrderRejected, got {other:?}"),
+        }
+        // 200 on an order stream is also a rejection per the crate (the
+        // contract could not be resolved, so no order was created)...
+        match order_stream_error(notice(200, "no security definition")) {
+            BrokerError::OrderRejected(m) => assert!(m.contains("[200]")),
+            other => panic!("200 on an order stream is a rejection, got {other:?}"),
+        }
+        // ...while a connectivity notice is not.
+        match order_stream_error(notice(1100, "Connectivity between IB and TWS restored")) {
+            BrokerError::Other(m) => assert!(m.contains("[1100]")),
+            other => panic!("1100 is a system message, not a rejection, got {other:?}"),
+        }
+        match order_stream_error(ibapi::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "socket closed",
+        ))) {
+            BrokerError::Other(_) => {}
+            other => panic!("io errors stay generic, got {other:?}"),
+        }
     }
 }

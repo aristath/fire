@@ -339,10 +339,20 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     return Ok(());
                 };
                 // Market orders only, buys and sells alike — no limit price.
+                // Orders route via SMART: the venue override steers *reads*
+                // (history, prices, market_open — venues the account is
+                // subscribed to), never execution. Direct-routed orders are
+                // discarded with 10311 while the Gateway's API precaution
+                // blocks them, and SMART gets better fills anyway. See
+                // docs/design/order-routing.md.
+                let read_security = Security {
+                    symbol: sec.symbol.clone(),
+                    exchange: sec.exchange.clone(),
+                };
                 let order = TradeOrder {
                     security: Security {
                         symbol: sec.symbol.clone(),
-                        exchange: sec.exchange.clone(),
+                        exchange: "SMART".into(),
                     },
                     action: trade.side,
                     quantity,
@@ -359,7 +369,7 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                 // Guard: submit only while the security's own market is in
                 // regular session. Closed (or unknown) means defer — the
                 // window is not consumed, so the next tick retries.
-                let market_open = match broker.market_open(&order.security).await {
+                let market_open = match broker.market_open(&read_security).await {
                     Ok(open) => open,
                     Err(e) => {
                         eprintln!(
@@ -381,6 +391,21 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     Err(BrokerError::TradingDisabled) => {
                         println!(
                             "executor: mode is research — no order sent ({} {} {} market); plan kept for the next window",
+                            side_str(trade.side),
+                            quantity,
+                            sec.symbol
+                        );
+                        settings::set(&conn, LAST_RUN, &now.to_string())?;
+                        return Ok(());
+                    }
+                    Err(BrokerError::OrderRejected(msg)) => {
+                        // TWS discarded the order (10311 direct-route
+                        // precaution, 201 margin, 461 lot size, ...): no
+                        // order exists, so retrying the identical order every
+                        // minute is pointless — consume the window and retry
+                        // on the next one.
+                        eprintln!(
+                            "executor: order REJECTED by the broker ({} {} {} market): {msg} — no order exists; window consumed",
                             side_str(trade.side),
                             quantity,
                             sec.symbol

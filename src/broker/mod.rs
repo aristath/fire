@@ -522,6 +522,11 @@ pub enum BrokerError {
     /// The trading switch is not `live`: the call would have placed or
     /// cancelled an order, and research mode refuses all of those.
     TradingDisabled,
+    /// The broker discarded the order outright (TWS order-rejection codes:
+    /// 10311 direct-route precaution, 201 margin, 461 lot size, ...). No order
+    /// ever existed, so retrying the identical order immediately is pointless —
+    /// distinguish this from transient failures, which do retry.
+    OrderRejected(String),
     /// The broker did not answer within the adapter's own bound.
     Timeout(String),
     /// fire asked for something malformed (e.g. a non-positive history
@@ -541,6 +546,7 @@ impl std::fmt::Display for BrokerError {
                 f,
                 "trading disabled: mode is research — set the trading mode to live to place orders"
             ),
+            BrokerError::OrderRejected(m) => write!(f, "order rejected by the broker: {m}"),
             BrokerError::Timeout(m) => write!(f, "broker timeout: {m}"),
             BrokerError::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             BrokerError::Other(m) => write!(f, "broker error: {m}"),
