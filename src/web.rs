@@ -86,6 +86,22 @@ struct UiRow {
     conid: i32,
     symbol: String,
     long_name: String,
+    // Reference data from the `securities` table, served so the
+    // security-detail modal can show everything fire knows about a name.
+    isin: String,
+    cusip: Option<String>,
+    security_type: String,
+    industry: String,
+    category: String,
+    subcategory: String,
+    stock_type: String,
+    /// Primary listing venue, e.g. `"IBIS"`.
+    exchange: String,
+    /// Trading currency of the listing.
+    currency: String,
+    time_zone_id: String,
+    size_increment: Option<f64>,
+    suggested_size_increment: Option<f64>,
     // Live position data (broker); null when the broker is unreachable or no
     // FX rate exists for the position's currency. Monetary fields are all in
     // `DISPLAY_CURRENCY`, converted server-side.
@@ -655,6 +671,18 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 conid: d.conid,
                 symbol: d.symbol,
                 long_name: d.long_name,
+                isin: d.isin,
+                cusip: d.cusip,
+                security_type: d.security_type,
+                industry: d.industry,
+                category: d.category,
+                subcategory: d.subcategory,
+                stock_type: d.stock_type,
+                exchange: d.exchange,
+                currency: d.currency.clone(), // `series` below still borrows &d.currency
+                time_zone_id: d.time_zone_id,
+                size_increment: d.size_increment,
+                suggested_size_increment: d.suggested_size_increment,
                 quantity: pos.map(|p| p.quantity),
                 average_cost: pos.and_then(|p| to_eur(p.average_cost, &p.currency, &rates)),
                 market_price,
