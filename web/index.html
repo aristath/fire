@@ -271,7 +271,7 @@
 
   <template x-if="ratesError">
     <div class="banner">
-      Some values could not be converted to EUR.
+      Some values could not be converted to €.
       (<span x-text="ratesError"></span>)
     </div>
   </template>
@@ -415,7 +415,7 @@
             <th class="num sortable" @click="sortBy('qty')">Qty<span class="arrow" x-text="sort.key === 'qty' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('avg_cost')">Avg cost<span class="arrow" x-text="sort.key === 'avg_cost' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('price')">Price<span class="arrow" x-text="sort.key === 'price' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
-            <th class="num" title="recent daily closes in EUR; the dashed line is the average cost">Chart</th>
+            <th class="num" title="recent daily closes in €; the dashed line is the average cost">Chart</th>
             <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('timing')" title="the timing judgment of the moment">todo<span class="arrow" x-text="sort.key === 'timing' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
@@ -444,7 +444,7 @@
                   :title="r.price_source === 'stored' ? 'agent-sourced price, as of ' + new Date(r.price_as_of * 1000).toLocaleString() : ''"
                   x-text="money(r.market_price)"></td>
               <td class="num"
-                  :title="r.series ? r.series.length + ' recent daily closes in EUR — dashed line: average cost ' + money(r.average_cost) : 'no synced price history for this security yet'"
+                  :title="r.series ? r.series.length + ' recent daily closes in € — dashed line: average cost ' + money(r.average_cost) : 'no synced price history for this security yet'"
                   x-html="sparkline(r)"></td>
               <td class="num" x-text="money(r.market_value)"></td>
               <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
@@ -1248,6 +1248,13 @@
         score(n) {
           if (n === null || n === undefined) return "—";
           return Number(n).toFixed(2);
+        },
+        // A price in its own listing currency: € when the currency is the
+        // display one, the bare code otherwise ("€42.70" vs "42.70 USD").
+        priceCur(n, currency) {
+          if (n === null || n === undefined) return "—";
+          const s = Number(n).toFixed(2);
+          return currency === "EUR" ? "€" + s : s + " " + currency;
         },
         // Money: fixed 2 decimals in the display currency — every value
         // arrives converted from the server — euro symbol prepended after the
