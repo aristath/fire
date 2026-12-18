@@ -758,6 +758,20 @@ pub enum SellReason {
 }
 
 impl SellReason {
+    /// Human-readable prose for UIs; the stored tag stays the machine key.
+    pub fn label(&self) -> &'static str {
+        match self {
+            SellReason::Scaleout10 => "scale-out tranche 1 — position up at least 10%",
+            SellReason::Scaleout18 => "scale-out tranche 2 — position up at least 18%",
+            SellReason::MomentumRollover => {
+                "momentum rollover — 20-day momentum crossed below the 60-day after a gain"
+            }
+            SellReason::TimeStop => "time stop — held past the rotation window with gain under 10%",
+            SellReason::FundingRotation => "funding rotation — raising cash for planned buys",
+            SellReason::CashDeficit => "cash deficit repair — restoring the cash target",
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             SellReason::Scaleout10 => "scaleout_10",
@@ -780,6 +794,25 @@ impl SellReason {
             "cash_deficit_repair" => Some(SellReason::CashDeficit),
             _ => None,
         }
+    }
+}
+
+/// Any stored reason tag as prose for the UI. Sell tags go through
+/// [`SellReason::parse`] + [`SellReason::label`]; buy tags are matched here;
+/// unknown text passes through unchanged so nothing is ever hidden.
+pub fn humanize_reason(s: &str) -> String {
+    if let Some(r) = SellReason::parse(s) {
+        return r.label().to_string();
+    }
+    match s {
+        "entry_t1" => "entry tranche 1 — first staged buy of the drawdown ladder".to_string(),
+        "entry_t2" => "entry tranche 2 — second staged buy of the drawdown ladder".to_string(),
+        "entry_t3" => "entry tranche 3 — final staged buy of the drawdown ladder".to_string(),
+        "rebalance_buy" => "rebalance buy — toward the ideal weight".to_string(),
+        "convergence_fallback" => {
+            "convergence fallback — buying toward the goal with no timing signal".to_string()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -2365,5 +2398,27 @@ mod waterfall_scaling_tests {
                 .any(|s| s.conid == 2 && s.reason == SellReason::FundingRotation),
             "{out:?}"
         );
+    }
+
+    /// Every stored reason tag becomes prose; unknown tags pass through.
+    #[test]
+    fn humanize_reason_covers_every_known_tag() {
+        for (tag, label) in [
+            ("scaleout_10", SellReason::Scaleout10.label()),
+            ("scaleout_18", SellReason::Scaleout18.label()),
+            ("exit_momentum", SellReason::MomentumRollover.label()),
+            ("time_stop_rotation", SellReason::TimeStop.label()),
+            ("funding_rotation_sell", SellReason::FundingRotation.label()),
+            ("cash_deficit_repair", SellReason::CashDeficit.label()),
+        ] {
+            assert_eq!(humanize_reason(tag), label, "sell tag {tag}");
+            assert!(!label.is_empty());
+        }
+        assert!(humanize_reason("entry_t3").contains("tranche 3"));
+        assert!(humanize_reason("entry_t1").contains("tranche 1"));
+        assert!(humanize_reason("rebalance_buy").contains("rebalance"));
+        assert!(humanize_reason("convergence_fallback").contains("fallback"));
+        // unknown text is shown as-is, never dropped
+        assert_eq!(humanize_reason("something_new"), "something_new");
     }
 }

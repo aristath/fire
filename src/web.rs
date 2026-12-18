@@ -1450,7 +1450,8 @@ struct SellRow {
     conid: i32,
     symbol: String,
     quantity: f64,
-    reason: planner::SellReason,
+    /// The reason as prose (`planner::humanize_reason`); the DB keeps the tag.
+    reason: String,
     updated_at: i64,
     /// The sale's value in the display currency, when a price is known.
     amount_eur: Option<f64>,
@@ -1481,6 +1482,15 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
             let buys = planner::load_plan(&conn).unwrap_or_default();
             let raw_sells = planner::load_sells(&conn).unwrap_or_default();
             let trades = crate::executor::load_trades(&conn, 50).unwrap_or_default();
+            // Reasons reach the UI as prose; the database keeps the raw tags.
+            let ui_buys: Vec<planner::StoredPlanBuy> = buys
+                .iter()
+                .cloned()
+                .map(|mut b| {
+                    b.reason = planner::humanize_reason(&b.reason);
+                    b
+                })
+                .collect();
             let rates = fx::load_rates(&conn).unwrap_or_default();
             let positions = sync::load_positions(&conn).unwrap_or_default();
             let stored_prices = prices::load_prices(&conn).unwrap_or_default();
@@ -1508,7 +1518,7 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
                         conid: s.conid,
                         symbol: s.symbol.clone(),
                         quantity: s.quantity,
-                        reason: s.reason,
+                        reason: planner::humanize_reason(s.reason.as_str()),
                         updated_at: s.updated_at,
                         amount_eur,
                         pct_of_position,
@@ -1543,11 +1553,11 @@ async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
                     },
                     quantity: t.quantity,
                     amount_eur: t.amount_eur,
-                    reason: t.reason,
+                    reason: planner::humanize_reason(&t.reason),
                 }
             });
             Json(PlanResponse {
-                buys,
+                buys: ui_buys,
                 sells,
                 trades,
                 cash_eur: cash,
