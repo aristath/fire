@@ -530,6 +530,70 @@
     </div>
   </template>
 
+  <template x-if="detailOpen && detail">
+    <div class="modal-overlay" @click.self="closeDetail()" @keydown.escape.window="closeDetail()">
+      <div class="modal wide">
+        <div class="modal-head">
+          <strong><span class="sym" x-text="detail.symbol"></span> — <span x-text="detail.long_name"></span></strong>
+          <button @click="closeDetail()" aria-label="Close">✕</button>
+        </div>
+        <div class="detail-body">
+          <div x-html="sparkline(detail, true)"
+               :title="detail.series ? detail.series.length + ' recent daily closes in € — dashed line: average cost ' + money(detail.average_cost) : 'no synced price history'"></div>
+
+          <h3>Position</h3>
+          <div class="detail-grid">
+            <div class="kv"><span class="k">Quantity</span><span class="v" x-text="fmt(detail.quantity, 4)"></span></div>
+            <div class="kv"><span class="k">Average cost</span><span class="v" x-text="money(detail.average_cost)"></span></div>
+            <div class="kv"><span class="k">Price (vs avg cost)</span>
+              <span class="v"><span x-text="money(detail.market_price)"></span><span x-show="detail.market_price != null && detail.average_cost != null"
+                :class="pnlClass(detail.market_price - detail.average_cost)"
+                x-text="' (' + money(detail.market_price - detail.average_cost, true) + ')'"></span></span></div>
+            <div class="kv"><span class="k">Market value</span><span class="v" x-text="money(detail.market_value)"></span></div>
+            <div class="kv"><span class="k">Unrealized P/L</span><span class="v" :class="pnlClass(detail.unrealized_pnl)" x-text="money(detail.unrealized_pnl, true)"></span></div>
+            <div class="kv"><span class="k">Price source</span><span class="v" x-text="detail.price_source === 'stored' ? 'agent-sourced, as of ' + new Date(detail.price_as_of * 1000).toLocaleString() : (detail.price_source === 'ibkr' ? 'live broker feed' : '—')"></span></div>
+            <div class="kv"><span class="k">Ideal weight / held</span><span class="v" x-text="idealWeight(detail.symbol) + ' / ' + (detail.market_value != null && portfolioTotal() ? (100 * detail.market_value / portfolioTotal()).toFixed(2) + '%' : '—')"></span></div>
+            <div class="kv"><span class="k">Weight diff</span><span class="v" :class="pnlClass(weightDiff(detail))" x-text="weightDiffLabel(detail)"></span></div>
+            <div class="kv"><span class="k">Trade switches</span>
+              <span class="v detail-actions">
+                <label><input type="checkbox" :checked="detail.allow_buy" @change="setSwitch(detail, 'allow_buy', $event.target.checked)"> buy</label>
+                <label><input type="checkbox" :checked="detail.allow_sell" @change="setSwitch(detail, 'allow_sell', $event.target.checked)"> sell</label>
+                <span>step <span x-text="detail.step"></span></span>
+              </span></div>
+          </div>
+
+          <h3>Judgments</h3>
+          <div class="detail-grid">
+            <div class="kv"><span class="k">Signal (timing of the moment)</span>
+              <span class="v"><span :class="timingGlyph(detail).cls" x-text="timingGlyph(detail).ch + ' ' + score(detail.timing_score)"></span>
+                <span x-show="detail.timing_band" x-text="' ' + detail.timing_band"></span></span>
+              <p class="reason" x-show="detail.timing_reasoning" x-text="detail.timing_reasoning"></p>
+              <p class="reason" x-show="detail.timing_as_of" x-text="'as of ' + new Date(detail.timing_as_of * 1000).toLocaleString()"></p></div>
+            <div class="kv"><span class="k">Conviction (10-year)</span>
+              <span class="v" x-text="score(detail.conviction_score)"></span>
+              <p class="reason" x-show="detail.conviction_reasoning" x-text="detail.conviction_reasoning"></p>
+              <p class="reason" x-show="detail.conviction_as_of" x-text="'as of ' + new Date(detail.conviction_as_of * 1000).toLocaleString()"></p></div>
+          </div>
+
+          <h3>Reference</h3>
+          <div class="detail-grid">
+            <div class="kv"><span class="k">Conid</span><span class="v" x-text="detail.conid"></span></div>
+            <div class="kv"><span class="k">ISIN</span><span class="v" x-text="detail.isin"></span></div>
+            <div class="kv"><span class="k">CUSIP</span><span class="v" x-text="detail.cusip || '—'"></span></div>
+            <div class="kv"><span class="k">Type</span><span class="v" x-text="detail.security_type + (detail.stock_type ? ' · ' + detail.stock_type : '')"></span></div>
+            <div class="kv"><span class="k">Industry / category</span><span class="v" x-text="detail.industry + ' / ' + detail.category + (detail.subcategory ? ' / ' + detail.subcategory : '')"></span></div>
+            <div class="kv"><span class="k">Venue</span>
+              <span class="v detail-actions"><span x-text="detail.exchange + (detail.venue_override ? ' · routed to ' + detail.venue_override : '')"></span>
+                <button @click="setVenue(detail)">change</button></span></div>
+            <div class="kv"><span class="k">Currency</span><span class="v" x-text="detail.currency"></span></div>
+            <div class="kv"><span class="k">Venue time zone</span><span class="v" x-text="detail.time_zone_id"></span></div>
+            <div class="kv"><span class="k">Size increment</span><span class="v" x-text="detail.size_increment != null ? fmt(detail.size_increment, 4) : '—'"></span></div>
+            <div class="kv"><span class="k">Suggested size increment</span><span class="v" x-text="detail.suggested_size_increment != null ? fmt(detail.suggested_size_increment, 4) : '—'"></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </template>
 
 
   <script>
