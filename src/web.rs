@@ -62,6 +62,10 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const CLIENT_ID_BASE: i32 = 110;
 const CLIENT_ID_SLOTS: usize = 10;
 
+/// How many recent daily closes the per-security sparkline shows: about one
+/// trading quarter.
+const SPARKLINE_POINTS: usize = 90;
+
 /// The currency every monetary value in the API is expressed in: the account's
 /// base, and the one currency fire plans and displays in.
 const DISPLAY_CURRENCY: &str = "EUR";
@@ -95,6 +99,11 @@ struct UiRow {
     price_source: Option<&'static str>,
     /// Unix seconds when a stored price was learned; null otherwise.
     price_as_of: Option<i64>,
+    /// Recent daily closes, oldest first, converted to `DISPLAY_CURRENCY` —
+    /// the per-security sparkline's series. Null when history has not been
+    /// synced for this security, when fewer than two closes exist, or when
+    /// the listing's FX rate is missing (a wrong shape is worse than none).
+    series: Option<Vec<f64>>,
     /// The current opportunity judgment's score, 0..1; null when fire has not
     /// judged this security yet.
     opportunity_score: Option<f64>,
@@ -260,6 +269,25 @@ fn resolve_price(
         }
         None => (None, None, None),
     }
+}
+
+/// A close series in the listing's currency, converted to the display
+/// currency point by point. None when any point lacks a rate or fewer than
+/// two closes exist — a chart needs a rate for every point, and one point
+/// draws no line.
+fn series_in_display_currency(
+    closes: &[f64],
+    currency: &str,
+    rates: &HashMap<(String, String), f64>,
+) -> Option<Vec<f64>> {
+    if closes.len() < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(closes.len());
+    for c in closes {
+        out.push(to_eur(*c, currency, rates)?);
+    }
+    Some(out)
 }
 
 /// One security's trade switches, as stored.
@@ -566,7 +594,7 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
         timing_rows.iter().map(|t| (t.conid, t)).collect();
     // The per-security trade switches, read with their own read-only handle so
     // the big tuple above stays untouched.
-    let (switches_by_conid, venue_by_conid) =
+    let (switches_by_conid, venue_by_conid, sparkline_by_conid) =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => {
                 let venues: HashMap<i32, Option<String>> =
@@ -579,9 +607,15 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                             .unwrap_or_default(),
                         Err(_) => HashMap::new(),
                     };
-                (securities::load_switches(&conn).unwrap_or_default(), venues)
+                let sparklines = crate::history::load_sparkline_series(&conn, SPARKLINE_POINTS)
+                    .unwrap_or_default();
+                (
+                    securities::load_switches(&conn).unwrap_or_default(),
+                    venues,
+                    sparklines,
+                )
             }
-            Err(_) => (HashMap::new(), HashMap::new()),
+            Err(_) => (HashMap::new(), HashMap::new(), HashMap::new()),
         };
     let signals_by_conid: HashMap<i32, crate::history::StoredSignal> =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
@@ -628,6 +662,9 @@ async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRespons
                 unrealized_pnl: pos.and_then(|p| to_eur(p.unrealized_pnl, &p.currency, &rates)),
                 price_source,
                 price_as_of,
+                series: sparkline_by_conid
+                    .get(&d.conid)
+                    .and_then(|closes| series_in_display_currency(closes, &d.currency, &rates)),
                 opportunity_score: opp.map(|o| o.score),
                 contrarian_score: signals_by_conid.get(&d.conid).map(|s| s.score),
                 contrarian_as_of: signals_by_conid.get(&d.conid).map(|s| s.computed_at),
@@ -1867,6 +1904,29 @@ mod config_api_tests {
         .await
         .expect_err("absurd interval refused");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn series_in_display_currency_converts_every_point_or_nothing() {
+        let mut rates = HashMap::new();
+        rates.insert(("USD".to_string(), "EUR".to_string()), 0.9);
+        // EUR needs no rate; USD converts point by point.
+        assert_eq!(
+            series_in_display_currency(&[10.0, 11.0, 12.0], "EUR", &rates),
+            Some(vec![10.0, 11.0, 12.0])
+        );
+        assert_eq!(
+            series_in_display_currency(&[10.0, 20.0], "USD", &rates),
+            Some(vec![9.0, 18.0])
+        );
+        // a missing rate sinks the whole series, not just one point
+        assert_eq!(
+            series_in_display_currency(&[10.0, 20.0], "GBP", &rates),
+            None
+        );
+        // one point draws no line
+        assert_eq!(series_in_display_currency(&[10.0], "EUR", &rates), None);
+        assert_eq!(series_in_display_currency(&[], "EUR", &rates), None);
     }
 
     #[tokio::test]

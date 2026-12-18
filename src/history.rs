@@ -148,6 +148,34 @@ pub fn load_all_signals(conn: &Connection) -> rusqlite::Result<Vec<StoredSignal>
     rows.collect()
 }
 
+/// The most recent `limit` daily closes per security, oldest first — the
+/// per-security sparkline series for the UI. One windowed query covers the
+/// whole universe. Closes are in each listing's own currency; converting
+/// them to the display currency is the caller's job, like every monetary value.
+pub fn load_sparkline_series(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<std::collections::HashMap<i32, Vec<f64>>> {
+    let mut stmt = conn.prepare(
+        "SELECT conid, close FROM (
+             SELECT conid, close,
+                    ROW_NUMBER() OVER (PARTITION BY conid ORDER BY day DESC) AS rn
+             FROM price_history
+         ) WHERE rn <= ?1 ORDER BY conid, rn DESC",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |row| {
+        Ok((row.get::<_, i32>(0)?, row.get::<_, f64>(1)?))
+    })?;
+    // rn counts down from the newest day, so rn DESC within a conid is
+    // oldest-first — left to right on the chart.
+    let mut series: std::collections::HashMap<i32, Vec<f64>> = std::collections::HashMap::new();
+    for r in rows {
+        let (conid, close) = r?;
+        series.entry(conid).or_default().push(close);
+    }
+    Ok(series)
+}
+
 /// The newest computed_at across all signals — the sync's last-run stamp.
 /// `MAX` over an empty table is one NULL row, so the row itself is always
 /// there and only the value is optional.
@@ -301,6 +329,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(last_close, 104.5);
+    }
+
+    #[test]
+    fn sparkline_series_is_limited_to_the_newest_days_oldest_first() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        // 5 bars for one security, 3 for another, interleaved days.
+        assert_eq!(upsert_bars(&conn, 424242, &fictional_bars()).unwrap(), 5);
+        let other: Vec<Bar> = (0..3)
+            .map(|i| Bar {
+                time: time::OffsetDateTime::from_unix_timestamp(1_700_000_000 + i * 86_400)
+                    .unwrap(),
+                open: 50.0,
+                high: 51.0,
+                low: 49.0,
+                close: 50.5 + i as f64,
+                volume: None,
+                wap: None,
+            })
+            .collect();
+        assert_eq!(upsert_bars(&conn, 777, &other).unwrap(), 3);
+
+        let series = load_sparkline_series(&conn, 90).unwrap();
+        assert_eq!(series.len(), 2);
+        // closes are 100.5 .. 104.5 in bar order (oldest first)
+        assert_eq!(series[&424242], vec![100.5, 101.5, 102.5, 103.5, 104.5]);
+        assert_eq!(series[&777], vec![50.5, 51.5, 52.5]);
+
+        // the limit keeps only the newest days, still oldest first
+        let limited = load_sparkline_series(&conn, 2).unwrap();
+        assert_eq!(limited[&424242], vec![103.5, 104.5]);
+        assert_eq!(limited[&777], vec![51.5, 52.5]);
     }
 
     #[test]

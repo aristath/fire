@@ -96,6 +96,21 @@
     th.sortable:hover { color: var(--accent); }
     th.sortable .arrow { opacity: 0.8; }
     .fire-out { font-size: 0.95rem; }
+    /* The per-security sparkline — a port of Sentinel's sentinel-chart.js:
+       a hand-rolled SVG line in a fixed 200x50 viewBox, colors from the theme
+       so they follow the latte/mocha switch. */
+    .spark { display: block; width: 4.5rem; height: 1.4rem; }
+    .spark path {
+      fill: none;
+      stroke-width: 1.5;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      vector-effect: non-scaling-stroke;
+    }
+    .spark .line { stroke: var(--subtext0); }
+    .spark .above { stroke: var(--green); }
+    .spark .below { stroke: var(--red); }
+    .spark .thresh { stroke: var(--surface1); stroke-dasharray: 2 3; }
 
     button {
       background: var(--surface0);
@@ -396,6 +411,7 @@
             <th class="num sortable" @click="sortBy('qty')">Qty<span class="arrow" x-text="sort.key === 'qty' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('avg_cost')">Avg cost<span class="arrow" x-text="sort.key === 'avg_cost' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('price')">Price<span class="arrow" x-text="sort.key === 'price' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num" title="recent daily closes in EUR; the dashed line is the average cost">Chart</th>
             <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('opportunity')">Opportunity<span class="arrow" x-text="sort.key === 'opportunity' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
@@ -411,7 +427,7 @@
         </thead>
         <tbody>
           <template x-if="!rows.length && !loading">
-            <tr><td colspan="15" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
+            <tr><td colspan="16" class="empty">No securities yet — the securities_sync job populates this table.</td></tr>
           </template>
           <template x-for="r in sortedRows()" :key="r.conid">
             <tr>
@@ -426,6 +442,9 @@
               <td class="num" :class="{ inferred: r.price_source === 'stored' }"
                   :title="r.price_source === 'stored' ? 'agent-sourced price, as of ' + new Date(r.price_as_of * 1000).toLocaleString() : ''"
                   x-text="money(r.market_price)"></td>
+              <td class="num"
+                  :title="r.series ? r.series.length + ' recent daily closes in EUR — dashed line: average cost ' + money(r.average_cost) : 'no synced price history for this security yet'"
+                  x-html="sparkline(r)"></td>
               <td class="num" x-text="money(r.market_value)"></td>
               <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
               <td class="num"
@@ -1174,6 +1193,41 @@
           } finally {
             this.loading = false;
           }
+        },
+
+        // The per-security sparkline: Sentinel's sentinel-chart.js ported to a
+        // plain SVG string — a line through the recent closes in a fixed
+        // 200x50 viewBox, with the average cost as a dashed threshold that
+        // splits the line green (above cost) / red (below) via two clip
+        // paths. Clip ids are per-conid: duplicate ids would resolve to the
+        // first chart on the page and paint every row with row one's split.
+        sparkline(r) {
+          const s = r.series;
+          if (!s || s.length < 2) return "";
+          const min = Math.min(...s);
+          const max = Math.max(...s);
+          const y = (v) => (max === min ? 25 : 2 + (46 * (max - v)) / (max - min));
+          const pts = s
+            .map((v, i) =>
+              `${i === 0 ? "M" : "L"}${(2 + (196 * i) / (s.length - 1)).toFixed(2)},${y(v).toFixed(2)}`)
+            .join(" ");
+          const id = "sp" + r.conid;
+          const th =
+            r.average_cost != null && isFinite(r.average_cost)
+              ? Math.max(0, Math.min(y(r.average_cost), 50))
+              : null;
+          if (th === null) {
+            return `<svg class="spark" viewBox="0 0 200 50" preserveAspectRatio="none" aria-hidden="true"><path class="line" d="${pts}"/></svg>`;
+          }
+          return (
+            `<svg class="spark" viewBox="0 0 200 50" preserveAspectRatio="none" aria-hidden="true">` +
+            `<defs><clipPath id="${id}a"><rect width="200" height="${th}"/></clipPath>` +
+            `<clipPath id="${id}b"><rect y="${th}" width="200" height="${50 - th}"/></clipPath></defs>` +
+            `<path class="thresh" d="M0,${th} H200"/>` +
+            `<path class="above" d="${pts}" clip-path="url(#${id}a)"/>` +
+            `<path class="below" d="${pts}" clip-path="url(#${id}b)"/>` +
+            `</svg>`
+          );
         },
 
         // Plain number for display (qty); nullish values become an em dash.
