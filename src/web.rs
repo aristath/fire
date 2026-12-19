@@ -1053,6 +1053,21 @@ struct PerfResponse {
     /// The first recorded day (YYYYMMDD); null when nothing is recorded yet.
     since_day: Option<i64>,
     live_error: Option<String>,
+    // The richer account tags from the last broker sync, converted to EUR.
+    // Null when the gateway did not report them (or nothing synced yet).
+    net_liquidation_eur: Option<f64>,
+    buying_power_eur: Option<f64>,
+    settled_cash_eur: Option<f64>,
+    /// Raw SettledCashByDate ledger ("20261218:507.41;…"), base currency.
+    settled_cash_by_date: Option<String>,
+    accrued_cash_eur: Option<f64>,
+    gross_position_value_eur: Option<f64>,
+    equity_with_loan_eur: Option<f64>,
+    available_funds_eur: Option<f64>,
+    excess_liquidity_eur: Option<f64>,
+    daily_pnl_eur: Option<f64>,
+    broker_unrealized_eur: Option<f64>,
+    broker_realized_eur: Option<f64>,
 }
 
 async fn perf_api(State(state): State<AppState>) -> Json<PerfResponse> {
@@ -1121,12 +1136,32 @@ async fn perf_api(State(state): State<AppState>) -> Json<PerfResponse> {
                 (None, None)
             }
         };
+    // The richer account tags, converted out of the account's base currency.
+    let conv = |v: Option<f64>| {
+        account
+            .as_ref()
+            .and_then(|a| v.and_then(|v| to_eur(v, &a.currency, &rates)))
+    };
     Json(PerfResponse {
         unrealized_eur: unrealized,
         realized_eur: realized,
         return_per_year,
         since_day,
         live_error,
+        net_liquidation_eur: conv(account.as_ref().map(|a| a.net_liquidation)),
+        buying_power_eur: conv(account.as_ref().and_then(|a| a.buying_power)),
+        settled_cash_eur: conv(account.as_ref().and_then(|a| a.settled_cash)),
+        settled_cash_by_date: account
+            .as_ref()
+            .and_then(|a| a.settled_cash_by_date.clone()),
+        accrued_cash_eur: conv(account.as_ref().and_then(|a| a.accrued_cash)),
+        gross_position_value_eur: conv(account.as_ref().and_then(|a| a.gross_position_value)),
+        equity_with_loan_eur: conv(account.as_ref().and_then(|a| a.equity_with_loan)),
+        available_funds_eur: conv(account.as_ref().and_then(|a| a.available_funds)),
+        excess_liquidity_eur: conv(account.as_ref().and_then(|a| a.excess_liquidity)),
+        daily_pnl_eur: conv(account.as_ref().and_then(|a| a.daily_pnl)),
+        broker_unrealized_eur: conv(account.as_ref().and_then(|a| a.broker_unrealized_pnl)),
+        broker_realized_eur: conv(account.as_ref().and_then(|a| a.broker_realized_pnl)),
     })
 }
 

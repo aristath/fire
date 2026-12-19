@@ -90,6 +90,11 @@
     .spacer { flex: 1; }
     .stats { display: flex; gap: 0.5rem; align-items: baseline; margin-bottom: 1rem; flex-wrap: wrap; }
     .stats .sep { opacity: 0.4; }
+    .stats .row { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; width: 100%; }
+    .stats .row + .row { margin-top: 0.35rem; padding-top: 0.35rem; border-top: 1px solid var(--surface0); }
+    .stats .top { font-size: 1.2rem; }
+    .stats .top .nw { font-weight: 700; }
+    .stats .sub { color: var(--subtext0); font-size: 0.75rem; }
     .fire-grid { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 0.6rem; }
     .fire-grid label { display: flex; flex-direction: column; gap: 0.2rem; }
     .fire-grid input { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
@@ -316,17 +321,21 @@
 
   <main>
     <div class="card stats">
-      <h2>Overview</h2>
-      <span>Cash on hand</span>
-      <strong :title="cashCurrency && cashCurrency !== 'EUR' ? 'in ' + cashCurrency + ', converted' : ''" x-text="money(cash)"></strong>
-      <span class="sep">·</span>
-      <span>Unrealized P/L</span>
-      <strong x-text="money(perf ? perf.unrealized_eur : null, true)"></strong>
-      <span class="sep">·</span>
-      <span>Return/yr</span>
-      <strong :title="perf && perf.since_day ? 'money-weighted, since ' + perf.since_day : 'needs a recorded history'" x-text="perf && perf.return_per_year != null ? (perf.return_per_year * 100).toFixed(2) + '%' : '—'"></strong>
-      <span class="sep">·</span>
-      <span x-text="syncedLabel()"></span>
+      <div class="row top">
+        <strong class="nw" x-text="money(perf ? perf.net_liquidation_eur : null)"></strong>
+        <span>Cash: <strong :title="cashCurrency && cashCurrency !== 'EUR' ? 'in ' + cashCurrency + ', converted' : ''" x-text="money(cash)"></strong></span>
+        <span>P/L: <strong :class="pnlClass(perf ? perf.unrealized_eur : null)" x-text="money(perf ? perf.unrealized_eur : null, true)"></strong></span>
+      </div>
+      <div class="row sub">
+        <span title="gross market value of all holdings">Invested</span>
+        <strong x-text="money(perf ? perf.gross_position_value_eur : null)"></strong>
+        <span class="sep">·</span>
+        <span title="money-weighted annual return from our recorded NAV history" x-text="perf && perf.since_day ? 'Return since ' + perf.since_day : 'Yearly return'"></span>
+        <strong :title="perf && perf.since_day ? 'money-weighted, since ' + perf.since_day : 'needs a recorded history'" x-text="perf && perf.return_per_year != null ? (perf.return_per_year * 100).toFixed(2) + '%' : '—'"></strong>
+        <span class="sep">·</span>
+        <span title="broker-reported profit/loss today">Today</span>
+        <strong :class="pnlClass(perf ? perf.daily_pnl_eur : null)" x-text="money(perf ? perf.daily_pnl_eur : null, true)"></strong>
+      </div>
     </div>
     <div class="card fire" id="card-fire">
       <h2>FIRE plan</h2>
@@ -646,7 +655,6 @@
         idealWeights: [],
         idealTimer: null,
         sort: { key: null, dir: 1 },
-        syncedAt: null,
         syncInterval: 5,
         tradingMode: "research",
         plan: [],
@@ -990,10 +998,6 @@
           }));
           return sells.concat(buys);
         },
-        syncedLabel() {
-          if (!this.syncedAt) return "no broker picture yet";
-          return "updated " + new Date(this.syncedAt * 1000).toLocaleTimeString();
-        },
         idealWeight(symbol) {
           const w = this.idealWeights.find((w) => w.symbol === symbol);
           return w ? (w.weight * 100).toFixed(2) + "%" : "—";
@@ -1325,7 +1329,6 @@
             this.cash = data.cash;
             this.cashCurrency = data.cash_currency;
             this.perf = await (await fetch("/api/performance")).json();
-            this.syncedAt = data.synced_at;
             const planData = await (await fetch("/api/plan")).json();
             this.plan = planData.buys;
             this.sells = planData.sells;
