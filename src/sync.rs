@@ -56,7 +56,35 @@ CREATE TABLE IF NOT EXISTS account_snapshot (
     currency         TEXT    NOT NULL,
     synced_at        INTEGER NOT NULL
 );",
-    )
+    )?;
+    // Later additions: the richer account tags, nullable so an old row stays
+    // readable until the next sync fills them in.
+    for (col, ty) in [
+        ("buying_power", "REAL"),
+        ("settled_cash", "REAL"),
+        ("accrued_cash", "REAL"),
+        ("gross_position_value", "REAL"),
+        ("equity_with_loan", "REAL"),
+        ("available_funds", "REAL"),
+        ("excess_liquidity", "REAL"),
+        ("settled_cash_by_date", "TEXT"),
+        ("daily_pnl", "REAL"),
+        ("broker_unrealized_pnl", "REAL"),
+        ("broker_realized_pnl", "REAL"),
+    ] {
+        let has: bool = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('account_snapshot') WHERE name = ?1",
+            [col],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute(
+                &format!("ALTER TABLE account_snapshot ADD COLUMN {col} {ty}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// One held security as last synced.
@@ -74,13 +102,40 @@ pub struct StoredPosition {
     pub synced_at: i64,
 }
 
-/// The account totals as last synced, in the account's base currency.
-#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+/// The account totals as last synced, in the account's base currency. The
+/// optional tags are null until the broker has reported them (and stay null
+/// when the gateway does not send a tag at all).
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
 pub struct StoredAccount {
     pub net_liquidation: f64,
     pub cash: f64,
     pub currency: String,
     pub synced_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buying_power: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_cash: Option<f64>,
+    /// Raw `SettledCashByDate` ledger row ("20261218:507.41;20261222:106.19"),
+    /// base currency — when cash from recent trades settles (T+2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_cash_by_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accrued_cash: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gross_position_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equity_with_loan: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_funds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excess_liquidity: Option<f64>,
+    /// Broker-reported P&L (reqPnL), as of the same sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_pnl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker_unrealized_pnl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker_realized_pnl: Option<f64>,
 }
 
 /// Store one position, replacing the previous picture of it.
@@ -116,18 +171,45 @@ pub fn upsert_position(conn: &Connection, pos: &StoredPosition) -> rusqlite::Res
 /// Store the account totals; the single row is replaced whole.
 pub fn upsert_account(conn: &Connection, account: &StoredAccount) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO account_snapshot (id, net_liquidation, cash, currency, synced_at)
-         VALUES (1, ?1, ?2, ?3, ?4)
+        "INSERT INTO account_snapshot (id, net_liquidation, cash, currency, synced_at,
+                                       buying_power, settled_cash, settled_cash_by_date,
+                                       accrued_cash,
+                                       gross_position_value, equity_with_loan,
+                                       available_funds, excess_liquidity,
+                                       daily_pnl, broker_unrealized_pnl, broker_realized_pnl)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET
-            net_liquidation = excluded.net_liquidation,
-            cash            = excluded.cash,
-            currency        = excluded.currency,
-            synced_at       = excluded.synced_at",
+            net_liquidation       = excluded.net_liquidation,
+            cash                 = excluded.cash,
+            currency             = excluded.currency,
+            synced_at            = excluded.synced_at,
+            buying_power         = excluded.buying_power,
+            settled_cash         = excluded.settled_cash,
+            settled_cash_by_date = excluded.settled_cash_by_date,
+            accrued_cash         = excluded.accrued_cash,
+            gross_position_value = excluded.gross_position_value,
+            equity_with_loan     = excluded.equity_with_loan,
+            available_funds      = excluded.available_funds,
+            excess_liquidity     = excluded.excess_liquidity,
+            daily_pnl            = excluded.daily_pnl,
+            broker_unrealized_pnl = excluded.broker_unrealized_pnl,
+            broker_realized_pnl  = excluded.broker_realized_pnl",
         params![
             account.net_liquidation,
             account.cash,
             account.currency,
             account.synced_at,
+            account.buying_power,
+            account.settled_cash,
+            account.settled_cash_by_date,
+            account.accrued_cash,
+            account.gross_position_value,
+            account.equity_with_loan,
+            account.available_funds,
+            account.excess_liquidity,
+            account.daily_pnl,
+            account.broker_unrealized_pnl,
+            account.broker_realized_pnl,
         ],
     )?;
     Ok(())
@@ -160,7 +242,11 @@ pub fn load_positions(conn: &Connection) -> rusqlite::Result<Vec<StoredPosition>
 /// The stored account totals, or None when nothing has been synced yet.
 pub fn load_account(conn: &Connection) -> rusqlite::Result<Option<StoredAccount>> {
     conn.query_row(
-        "SELECT net_liquidation, cash, currency, synced_at FROM account_snapshot WHERE id = 1",
+        "SELECT net_liquidation, cash, currency, synced_at, buying_power, settled_cash,
+                settled_cash_by_date, accrued_cash, gross_position_value, equity_with_loan,
+                available_funds, excess_liquidity, daily_pnl, broker_unrealized_pnl,
+                broker_realized_pnl
+         FROM account_snapshot WHERE id = 1",
         [],
         |row| {
             Ok(StoredAccount {
@@ -168,6 +254,17 @@ pub fn load_account(conn: &Connection) -> rusqlite::Result<Option<StoredAccount>
                 cash: row.get(1)?,
                 currency: row.get(2)?,
                 synced_at: row.get(3)?,
+                buying_power: row.get(4)?,
+                settled_cash: row.get(5)?,
+                settled_cash_by_date: row.get(6)?,
+                accrued_cash: row.get(7)?,
+                gross_position_value: row.get(8)?,
+                equity_with_loan: row.get(9)?,
+                available_funds: row.get(10)?,
+                excess_liquidity: row.get(11)?,
+                daily_pnl: row.get(12)?,
+                broker_unrealized_pnl: row.get(13)?,
+                broker_realized_pnl: row.get(14)?,
             })
         },
     )
@@ -218,6 +315,17 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
 
                 let broker = IbkrBroker::connect(&addr, CLIENT_ID).await?;
                 let account = broker.account().await?;
+                // The broker-side P&L rides along; a gateway that refuses
+                // reqPnL must not fail the whole sync.
+                let pnl = broker.account_pnl().await.ok();
+                // Same for the streaming ledger: SettledCashByDate carries the
+                // T+2 settlement schedule plain SettledCash does not.
+                let settled_by_date = broker.account_values().await.ok().and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r.tag == "SettledCashByDate" && r.currency == "BASE")
+                        .or_else(|| rows.iter().find(|r| r.tag == "SettledCashByDate"))
+                        .map(|r| r.value.clone())
+                });
                 let holdings = broker.holdings().await?;
 
                 // The position feed names securities by symbol and exchange;
@@ -254,6 +362,17 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                         cash: account.cash,
                         currency: account.currency.clone(),
                         synced_at: now,
+                        buying_power: Some(account.buying_power),
+                        settled_cash: account.settled_cash,
+                        settled_cash_by_date: settled_by_date,
+                        accrued_cash: account.accrued_cash,
+                        gross_position_value: account.gross_position_value,
+                        equity_with_loan: account.equity_with_loan,
+                        available_funds: account.available_funds,
+                        excess_liquidity: account.excess_liquidity,
+                        daily_pnl: pnl.and_then(|p| p.daily),
+                        broker_unrealized_pnl: pnl.and_then(|p| p.unrealized),
+                        broker_realized_pnl: pnl.and_then(|p| p.realized),
                     },
                 )?;
                 // The return series rides along: today's row takes today's
@@ -364,6 +483,7 @@ mod tests {
                 cash: 500.0,
                 currency: "EUR".to_string(),
                 synced_at: 100,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -374,12 +494,76 @@ mod tests {
                 cash: 600.0,
                 currency: "EUR".to_string(),
                 synced_at: 200,
+                ..Default::default()
             },
         )
         .unwrap();
         let account = load_account(&conn).unwrap().unwrap();
         assert_eq!(account.net_liquidation, 21000.0);
         assert_eq!(account.synced_at, 200);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn account_extra_tags_round_trip_and_migrate() {
+        let path = std::env::temp_dir().join("fire-sync-account-tags.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let conn = Connection::open(&path).unwrap();
+        // Simulate an old database: the table without the newer columns, and a
+        // row written before the migration — it must read back as nulls.
+        conn.execute_batch(
+            "CREATE TABLE account_snapshot (
+                id               INTEGER PRIMARY KEY CHECK (id = 1),
+                net_liquidation  REAL    NOT NULL,
+                cash             REAL    NOT NULL,
+                currency         TEXT    NOT NULL,
+                synced_at        INTEGER NOT NULL
+            );
+            INSERT INTO account_snapshot (id, net_liquidation, cash, currency, synced_at)
+            VALUES (1, 1.0, 1.0, 'EUR', 1);",
+        )
+        .unwrap();
+        // ensure_schema migrates the old table in place.
+        ensure_schema(&conn).unwrap();
+        let old = load_account(&conn).unwrap().unwrap();
+        assert_eq!(old.net_liquidation, 1.0);
+        assert_eq!(old.settled_cash, None);
+        assert_eq!(old.daily_pnl, None);
+        upsert_account(
+            &conn,
+            &StoredAccount {
+                net_liquidation: 20000.0,
+                cash: 500.0,
+                currency: "EUR".to_string(),
+                synced_at: 100,
+                buying_power: Some(500.0),
+                settled_cash: Some(300.0),
+                settled_cash_by_date: Some("20261218:300.00".to_string()),
+                accrued_cash: Some(1.5),
+                gross_position_value: Some(19500.0),
+                equity_with_loan: Some(20000.0),
+                available_funds: Some(500.0),
+                excess_liquidity: Some(500.0),
+                daily_pnl: Some(2.5),
+                broker_unrealized_pnl: Some(6.0),
+                broker_realized_pnl: Some(0.0),
+            },
+        )
+        .unwrap();
+        let account = load_account(&conn).unwrap().unwrap();
+        assert_eq!(account.settled_cash, Some(300.0));
+        assert_eq!(
+            account.settled_cash_by_date.as_deref(),
+            Some("20261218:300.00")
+        );
+        assert_eq!(account.accrued_cash, Some(1.5));
+        assert_eq!(account.gross_position_value, Some(19500.0));
+        assert_eq!(account.equity_with_loan, Some(20000.0));
+        assert_eq!(account.available_funds, Some(500.0));
+        assert_eq!(account.excess_liquidity, Some(500.0));
+        assert_eq!(account.daily_pnl, Some(2.5));
+        assert_eq!(account.broker_unrealized_pnl, Some(6.0));
+        assert_eq!(account.broker_realized_pnl, Some(0.0));
         std::fs::remove_file(path).ok();
     }
 
