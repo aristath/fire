@@ -754,14 +754,30 @@ impl Broker for IbkrBroker {
             // Base-currency totals only; per-currency ledgers carry distinct
             // tags (e.g. `NetLiquidationByCurrency`), so exact matches stay on
             // the base picture.
-            let value = summary.value.parse().unwrap_or(0.0);
+            let value: Option<f64> = summary.value.parse().ok();
             match summary.tag.as_str() {
                 "NetLiquidation" => {
-                    account.net_liquidation = value;
-                    account.currency = summary.currency.clone();
+                    if let Some(v) = value {
+                        account.net_liquidation = v;
+                        account.currency = summary.currency.clone();
+                    }
                 }
-                "TotalCashValue" => account.cash = value,
-                "BuyingPower" => account.buying_power = value,
+                "TotalCashValue" => {
+                    if let Some(v) = value {
+                        account.cash = v;
+                    }
+                }
+                "BuyingPower" => {
+                    if let Some(v) = value {
+                        account.buying_power = v;
+                    }
+                }
+                "SettledCash" => account.settled_cash = value,
+                "AccruedCash" => account.accrued_cash = value,
+                "GrossPositionValue" => account.gross_position_value = value,
+                "EquityWithLoanValue" => account.equity_with_loan = value,
+                "AvailableFunds" => account.available_funds = value,
+                "ExcessLiquidity" => account.excess_liquidity = value,
                 _ => {}
             }
         }

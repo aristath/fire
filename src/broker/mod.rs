@@ -125,6 +125,19 @@ pub struct Account {
     /// The account's base currency: the currency every base-currency total
     /// above is expressed in.
     pub currency: String,
+    /// Cash that has settled and is available for trading (may differ from
+    /// `cash` while trades are settling, T+2).
+    pub settled_cash: Option<f64>,
+    /// Accrued cash: interest, dividends due, and the like.
+    pub accrued_cash: Option<f64>,
+    /// Gross market value of all positions.
+    pub gross_position_value: Option<f64>,
+    /// Equity with loan value (margin accounts; equals NLV on a cash account).
+    pub equity_with_loan: Option<f64>,
+    /// Funds currently available for trading.
+    pub available_funds: Option<f64>,
+    /// Excess liquidity above maintenance requirements.
+    pub excess_liquidity: Option<f64>,
 }
 
 /// The current price of one [`Security`].
