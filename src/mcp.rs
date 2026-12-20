@@ -554,12 +554,6 @@ fn open(db_path: &Path) -> Result<Connection, String> {
         ));
     }
     let conn = Connection::open(db_path).map_err(|e| format!("could not open database: {e}"))?;
-    prices::ensure_schema(&conn).map_err(|e| format!("could not prepare prices table: {e}"))?;
-    opportunities::ensure_schema(&conn)
-        .map_err(|e| format!("could not prepare opportunities table: {e}"))?;
-    convictions::ensure_schema(&conn)
-        .map_err(|e| format!("could not prepare convictions table: {e}"))?;
-    timings::ensure_schema(&conn).map_err(|e| format!("could not prepare timings table: {e}"))?;
     securities::ensure(&conn).map_err(|e| format!("could not prepare securities table: {e}"))?;
     Ok(conn)
 }

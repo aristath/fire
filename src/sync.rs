@@ -19,17 +19,6 @@ pub const INTERVAL_MINUTES: &str = "sync_interval_minutes";
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
-CREATE TABLE IF NOT EXISTS positions (
-    conid           INTEGER PRIMARY KEY,
-    quantity        REAL    NOT NULL,
-    average_cost    REAL    NOT NULL,
-    market_price    REAL    NOT NULL,
-    currency        TEXT    NOT NULL,
-    market_value    REAL    NOT NULL,
-    unrealized_pnl  REAL    NOT NULL,
-    realized_pnl    REAL    NOT NULL,
-    synced_at       INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS account_snapshot (
     id               INTEGER PRIMARY KEY CHECK (id = 1),
     net_liquidation  REAL    NOT NULL,
@@ -38,6 +27,7 @@ CREATE TABLE IF NOT EXISTS account_snapshot (
     synced_at        INTEGER NOT NULL
 );",
     )?;
+    crate::securities::ensure(conn)?;
     for (col, ty) in [
         ("buying_power", "REAL"),
         ("settled_cash", "REAL"),
@@ -111,18 +101,16 @@ pub struct StoredAccount {
 
 pub fn upsert_position(conn: &Connection, pos: &StoredPosition) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO positions (conid, quantity, average_cost, market_price, currency,
-                                market_value, unrealized_pnl, realized_pnl, synced_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(conid) DO UPDATE SET
-            quantity       = excluded.quantity,
-            average_cost   = excluded.average_cost,
-            market_price   = excluded.market_price,
-            currency       = excluded.currency,
-            market_value   = excluded.market_value,
-            unrealized_pnl = excluded.unrealized_pnl,
-            realized_pnl   = excluded.realized_pnl,
-            synced_at      = excluded.synced_at",
+        "UPDATE securities SET
+            position_quantity       = ?2,
+            position_average_cost   = ?3,
+            position_market_price   = ?4,
+            position_currency       = ?5,
+            position_market_value   = ?6,
+            position_unrealized_pnl = ?7,
+            position_realized_pnl   = ?8,
+            position_synced_at      = ?9
+         WHERE conid = ?1",
         params![
             pos.conid,
             pos.quantity,
@@ -186,9 +174,12 @@ pub fn upsert_account(conn: &Connection, account: &StoredAccount) -> rusqlite::R
 
 pub fn load_positions(conn: &Connection) -> rusqlite::Result<Vec<StoredPosition>> {
     let mut stmt = conn.prepare(
-        "SELECT conid, quantity, average_cost, market_price, currency, market_value,
-                unrealized_pnl, realized_pnl, synced_at
-         FROM positions ORDER BY conid",
+        "SELECT conid, position_quantity, position_average_cost, position_market_price,
+                position_currency, position_market_value, position_unrealized_pnl,
+                position_realized_pnl, position_synced_at
+         FROM securities
+         WHERE position_quantity IS NOT NULL
+         ORDER BY conid",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(StoredPosition {
@@ -405,8 +396,28 @@ mod tests {
     fn positions_round_trip_and_replace() {
         let path = std::env::temp_dir().join("fire-sync-positions.sqlite");
         let _ = std::fs::remove_file(&path);
-        let conn = Connection::open(&path).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
         ensure_schema(&conn).unwrap();
+        for conid in [1, 2] {
+            let detail = crate::broker::SecurityDetails {
+                conid,
+                symbol: format!("S{conid}"),
+                isin: format!("TEST{conid}"),
+                cusip: None,
+                long_name: format!("Security {conid}"),
+                security_type: "STK".into(),
+                industry: "Test".into(),
+                category: "Test".into(),
+                subcategory: "Test".into(),
+                stock_type: "Common".into(),
+                exchange: "TEST".into(),
+                currency: "EUR".into(),
+                time_zone_id: "Europe/Test".into(),
+                size_increment: None,
+                suggested_size_increment: None,
+            };
+            crate::securities::upsert(&mut conn, &[detail]).unwrap();
+        }
         upsert_position(&conn, &pos(1, 100)).unwrap();
         upsert_position(&conn, &pos(2, 100)).unwrap();
         let mut changed = pos(1, 200);

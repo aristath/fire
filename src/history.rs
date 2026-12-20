@@ -38,14 +38,9 @@ CREATE TABLE IF NOT EXISTS price_history (
     close  REAL    NOT NULL,
     volume REAL,
     PRIMARY KEY (conid, day)
-);
-CREATE TABLE IF NOT EXISTS contrarian_signals (
-    conid       INTEGER PRIMARY KEY,
-    score       REAL    NOT NULL,
-    bundle      TEXT    NOT NULL,
-    computed_at INTEGER NOT NULL
 );",
-    )
+    )?;
+    crate::securities::ensure(conn)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,10 +80,11 @@ pub fn store_signal(
     let bundle = serde_json::to_string(signal)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))?;
     conn.execute(
-        "INSERT INTO contrarian_signals (conid, score, bundle, computed_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(conid) DO UPDATE SET
-            score=excluded.score, bundle=excluded.bundle, computed_at=excluded.computed_at",
+        "UPDATE securities SET
+            contrarian_score = ?2,
+            contrarian_bundle = ?3,
+            contrarian_computed_at = ?4
+         WHERE conid = ?1",
         params![conid, signal.opp_score, bundle, computed_at],
     )?;
     Ok(())
@@ -113,7 +109,10 @@ fn signal_from_row(row: &rusqlite::Row) -> rusqlite::Result<StoredSignal> {
 
 pub fn load_all_signals(conn: &Connection) -> rusqlite::Result<Vec<StoredSignal>> {
     let mut stmt = conn.prepare(
-        "SELECT conid, score, bundle, computed_at FROM contrarian_signals ORDER BY conid",
+        "SELECT conid, contrarian_score, contrarian_bundle, contrarian_computed_at
+         FROM securities
+         WHERE contrarian_score IS NOT NULL
+         ORDER BY conid",
     )?;
     let rows = stmt.query_map([], signal_from_row)?;
     rows.collect()
@@ -143,7 +142,7 @@ pub fn load_sparkline_series(
 
 fn last_synced(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
-        "SELECT MAX(computed_at) FROM contrarian_signals",
+        "SELECT MAX(contrarian_computed_at) FROM securities",
         [],
         |row| row.get::<_, Option<i64>>(0),
     )
@@ -317,6 +316,14 @@ mod tests {
     fn signal_round_trips_with_its_bundle() {
         let conn = Connection::open_in_memory().unwrap();
         ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+                category, subcategory, stock_type, exchange, currency, time_zone_id)
+             VALUES (424242, 'FAKE', 'TESTNOTREAL', 'Fictional', 'STK', 'Test', 'Test', '',
+                'Common', 'TEST', 'EUR', 'Europe/Test')",
+            [],
+        )
+        .unwrap();
         let signal = neutral_signal();
         store_signal(&conn, 424242, &signal, 1_700_000_000).unwrap();
         let all = load_all_signals(&conn).unwrap();

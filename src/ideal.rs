@@ -210,7 +210,7 @@ pub fn refresh(conn: &mut Connection) -> rusqlite::Result<()> {
     let pairs: Vec<(i32, f64)> = rows.iter().map(|row| (row.conid, row.score)).collect();
     for (conid, weight) in ideal_weights_by_conid(&pairs, &params, total) {
         conn.execute(
-            "UPDATE convictions SET ideal_weight = ?1 WHERE conid = ?2",
+            "UPDATE securities SET conviction_ideal_weight = ?1 WHERE conid = ?2",
             rusqlite::params![weight, conid],
         )?;
     }
@@ -334,26 +334,29 @@ mod refresh_tests {
         let path = std::env::temp_dir().join("fire-ideal-refresh.sqlite");
         let _ = std::fs::remove_file(&path);
         let mut conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE securities (conid INTEGER PRIMARY KEY, symbol TEXT NOT NULL);
-             INSERT INTO securities (conid, symbol) VALUES (1, 'AAA'), (2, 'BBB');",
+        crate::securities::ensure(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+                category, subcategory, stock_type, exchange, currency, time_zone_id)
+             VALUES (1, 'AAA', 'XX0000000001', 'A', 'STK', 'T', 'T', '', 'COMMON', 'X', 'EUR', 'UTC'),
+                    (2, 'BBB', 'XX0000000002', 'B', 'STK', 'T', 'T', '', 'COMMON', 'X', 'EUR', 'UTC')",
+            [],
         )
         .unwrap();
-        crate::convictions::ensure_schema(&conn).unwrap();
         crate::convictions::store_conviction(&mut conn, 1, 0.9, "why").unwrap();
         crate::convictions::store_conviction(&mut conn, 2, 0.4, "why").unwrap();
         crate::settings::set(&conn, crate::settings::IDEAL_MAX_CAP_PCT, "100").unwrap();
         crate::ideal::refresh(&mut conn).unwrap();
         let top: f64 = conn
             .query_row(
-                "SELECT ideal_weight FROM convictions WHERE conid = 1",
+                "SELECT conviction_ideal_weight FROM securities WHERE conid = 1",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
         let bottom: f64 = conn
             .query_row(
-                "SELECT ideal_weight FROM convictions WHERE conid = 2",
+                "SELECT conviction_ideal_weight FROM securities WHERE conid = 2",
                 [],
                 |row| row.get(0),
             )

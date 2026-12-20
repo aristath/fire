@@ -1,15 +1,7 @@
 use rusqlite::{params, Connection};
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "
-CREATE TABLE IF NOT EXISTS prices (
-    conid      INTEGER PRIMARY KEY,
-    price      REAL    NOT NULL,
-    currency   TEXT    NOT NULL,
-    fetched_at INTEGER NOT NULL
-);",
-    )
+    crate::securities::ensure(conn)
 }
 
 #[derive(Debug, PartialEq)]
@@ -67,12 +59,11 @@ pub fn store_price(
     }
     let now = now_secs();
     conn.execute(
-        "INSERT INTO prices (conid, price, currency, fetched_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(conid) DO UPDATE SET
-            price      = excluded.price,
-            currency   = excluded.currency,
-            fetched_at = excluded.fetched_at",
+        "UPDATE securities SET
+            price_value = ?2,
+            price_currency = ?3,
+            price_fetched_at = ?4
+         WHERE conid = ?1",
         params![conid, price, currency, now],
     )
     .map_err(|e| PriceError::Storage(e.to_string()))?;
@@ -95,11 +86,10 @@ pub struct UniverseRow {
 pub fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseRow>> {
     ensure_schema(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT s.conid, s.symbol, s.long_name, s.isin, COALESCE(s.venue_override, s.exchange), s.currency,
-                p.price, p.currency, p.fetched_at
-         FROM securities s
-         LEFT JOIN prices p ON p.conid = s.conid
-         ORDER BY s.symbol",
+        "SELECT conid, symbol, long_name, isin, COALESCE(venue_override, exchange), currency,
+                price_value, price_currency, price_fetched_at
+         FROM securities
+         ORDER BY symbol",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(UniverseRow {
@@ -133,8 +123,12 @@ pub struct StoredPrice {
 }
 
 pub fn load_prices(conn: &Connection) -> rusqlite::Result<Vec<StoredPrice>> {
-    let mut stmt =
-        conn.prepare("SELECT conid, price, currency, fetched_at FROM prices ORDER BY conid")?;
+    let mut stmt = conn.prepare(
+        "SELECT conid, price_value, price_currency, price_fetched_at
+         FROM securities
+         WHERE price_value IS NOT NULL
+         ORDER BY conid",
+    )?;
     let rows = stmt.query_map([], |row| {
         Ok(StoredPrice {
             conid: row.get(0)?,
@@ -173,7 +167,7 @@ mod tests {
     #[test]
     fn store_then_universe_round_trips() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         crate::securities::upsert(&mut conn, &[fictional(424242, "EUR")]).unwrap();
 
         let ts = store_price(&mut conn, 424242, 12.5, "EUR").unwrap();
@@ -194,7 +188,7 @@ mod tests {
     #[test]
     fn load_prices_returns_stored_rows() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         crate::securities::upsert(&mut conn, &[fictional(424242, "EUR")]).unwrap();
         let ts = store_price(&mut conn, 424242, 12.5, "EUR").unwrap();
 
@@ -209,7 +203,7 @@ mod tests {
     #[test]
     fn unpriced_security_is_present_with_no_price() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         crate::securities::upsert(&mut conn, &[fictional(1, "EUR")]).unwrap();
         let rows = universe(&conn).unwrap();
         assert_eq!(rows[0].price, None);
@@ -219,7 +213,7 @@ mod tests {
     #[test]
     fn bad_writes_are_refused_at_the_door() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         crate::securities::upsert(&mut conn, &[fictional(424242, "EUR")]).unwrap();
 
         assert_eq!(

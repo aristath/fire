@@ -25,16 +25,66 @@ CREATE TABLE IF NOT EXISTS securities (
     suggested_size_increment REAL,
     allow_buy  INTEGER NOT NULL DEFAULT 1,
     allow_sell INTEGER NOT NULL DEFAULT 1,
-    venue_override TEXT
+    venue_override TEXT,
+    conviction_score REAL,
+    conviction_rationale TEXT,
+    conviction_updated_at INTEGER,
+    conviction_ideal_weight REAL,
+    contrarian_score REAL,
+    contrarian_bundle TEXT,
+    contrarian_computed_at INTEGER,
+    opportunity_score REAL,
+    opportunity_reasoning TEXT,
+    opportunity_dimensions TEXT,
+    opportunity_fetched_at INTEGER,
+    position_quantity REAL,
+    position_average_cost REAL,
+    position_market_price REAL,
+    position_currency TEXT,
+    position_market_value REAL,
+    position_unrealized_pnl REAL,
+    position_realized_pnl REAL,
+    position_synced_at INTEGER,
+    price_value REAL,
+    price_currency TEXT,
+    price_fetched_at INTEGER,
+    timing_score REAL,
+    timing_reasoning TEXT,
+    timing_as_of INTEGER
 );";
 
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 31] = [
     "ALTER TABLE securities ADD COLUMN size_increment REAL",
     "ALTER TABLE securities ADD COLUMN suggested_size_increment REAL",
     "ALTER TABLE securities DROP COLUMN user_step",
     "ALTER TABLE securities ADD COLUMN allow_buy INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE securities ADD COLUMN allow_sell INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE securities ADD COLUMN venue_override TEXT",
+    "ALTER TABLE securities ADD COLUMN conviction_score REAL",
+    "ALTER TABLE securities ADD COLUMN conviction_rationale TEXT",
+    "ALTER TABLE securities ADD COLUMN conviction_updated_at INTEGER",
+    "ALTER TABLE securities ADD COLUMN conviction_ideal_weight REAL",
+    "ALTER TABLE securities ADD COLUMN contrarian_score REAL",
+    "ALTER TABLE securities ADD COLUMN contrarian_bundle TEXT",
+    "ALTER TABLE securities ADD COLUMN contrarian_computed_at INTEGER",
+    "ALTER TABLE securities ADD COLUMN opportunity_score REAL",
+    "ALTER TABLE securities ADD COLUMN opportunity_reasoning TEXT",
+    "ALTER TABLE securities ADD COLUMN opportunity_dimensions TEXT",
+    "ALTER TABLE securities ADD COLUMN opportunity_fetched_at INTEGER",
+    "ALTER TABLE securities ADD COLUMN position_quantity REAL",
+    "ALTER TABLE securities ADD COLUMN position_average_cost REAL",
+    "ALTER TABLE securities ADD COLUMN position_market_price REAL",
+    "ALTER TABLE securities ADD COLUMN position_currency TEXT",
+    "ALTER TABLE securities ADD COLUMN position_market_value REAL",
+    "ALTER TABLE securities ADD COLUMN position_unrealized_pnl REAL",
+    "ALTER TABLE securities ADD COLUMN position_realized_pnl REAL",
+    "ALTER TABLE securities ADD COLUMN position_synced_at INTEGER",
+    "ALTER TABLE securities ADD COLUMN price_value REAL",
+    "ALTER TABLE securities ADD COLUMN price_currency TEXT",
+    "ALTER TABLE securities ADD COLUMN price_fetched_at INTEGER",
+    "ALTER TABLE securities ADD COLUMN timing_score REAL",
+    "ALTER TABLE securities ADD COLUMN timing_reasoning TEXT",
+    "ALTER TABLE securities ADD COLUMN timing_as_of INTEGER",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -117,6 +167,97 @@ pub fn ensure(conn: &Connection) -> rusqlite::Result<()> {
                 return Err(e);
             }
         }
+    }
+    let has_convictions_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'convictions'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_convictions_table {
+        conn.execute_batch(
+            "UPDATE securities SET
+                conviction_score = (SELECT score FROM convictions WHERE convictions.conid = securities.conid),
+                conviction_rationale = (SELECT rationale FROM convictions WHERE convictions.conid = securities.conid),
+                conviction_updated_at = (SELECT updated_at FROM convictions WHERE convictions.conid = securities.conid),
+                conviction_ideal_weight = (SELECT ideal_weight FROM convictions WHERE convictions.conid = securities.conid);
+             DROP TABLE convictions;",
+        )?;
+    }
+    let has_contrarian_signals_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'contrarian_signals'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_contrarian_signals_table {
+        conn.execute_batch(
+            "UPDATE securities SET
+                contrarian_score = (SELECT score FROM contrarian_signals WHERE contrarian_signals.conid = securities.conid),
+                contrarian_bundle = (SELECT bundle FROM contrarian_signals WHERE contrarian_signals.conid = securities.conid),
+                contrarian_computed_at = (SELECT computed_at FROM contrarian_signals WHERE contrarian_signals.conid = securities.conid);
+             DROP TABLE contrarian_signals;",
+        )?;
+    }
+    let has_opportunities_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'opportunities'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_opportunities_table {
+        conn.execute_batch(
+            "UPDATE securities SET
+                opportunity_score = (SELECT score FROM opportunities WHERE opportunities.conid = securities.conid),
+                opportunity_reasoning = (SELECT reasoning FROM opportunities WHERE opportunities.conid = securities.conid),
+                opportunity_dimensions = (SELECT dimensions FROM opportunities WHERE opportunities.conid = securities.conid),
+                opportunity_fetched_at = (SELECT fetched_at FROM opportunities WHERE opportunities.conid = securities.conid);
+             DROP TABLE opportunities;",
+        )?;
+    }
+    let has_positions_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'positions'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_positions_table {
+        conn.execute_batch(
+            "UPDATE securities SET
+                position_quantity = (SELECT quantity FROM positions WHERE positions.conid = securities.conid),
+                position_average_cost = (SELECT average_cost FROM positions WHERE positions.conid = securities.conid),
+                position_market_price = (SELECT market_price FROM positions WHERE positions.conid = securities.conid),
+                position_currency = (SELECT currency FROM positions WHERE positions.conid = securities.conid),
+                position_market_value = (SELECT market_value FROM positions WHERE positions.conid = securities.conid),
+                position_unrealized_pnl = (SELECT unrealized_pnl FROM positions WHERE positions.conid = securities.conid),
+                position_realized_pnl = (SELECT realized_pnl FROM positions WHERE positions.conid = securities.conid),
+                position_synced_at = (SELECT synced_at FROM positions WHERE positions.conid = securities.conid);
+             DROP TABLE positions;",
+        )?;
+    }
+    let has_prices_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'prices'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_prices_table {
+        conn.execute_batch(
+            "UPDATE securities SET
+                price_value = (SELECT price FROM prices WHERE prices.conid = securities.conid),
+                price_currency = (SELECT currency FROM prices WHERE prices.conid = securities.conid),
+                price_fetched_at = (SELECT fetched_at FROM prices WHERE prices.conid = securities.conid);
+             DROP TABLE prices;",
+        )?;
+    }
+    let has_timings_table: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'timings'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_timings_table {
+        conn.execute_batch(
+            "UPDATE securities SET
+                timing_score = (SELECT score FROM timings WHERE timings.conid = securities.conid),
+                timing_reasoning = (SELECT reasoning FROM timings WHERE timings.conid = securities.conid),
+                timing_as_of = (SELECT as_of FROM timings WHERE timings.conid = securities.conid);
+             DROP TABLE timings;",
+        )?;
     }
     Ok(())
 }

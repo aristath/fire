@@ -1,16 +1,7 @@
 use rusqlite::{params, Connection};
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "
-CREATE TABLE IF NOT EXISTS opportunities (
-    conid      INTEGER PRIMARY KEY,
-    score      REAL    NOT NULL,
-    reasoning  TEXT    NOT NULL,
-    dimensions TEXT    NOT NULL,
-    fetched_at INTEGER NOT NULL
-);",
-    )
+    crate::securities::ensure(conn)
 }
 
 pub const DIMENSIONS: [&str; 6] = [
@@ -96,30 +87,23 @@ pub fn store_opportunity(
     }
     validate_dimensions(dimensions).map_err(OpportunityError::BadDimensions)?;
     ensure_schema(conn).map_err(|e| OpportunityError::Storage(e.to_string()))?;
-    let _: String = conn
-        .query_row(
-            "SELECT currency FROM securities WHERE conid = ?1",
-            params![conid],
-            |row| row.get(0),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => OpportunityError::UnknownSecurity(conid),
-            other => OpportunityError::Storage(other.to_string()),
-        })?;
     let stored_dimensions =
         serde_json::to_string(dimensions).map_err(|e| OpportunityError::Storage(e.to_string()))?;
     let now = now_secs();
-    conn.execute(
-        "INSERT INTO opportunities (conid, score, reasoning, dimensions, fetched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(conid) DO UPDATE SET
-            score      = excluded.score,
-            reasoning  = excluded.reasoning,
-            dimensions = excluded.dimensions,
-            fetched_at = excluded.fetched_at",
-        params![conid, score, reasoning.trim(), stored_dimensions, now],
-    )
-    .map_err(|e| OpportunityError::Storage(e.to_string()))?;
+    let changed = conn
+        .execute(
+            "UPDATE securities SET
+                opportunity_score = ?2,
+                opportunity_reasoning = ?3,
+                opportunity_dimensions = ?4,
+                opportunity_fetched_at = ?5
+             WHERE conid = ?1",
+            params![conid, score, reasoning.trim(), stored_dimensions, now],
+        )
+        .map_err(|e| OpportunityError::Storage(e.to_string()))?;
+    if changed == 0 {
+        return Err(OpportunityError::UnknownSecurity(conid));
+    }
     Ok(now)
 }
 
@@ -134,7 +118,10 @@ pub struct StoredOpportunity {
 
 pub fn load_opportunities(conn: &Connection) -> rusqlite::Result<Vec<StoredOpportunity>> {
     let mut stmt = conn.prepare(
-        "SELECT conid, score, reasoning, dimensions, fetched_at FROM opportunities ORDER BY conid",
+        "SELECT conid, opportunity_score, opportunity_reasoning, opportunity_dimensions, opportunity_fetched_at
+         FROM securities
+         WHERE opportunity_score IS NOT NULL
+         ORDER BY conid",
     )?;
     let rows = stmt.query_map([], |row| {
         let dimensions_text: String = row.get(3)?;
@@ -165,8 +152,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fire-opportunities-{name}.sqlite"));
         let _ = std::fs::remove_file(&path);
         let mut conn = Connection::open(&path).unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
-        ensure_schema(&conn).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         let fictional = crate::broker::SecurityDetails {
             conid: 424242,
             symbol: "FAKE".into(),

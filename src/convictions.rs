@@ -1,22 +1,7 @@
 use rusqlite::{params, Connection};
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "
-CREATE TABLE IF NOT EXISTS convictions (
-    conid      INTEGER PRIMARY KEY,
-    score      REAL    NOT NULL,
-    rationale  TEXT    NOT NULL,
-    updated_at INTEGER NOT NULL,
-    ideal_weight REAL
-);",
-    )?;
-    if let Err(e) = conn.execute_batch("ALTER TABLE convictions ADD COLUMN ideal_weight REAL") {
-        if !e.to_string().contains("duplicate column name") {
-            return Err(e);
-        }
-    }
-    Ok(())
+    crate::securities::ensure(conn)
 }
 
 #[derive(Debug, PartialEq)]
@@ -59,27 +44,20 @@ pub fn store_conviction(
         return Err(ConvictionError::EmptyRationale);
     }
     ensure_schema(conn).map_err(|e| ConvictionError::Storage(e.to_string()))?;
-    let _: String = conn
-        .query_row(
-            "SELECT symbol FROM securities WHERE conid = ?1",
-            params![conid],
-            |row| row.get(0),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => ConvictionError::UnknownSecurity(conid),
-            other => ConvictionError::Storage(other.to_string()),
-        })?;
     let now = now_secs();
-    conn.execute(
-        "INSERT INTO convictions (conid, score, rationale, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(conid) DO UPDATE SET
-            score      = excluded.score,
-            rationale  = excluded.rationale,
-            updated_at = excluded.updated_at",
-        params![conid, score, rationale.trim(), now],
-    )
-    .map_err(|e| ConvictionError::Storage(e.to_string()))?;
+    let changed = conn
+        .execute(
+            "UPDATE securities SET
+                conviction_score = ?2,
+                conviction_rationale = ?3,
+                conviction_updated_at = ?4
+             WHERE conid = ?1",
+            params![conid, score, rationale.trim(), now],
+        )
+        .map_err(|e| ConvictionError::Storage(e.to_string()))?;
+    if changed == 0 {
+        return Err(ConvictionError::UnknownSecurity(conid));
+    }
     crate::ideal::refresh(conn).map_err(|e| ConvictionError::Storage(e.to_string()))?;
     Ok(now)
 }
@@ -95,7 +73,10 @@ pub struct StoredConviction {
 
 pub fn load_convictions(conn: &Connection) -> rusqlite::Result<Vec<StoredConviction>> {
     let mut stmt = conn.prepare(
-        "SELECT conid, score, rationale, updated_at, ideal_weight FROM convictions ORDER BY conid",
+        "SELECT conid, conviction_score, conviction_rationale, conviction_updated_at, conviction_ideal_weight
+         FROM securities
+         WHERE conviction_score IS NOT NULL
+         ORDER BY conid",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(StoredConviction {
@@ -124,8 +105,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fire-convictions-{name}.sqlite"));
         let _ = std::fs::remove_file(&path);
         let mut conn = Connection::open(&path).unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
-        ensure_schema(&conn).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         let fictional = crate::broker::SecurityDetails {
             conid: 424242,
             symbol: "FAKE".into(),

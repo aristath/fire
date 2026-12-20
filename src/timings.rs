@@ -1,15 +1,7 @@
 use rusqlite::{params, Connection};
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "
-CREATE TABLE IF NOT EXISTS timings (
-    conid     INTEGER PRIMARY KEY,
-    score     REAL    NOT NULL,
-    reasoning TEXT    NOT NULL,
-    as_of     INTEGER NOT NULL
-);",
-    )
+    crate::securities::ensure(conn)
 }
 
 pub fn band_of(score: f64) -> &'static str {
@@ -66,27 +58,20 @@ pub fn store_timing(
         return Err(TimingError::EmptyReasoning);
     }
     ensure_schema(conn).map_err(|e| TimingError::Storage(e.to_string()))?;
-    let _: String = conn
-        .query_row(
-            "SELECT currency FROM securities WHERE conid = ?1",
-            params![conid],
-            |row| row.get(0),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => TimingError::UnknownSecurity(conid),
-            other => TimingError::Storage(other.to_string()),
-        })?;
     let now = now_secs();
-    conn.execute(
-        "INSERT INTO timings (conid, score, reasoning, as_of)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(conid) DO UPDATE SET
-            score     = excluded.score,
-            reasoning = excluded.reasoning,
-            as_of     = excluded.as_of",
-        params![conid, score, reasoning.trim(), now],
-    )
-    .map_err(|e| TimingError::Storage(e.to_string()))?;
+    let changed = conn
+        .execute(
+            "UPDATE securities SET
+                timing_score = ?2,
+                timing_reasoning = ?3,
+                timing_as_of = ?4
+             WHERE conid = ?1",
+            params![conid, score, reasoning.trim(), now],
+        )
+        .map_err(|e| TimingError::Storage(e.to_string()))?;
+    if changed == 0 {
+        return Err(TimingError::UnknownSecurity(conid));
+    }
     Ok(now)
 }
 
@@ -99,8 +84,12 @@ pub struct StoredTiming {
 }
 
 pub fn load_timings(conn: &Connection) -> rusqlite::Result<Vec<StoredTiming>> {
-    let mut stmt =
-        conn.prepare("SELECT conid, score, reasoning, as_of FROM timings ORDER BY conid")?;
+    let mut stmt = conn.prepare(
+        "SELECT conid, timing_score, timing_reasoning, timing_as_of
+         FROM securities
+         WHERE timing_score IS NOT NULL
+         ORDER BY conid",
+    )?;
     let rows = stmt.query_map([], |row| {
         Ok(StoredTiming {
             conid: row.get(0)?,
@@ -146,7 +135,7 @@ mod tests {
     #[test]
     fn store_then_load_round_trips() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         crate::securities::upsert(&mut conn, &[fictional(424242)]).unwrap();
 
         let ts = store_timing(
@@ -169,7 +158,7 @@ mod tests {
     #[test]
     fn refusals_are_explicit() {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::securities::SCHEMA).unwrap();
+        crate::securities::ensure(&conn).unwrap();
         crate::securities::upsert(&mut conn, &[fictional(424242)]).unwrap();
 
         assert_eq!(
