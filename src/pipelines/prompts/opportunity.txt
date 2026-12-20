@@ -1,0 +1,16 @@
+Judge one security for one question: is NOW a good time to buy it, or is it too high? Buy low, sell high.
+
+{{security}}
+
+Score each dimension 0..1 and weigh them into one overall score 0..1:
+
+- fair_value: price vs independent worth estimates (targets, DCF).
+- peers: vs comparable companies and industry.
+- own_history: vs its own published past.
+- fundamental_momentum: revenue, earnings, guidance — improving or deteriorating.
+- tailwind: sector and macro forces over years, not days.
+- entry_timing: a dip to buy into, or a move already happened.
+
+Above 0.5 leans buy; 0.8+ screaming buy; below 0.3 too high. If no reliable data exists, save nothing.
+
+Save by writing the judgment as JSON to judgment.json in your working directory — keys: conid (exactly as in the definition), score (the overall 0..1 number), reasoning (one or two sentences), dimensions (an object with the six keys, each {"score": 0..1, "reasoning": one sentence}). Then save it in bash: {{save_cmd}} save-judgment --kind opportunity < judgment.json

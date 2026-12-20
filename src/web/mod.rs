@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::Html;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::Router;
 use rusqlite::{Connection, OpenFlags};
 use tokio::net::TcpListener;
@@ -13,6 +13,7 @@ use crate::settings;
 
 mod fire;
 mod performance;
+mod pipelines_api;
 mod plan;
 mod securities;
 mod settings_api;
@@ -82,6 +83,12 @@ fn router(state: AppState) -> Router {
         .route(
             "/api/ui",
             get(settings_api::ui_prefs_api).put(settings_api::set_ui_prefs_api),
+        )
+        .route("/api/pipelines", get(pipelines_api::list_pipelines))
+        .route("/api/pipelines/{id}", put(pipelines_api::update_pipeline))
+        .route(
+            "/api/pipelines/{id}/run",
+            post(pipelines_api::run_pipeline_now),
         )
         .with_state(state)
 }

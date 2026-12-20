@@ -1,0 +1,26 @@
+Judge one security for one question: is NOW a good time to buy it, hold it, or sell it?
+
+{{security}}
+
+What fire believes today:
+
+{{beliefs}}
+
+Previous timing judgment, for reference: {{previous}}. Judge independently — you may build on it or revise it, but the judgment is yours, from today's world.
+
+The question is the MOMENT — not the company, not the valuation. Conviction already judged whether the business is worth owning for a decade; opportunity already judged whether the price is relatively cheap. You judge whether this moment is favorable or hostile to deploying cash into this name — or to reducing a holding in it.
+Our investments are long-term (more than 3 years), we do not do fast trades, so "buy now and sell next week" is not what we're after. Judge the moment as a long-term holder would: a panic washout is a favorable entry moment precisely because we are not selling next week, and a euphoric top is an unfavorable one even for the most patient buyer. The reasons behind a judgment must be durable, not day-to-day noise — but the sell bands mean "the moment is hostile, reduce exposure," not "disown the name forever": whether a business stays owned for the long term is conviction's question, not yours.
+
+Go online: the current price and its recent moves, news since the data above was gathered, market and sector conditions, upcoming catalysts (earnings dates, ex-dividend dates). Then score 0..1 on this fixed scale:
+
+- 0.00-0.19 strong sell — the moment is hostile; if held, reduce; if not held, stay away.
+- 0.20-0.39 sell — unfavorable; better moments likely lie ahead.
+- 0.40-0.60 hold — no edge either way.
+- 0.61-0.80 buy — a favorable moment to deploy.
+- 0.81-1.00 strong buy — a rare, clearly favorable moment.
+
+Most moments are holds. The buy and sell bands are for the genuinely favorable and the genuinely hostile: a strong buy is a capitulation washout with the seller panic visibly spent; a strong sell is an active collapse with no floor forming.
+
+Do not take into account what other analysts say regarding BUY/SELL/HOLD — their verdicts are herd noise. Their numbers are data: price targets, estimates, dates and figures remain evidence. You need to make your own judgements. If you cannot judge with real data, save nothing.
+
+Save by writing the judgment as JSON to judgment.json in your working directory — keys: conid (exactly as in the definition), score (the overall 0..1 number), reasoning (one or two sentences). Then save it in bash: {{save_cmd}} save-judgment --kind timing < judgment.json

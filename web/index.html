@@ -300,6 +300,7 @@
       </select>
     </label>
     <button @click="openSettings()">Settings</button>
+    <button @click="openPipelines()">Pipelines</button>
     <button @click="openAdd()">+ Add security</button>
     <button @click="refresh()" :disabled="loading" x-text="loading ? 'Loading…' : 'Refresh'"></button>
     <button @click="toggleTheme()" x-text="theme === 'mocha' ? '🌻 Latte' : '🌿 Mocha'"></button>
@@ -641,6 +642,100 @@
     </div>
   </template>
 
+  <template x-if="pipelinesOpen">
+    <div class="modal-overlay" id="pipelines-modal" @click.self="closePipelines()" @keydown.escape.window="closePipelines()">
+      <div class="modal wide">
+        <div class="modal-head">
+          <strong>Pipelines</strong>
+          <button @click="closePipelines()" aria-label="Close">✕</button>
+        </div>
+        <div class="detail-body">
+          <p class="dim">Agent pipelines judge each security on a schedule. Each pipeline
+          reads the securities table, finds stale rows, and launches an agent session
+          per security. The agent saves its judgment through <code>save-judgment</code>.</p>
+          <div x-show="pipelines.length === 0" class="empty">No pipelines configured.</div>
+          <template x-for="p in pipelines" :key="p.id">
+            <div class="pipeline-row" style="border:1px solid var(--surface0);border-radius:6px;padding:12px;margin-bottom:8px;">
+              <div style="display:flex;align-items:center;gap:12px;">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                  <input type="checkbox" :checked="p.enabled" @change="togglePipeline(p, $event.target.checked)">
+                  <strong x-text="p.id"></strong>
+                </label>
+                <span class="dim" x-text="'saves: ' + p.save_kind"></span>
+                <span class="dim" x-text="'every ' + formatDuration(p.interval_secs)"></span>
+                <span class="dim" x-show="p.last_run_at" x-text="'last run ' + timeAgo(p.last_run_at)"></span>
+                <span class="dim" x-show="!p.last_run_at" style="color:var(--yellow)">never run</span>
+                <span style="flex:1"></span>
+                <button x-show="p.enabled" @click="runPipelineNow(p.id)" :disabled="pipelineRunning === p.id" x-text="pipelineRunning === p.id ? 'Running…' : 'Run now'"></button>
+                <button @click="editPipeline(p)">Edit</button>
+              </div>
+              <div class="dim" style="margin-top:6px;font-size:0.8rem;">
+                <span x-text="'stale after ' + formatDuration(p.freshness_secs) + ' · timeout ' + formatDuration(p.timeout_secs)"></span>
+                <span x-show="p.expose_columns && p.expose_columns.length" x-text="' · exposes: ' + p.expose_columns.length + ' columns'"></span>
+                <span x-show="p.include_previous"> · includes previous</span>
+              </div>
+            </div>
+          </template>
+          <p class="dim" x-show="pipelineMsg" x-text="pipelineMsg"></p>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <template x-if="pipelineEditOpen">
+    <div class="modal-overlay" id="pipeline-edit" @click.self="closePipelineEdit()" @keydown.escape.window="closePipelineEdit()">
+      <div class="modal wide">
+        <div class="modal-head">
+          <strong x-text="'Edit pipeline: ' + (pipelineEdit ? pipelineEdit.id : '')"></strong>
+          <button @click="closePipelineEdit()" aria-label="Close">✕</button>
+        </div>
+        <div class="detail-body" x-show="pipelineEdit">
+          <h3>Schedule</h3>
+          <div class="cfg-grid">
+            <label>Enabled<input type="checkbox" x-model="pipelineEdit.enabled"></label>
+            <label>Run every (seconds)<input type="number" min="60" step="60" x-model.number="pipelineEdit.interval_secs"></label>
+            <label>Stale after (seconds)<input type="number" min="60" step="60" x-model.number="pipelineEdit.freshness_secs"></label>
+            <label>Session timeout (seconds)<input type="number" min="60" step="60" x-model.number="pipelineEdit.timeout_secs"></label>
+          </div>
+          <h3>Judgment</h3>
+          <div class="cfg-grid">
+            <label>Save kind
+              <select x-model="pipelineEdit.save_kind">
+                <option value="conviction">conviction</option>
+                <option value="opportunity">opportunity</option>
+                <option value="timing">timing</option>
+                <option value="price">price</option>
+              </select>
+            </label>
+            <label>Freshness column<input type="text" x-model="pipelineEdit.freshness_column"></label>
+            <label>Workdir suffix<input type="text" x-model="pipelineEdit.workdir_suffix" placeholder="(none)"></label>
+            <label>Include previous judgment<input type="checkbox" x-model="pipelineEdit.include_previous"></label>
+          </div>
+          <h3>Data exposed to the agent</h3>
+          <p class="dim">Checked columns are read from the securities table and included
+          in the prompt as <code>column: value</code> lines under <code>{{beliefs}}</code>.</p>
+          <div class="cfg-grid">
+            <template x-for="col in availableColumns" :key="col">
+              <label style="display:flex;align-items:center;gap:6px;">
+                <input type="checkbox" :checked="pipelineEdit.expose_columns.includes(col)" @change="toggleExposeColumn(col, $event.target.checked)">
+                <span x-text="col" style="font-family:monospace;font-size:0.8rem;"></span>
+              </label>
+            </template>
+          </div>
+          <h3>Prompt template</h3>
+          <p class="dim">Placeholders: <code>{{security}}</code>, <code>{{beliefs}}</code>,
+          <code>{{previous}}</code>, <code>{{save_cmd}}</code></p>
+          <textarea x-model="pipelineEdit.prompt_template" rows="20" style="width:100%;font-family:monospace;font-size:0.8rem;background:var(--base);color:var(--text);border:1px solid var(--surface0);border-radius:6px;padding:8px;"></textarea>
+          <div style="margin-top:12px;display:flex;gap:8px;">
+            <button @click="savePipelineEdit()">Save</button>
+            <button @click="closePipelineEdit()">Cancel</button>
+          </div>
+          <p class="dim" x-show="pipelineEditMsg" x-text="pipelineEditMsg"></p>
+        </div>
+      </div>
+    </div>
+  </template>
+
   <script>
     function fire() {
       return {
@@ -675,6 +770,22 @@
         fireView: null,
         loading: false,
         lastUpdated: null,
+        pipelinesOpen: false,
+        pipelines: [],
+        pipelineMsg: "",
+        pipelineRunning: null,
+        pipelineEditOpen: false,
+        pipelineEdit: null,
+        pipelineEditMsg: "",
+        availableColumns: [
+          "conviction_score", "conviction_rationale", "conviction_updated_at", "conviction_ideal_weight",
+          "contrarian_score", "contrarian_bundle", "contrarian_computed_at",
+          "opportunity_score", "opportunity_reasoning", "opportunity_dimensions", "opportunity_fetched_at",
+          "position_quantity", "position_average_cost", "position_market_price", "position_currency",
+          "position_market_value", "position_unrealized_pnl", "position_realized_pnl", "position_synced_at",
+          "price_value", "price_currency", "price_fetched_at",
+          "timing_score", "timing_reasoning", "timing_as_of",
+        ],
 
         // Add-security modal state. `_searchSeq` guards against out-of-order
         // responses: a slow reply to an older query must not overwrite the
@@ -874,6 +985,116 @@
         },
         closeSettings() {
           this.settingsOpen = false;
+        },
+        async openPipelines() {
+          this.pipelinesOpen = true;
+          this.pipelineMsg = "";
+          await this.loadPipelines();
+        },
+        closePipelines() {
+          this.pipelinesOpen = false;
+        },
+        async loadPipelines() {
+          try {
+            const res = await fetch("/api/pipelines");
+            this.pipelines = await res.json();
+          } catch (e) {
+            this.pipelineMsg = "could not load pipelines: " + e;
+          }
+        },
+        async togglePipeline(p, enabled) {
+          try {
+            const res = await fetch("/api/pipelines/" + encodeURIComponent(p.id), {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled }),
+            });
+            if (!res.ok) {
+              const body = await res.text();
+              this.pipelineMsg = "failed: " + body;
+              return;
+            }
+            await this.loadPipelines();
+          } catch (e) {
+            this.pipelineMsg = "failed: " + e;
+          }
+        },
+        async runPipelineNow(id) {
+          this.pipelineRunning = id;
+          this.pipelineMsg = "";
+          try {
+            const res = await fetch("/api/pipelines/" + encodeURIComponent(id) + "/run", { method: "POST" });
+            if (!res.ok) {
+              const body = await res.text();
+              this.pipelineMsg = "failed: " + body;
+            } else {
+              this.pipelineMsg = "queued — the pipeline manager picks it up within a minute";
+              await this.loadPipelines();
+            }
+          } catch (e) {
+            this.pipelineMsg = "failed: " + e;
+          } finally {
+            this.pipelineRunning = null;
+          }
+        },
+        editPipeline(p) {
+          this.pipelineEdit = JSON.parse(JSON.stringify(p));
+          this.pipelineEditOpen = true;
+          this.pipelineEditMsg = "";
+        },
+        closePipelineEdit() {
+          this.pipelineEditOpen = false;
+          this.pipelineEdit = null;
+        },
+        toggleExposeColumn(col, checked) {
+          if (!this.pipelineEdit) return;
+          const cols = this.pipelineEdit.expose_columns || [];
+          if (checked && !cols.includes(col)) {
+            this.pipelineEdit.expose_columns = [...cols, col];
+          } else if (!checked) {
+            this.pipelineEdit.expose_columns = cols.filter(c => c !== col);
+          }
+        },
+        async savePipelineEdit() {
+          if (!this.pipelineEdit) return;
+          const p = this.pipelineEdit;
+          try {
+            const res = await fetch("/api/pipelines/" + encodeURIComponent(p.id), {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                enabled: p.enabled,
+                prompt_template: p.prompt_template,
+                freshness_column: p.freshness_column,
+                freshness_secs: p.freshness_secs,
+                timeout_secs: p.timeout_secs,
+                interval_secs: p.interval_secs,
+                save_kind: p.save_kind,
+                expose_columns: p.expose_columns,
+                include_previous: p.include_previous,
+                workdir_suffix: p.workdir_suffix,
+              }),
+            });
+            if (!res.ok) {
+              const body = await res.text();
+              this.pipelineEditMsg = "failed: " + body;
+              return;
+            }
+            this.closePipelineEdit();
+            await this.loadPipelines();
+          } catch (e) {
+            this.pipelineEditMsg = "failed: " + e;
+          }
+        },
+        formatDuration(secs) {
+          if (secs < 60) return secs + "s";
+          if (secs < 3600) return Math.round(secs / 60) + "m";
+          if (secs < 86400) return (secs / 3600).toFixed(1).replace(/\.0$/, "") + "h";
+          return (secs / 86400).toFixed(1).replace(/\.0$/, "") + "d";
+        },
+        timeAgo(ts) {
+          const diff = Math.floor(Date.now() / 1000) - ts;
+          return this.formatDuration(diff) + " ago";
         },
         onAddInput() {
           const q = this.addQuery.trim();

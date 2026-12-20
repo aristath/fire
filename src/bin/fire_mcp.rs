@@ -84,6 +84,9 @@ fn main() {
         "get-timings" => read_command("get_timings", db_path_ref),
         "get-signals" => read_command("get_signals", db_path_ref),
         "get-positions" => read_command("get_positions", db_path_ref),
+        "save-judgment" => {
+            write_command(args.next(), "save_judgment", "save-judgment", db_path_ref)
+        }
         "live-prices" => match fire::mcp::live_prices(db_path_ref) {
             Ok(rows) => {
                 println!("{}", serde_json::to_string(&rows).unwrap_or_default());
@@ -107,7 +110,7 @@ fn main() {
             std::process::exit(if is_error { 1 } else { 0 });
         }
         other => {
-            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | set-switches | set-venue | save-opportunity | get-opportunities | save-conviction | get-convictions | save-timing | get-timings | get-signals | get-positions | call-pipeline | live-prices");
+            eprintln!("fire-mcp: unknown command {other}; expected serve | get-securities | put-price | set-switches | set-venue | save-opportunity | get-opportunities | save-conviction | get-convictions | save-timing | get-timings | get-signals | get-positions | save-judgment | call-pipeline | live-prices");
             std::process::exit(2);
         }
     }

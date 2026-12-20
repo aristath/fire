@@ -29,6 +29,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config::harden_db(std::path::Path::new(&db_path))
         .map_err(|e| format!("could not harden the database: {e}"))?;
     settings::ensure_schema(&conn)?;
+    pipelines::ensure_schema(&conn)?;
+    pipelines::seed_defaults(&conn)?;
     let repo = config::repo_root();
     let outcome = config::import_legacy(
         &mut conn,
@@ -91,47 +93,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("FIRE_AGENT".to_string(), agent_binary.clone()),
         ],
     ))?;
-    sched.register(pipelines::script_job(
-        "opportunity_pipeline",
-        Duration::from_secs(6 * 3600),
-        python.clone(),
-        pipelines_dir.join("opportunity.py"),
-        vec![
-            ("FIRE_WORK".to_string(), work_root.clone()),
-            (
-                "FIRE_MCP".to_string(),
-                fire_mcp.to_string_lossy().into_owned(),
-            ),
-            ("FIRE_AGENT".to_string(), agent_binary.clone()),
-        ],
-    ))?;
-    sched.register(pipelines::script_job(
-        "conviction_pipeline",
-        Duration::from_secs(6 * 3600),
-        python.clone(),
-        pipelines_dir.join("conviction.py"),
-        vec![
-            ("FIRE_WORK".to_string(), work_root.clone()),
-            (
-                "FIRE_MCP".to_string(),
-                fire_mcp.to_string_lossy().into_owned(),
-            ),
-            ("FIRE_AGENT".to_string(), agent_binary.clone()),
-        ],
-    ))?;
-    sched.register(pipelines::script_job(
-        "timing_pipeline",
-        Duration::from_secs(6 * 3600),
-        python.clone(),
-        pipelines_dir.join("timing.py"),
-        vec![
-            ("FIRE_WORK".to_string(), work_root.clone()),
-            (
-                "FIRE_MCP".to_string(),
-                fire_mcp.to_string_lossy().into_owned(),
-            ),
-            ("FIRE_AGENT".to_string(), agent_binary.clone()),
-        ],
+    sched.register(pipelines::pipeline_manager_job(
+        db_path.clone(),
+        pipelines::RunnerConfig {
+            work_root: PathBuf::from(&work_root),
+            agent_binary: agent_binary.clone(),
+            fire_mcp_bin: fire_mcp.to_string_lossy().into_owned(),
+            session_tools: std::env::var("FIRE_SESSION_TOOLS")
+                .unwrap_or_else(|_| "bash,read".to_string()),
+        },
     ))?;
     sched.register(fire::sync::sync_job(addr.clone(), db_path.clone()))?;
     sched.register(fire::history::sync_job(addr.clone(), db_path.clone()))?;
@@ -141,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&web_addr).await?;
     println!("fire · web UI at http://{web_addr}");
     println!(
-        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), opportunity_pipeline (6h), conviction_pipeline (6h), timing_pipeline (6h), planner_plan (configurable), executor (configurable). Ctrl-C to stop."
+        "fire · heartbeat running — jobs: broker_sync (configurable, default 5m), securities_sync (30m), fx_sync (1h), history_sync (configurable, default 6h), price_pipeline (30m), pipeline_manager (1m tick, runs due pipelines), planner_plan (configurable), executor (configurable). Ctrl-C to stop."
     );
     tokio::spawn(web::serve(listener, db_path.clone(), addr));
     let retry_path = db_path.clone();

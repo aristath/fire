@@ -143,6 +143,22 @@ fn tools() -> Value {
             "name": "get_positions",
             "description": "Every held position as last synced from the broker: conid, quantity, average cost, market price and value in the listing currency, unrealized and realized P&L, and the sync moment. A read of the stored broker picture, not a live broker call.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "save_judgment",
+            "description": "Store a judgment for a security fire knows. The kind determines which columns are written: 'conviction' (10-year quality verdict), 'opportunity' (is it cheap now), 'timing' (is now a good moment), or 'price' (current market price). Score is 0..1 for judgment kinds, or the price value for 'price'. Refused (with a reason) for unknown conids, invalid scores, or empty reasoning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conid": { "type": "integer", "description": "fire's stable contract id for the security" },
+                    "kind": { "type": "string", "enum": ["conviction", "opportunity", "timing", "price"], "description": "the kind of judgment" },
+                    "score": { "type": "number", "description": "the score 0..1 (or price value for kind=price)" },
+                    "reasoning": { "type": "string", "description": "prose explaining the judgment (not needed for kind=price)" },
+                    "currency": { "type": "string", "description": "listing currency (required for kind=price)" },
+                    "details": { "type": "object", "description": "optional JSON details (dimensions for kind=opportunity)" }
+                },
+                "required": ["conid", "kind", "score"]
+            }
         }
     ])
 }
@@ -207,6 +223,7 @@ pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
         "get_timings" => get_timings(db_path),
         "get_signals" => get_signals(db_path),
         "get_positions" => get_positions(db_path),
+        "save_judgment" => save_judgment(args, db_path),
         "call_pipeline" => call_pipeline(args, db_path),
         other => (format!("unknown tool: {other}"), true),
     }
@@ -477,6 +494,98 @@ fn get_positions(db_path: &Path) -> (String, bool) {
     }
 }
 
+fn save_judgment(args: &Value, db_path: &Path) -> (String, bool) {
+    let conid = match args.get("conid").and_then(Value::as_i64) {
+        Some(c) => c as i32,
+        None => return ("save_judgment needs an integer conid".into(), true),
+    };
+    let kind_str = match args.get("kind").and_then(Value::as_str) {
+        Some(k) => k,
+        None => return ("save_judgment needs a kind string".into(), true),
+    };
+    let kind = match crate::pipelines::SaveKind::parse(kind_str) {
+        Some(k) => k,
+        None => {
+            return (
+                format!("save_judgment: unknown kind '{kind_str}'; expected conviction, opportunity, timing, or price"),
+                true,
+            )
+        }
+    };
+    let score = match args.get("score").and_then(Value::as_f64) {
+        Some(s) => s,
+        None => return ("save_judgment needs a numeric score".into(), true),
+    };
+
+    let mut conn = match open(db_path) {
+        Ok(c) => c,
+        Err(e) => return (e, true),
+    };
+
+    let result = match kind {
+        crate::pipelines::SaveKind::Conviction => {
+            let rationale = match args.get("reasoning").and_then(Value::as_str) {
+                Some(r) => r,
+                None => {
+                    return (
+                        "save_judgment: conviction needs a reasoning string".into(),
+                        true,
+                    )
+                }
+            };
+            convictions::store_conviction(&mut conn, conid, score, rationale)
+                .map_err(|e| e.to_string())
+        }
+        crate::pipelines::SaveKind::Opportunity => {
+            let reasoning = match args.get("reasoning").and_then(Value::as_str) {
+                Some(r) => r,
+                None => {
+                    return (
+                        "save_judgment: opportunity needs a reasoning string".into(),
+                        true,
+                    )
+                }
+            };
+            let dimensions = args
+                .get("details")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            opportunities::store_opportunity(&mut conn, conid, score, reasoning, &dimensions)
+                .map_err(|e| e.to_string())
+        }
+        crate::pipelines::SaveKind::Timing => {
+            let reasoning = match args.get("reasoning").and_then(Value::as_str) {
+                Some(r) => r,
+                None => {
+                    return (
+                        "save_judgment: timing needs a reasoning string".into(),
+                        true,
+                    )
+                }
+            };
+            timings::store_timing(&mut conn, conid, score, reasoning).map_err(|e| e.to_string())
+        }
+        crate::pipelines::SaveKind::Price => {
+            let currency = match args.get("currency").and_then(Value::as_str) {
+                Some(c) => c,
+                None => return ("save_judgment: price needs a currency string".into(), true),
+            };
+            prices::store_price(&mut conn, conid, score, currency).map_err(|e| e.to_string())
+        }
+    };
+
+    match result {
+        Ok(ts) => (
+            format!(
+                "stored {} judgment score {score} for conid {conid} at {ts}",
+                kind.as_str()
+            ),
+            false,
+        ),
+        Err(e) => (e, true),
+    }
+}
+
 pub fn call_pipeline(args: &Value, db_path: &std::path::Path) -> (String, bool) {
     let conn = match open(db_path) {
         Ok(c) => c,
@@ -669,7 +778,8 @@ mod tests {
                 "save_timing",
                 "get_timings",
                 "get_signals",
-                "get_positions"
+                "get_positions",
+                "save_judgment"
             ]
         );
     }
