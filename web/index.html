@@ -339,8 +339,8 @@
         <span title="broker-reported profit/loss today">Today</span>
         <strong :class="pnlClass(perf ? perf.daily_pnl_eur : null)" x-text="money(perf ? perf.daily_pnl_eur : null, true)"></strong>
       </div>
-      <div class="row sub" x-show="pipelineRunningInfo" style="color:var(--accent)">
-        <span x-text="'▶ ' + pipelineRunningInfo.pipeline_id + ' · ' + pipelineRunningInfo.symbol"></span>
+      <div class="row sub" :style="pipelineRunningInfo ? 'color:var(--accent)' : 'color:var(--subtext)'">
+        <span x-text="pipelineRunningInfo ? '▶ ' + pipelineRunningInfo.pipeline_id + ' · ' + pipelineRunningInfo.symbol : 'no pipeline running'"></span>
       </div>
     </div>
     <div class="card fire" id="card-fire">
