@@ -721,7 +721,13 @@
           </div>
           <h3>Judgment</h3>
           <div class="cfg-grid">
-            <label>Freshness column<input type="text" x-model="pipelineEdit.freshness_column"></label>
+            <label>Freshness column
+              <select x-model="pipelineEdit.freshness_column">
+                <template x-for="col in availableColumns" :key="col">
+                  <option :value="col" x-text="col"></option>
+                </template>
+              </select>
+            </label>
             <label>Workdir suffix<input type="text" x-model="pipelineEdit.workdir_suffix" placeholder="(none)"></label>
           </div>
           <h3>Data exposed to the agent</h3>
