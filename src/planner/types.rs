@@ -29,6 +29,7 @@ pub struct PlanParams {
     pub funding_conviction_bias: f64,
     pub balance_buffer_eur: f64,
     pub time_stop_days: i64,
+    pub scaleout_max_timing: f64,
 }
 
 impl Default for PlanParams {
@@ -60,6 +61,7 @@ impl Default for PlanParams {
             funding_conviction_bias: DEFAULT_FUNDING_CONVICTION_BIAS,
             balance_buffer_eur: DEFAULT_BALANCE_BUFFER_EUR,
             time_stop_days: DEFAULT_TIME_STOP_DAYS,
+            scaleout_max_timing: DEFAULT_SCALEOUT_MAX_TIMING,
         }
     }
 }

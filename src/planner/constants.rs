@@ -61,6 +61,8 @@ pub const FUNDING_CONVICTION_BIAS: &str = "planner_funding_conviction_bias";
 pub const DEFAULT_FUNDING_CONVICTION_BIAS: f64 = 1.0;
 pub const BALANCE_BUFFER_EUR: &str = "planner_balance_buffer_eur";
 pub const DEFAULT_BALANCE_BUFFER_EUR: f64 = 10.0;
+pub const SCALEOUT_MAX_TIMING: &str = "planner_scaleout_max_timing";
+pub const DEFAULT_SCALEOUT_MAX_TIMING: f64 = 0.60;
 pub const COARSE_STACK_SCORE: f64 = 0.8;
 
 pub const PRIORITY_SCORE_WEIGHT_PCT: f64 = 25.0;

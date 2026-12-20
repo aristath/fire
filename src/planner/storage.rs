@@ -191,6 +191,7 @@ pub fn params_from(conn: &Connection) -> PlanParams {
         ),
         balance_buffer_eur: param_f64(conn, BALANCE_BUFFER_EUR, p.balance_buffer_eur),
         time_stop_days: param_i64(conn, TIME_STOP_DAYS, p.time_stop_days),
+        scaleout_max_timing: param_f64(conn, SCALEOUT_MAX_TIMING, p.scaleout_max_timing),
     }
 }
 

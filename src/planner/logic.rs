@@ -355,9 +355,9 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
         let score = e.timing();
         let raw_delta = e.ideal_weight * planning - e.current_value_eur;
 
-        let (quantity, reason) = if stage < 1 && gain >= 0.10 {
+        let (quantity, reason) = if stage < 1 && gain >= 0.10 && score < p.scaleout_max_timing {
             (tranche(e.quantity), SellReason::Scaleout10)
-        } else if stage < 2 && gain >= 0.18 {
+        } else if stage < 2 && gain >= 0.18 && score < p.scaleout_max_timing {
             (tranche(e.quantity), SellReason::Scaleout18)
         } else if stage >= 1
             && gain > 0.0
@@ -380,6 +380,11 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
             continue;
         }
         let value_eur = quantity * price;
+        if matches!(reason, SellReason::Scaleout10 | SellReason::Scaleout18)
+            && value_eur < p.min_trade_eur
+        {
+            continue;
+        }
         out.push(PlanSell {
             conid: e.conid,
             quantity,

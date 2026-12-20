@@ -240,7 +240,7 @@ fn negative_cash_triggers_a_deficit_sell() {
 
 #[test]
 fn forced_exits_only_for_the_opportunity_sleeve() {
-    let mut e = entry(1, 1_000.0, 0.1, Some(0.9));
+    let mut e = entry(1, 1_000.0, 0.1, Some(0.58));
     e.average_cost_eur = 100.0;
     e.price_eur = Some(110.0);
     e.quantity = 10.0;
@@ -256,7 +256,7 @@ fn forced_exits_only_for_the_opportunity_sleeve() {
 #[test]
 fn scaleout_stages_and_precedence() {
     let mk = |conid: i32, price: f64, stage: i64| {
-        let mut e = entry(conid, 1_000.0, 0.1, Some(0.9));
+        let mut e = entry(conid, 1_000.0, 0.1, Some(0.58));
         e.average_cost_eur = 100.0;
         e.price_eur = Some(price);
         e.quantity = 10.0;
