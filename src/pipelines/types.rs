@@ -50,77 +50,6 @@ pub fn is_valid_column(name: &str) -> bool {
     VALID_COLUMNS.contains(&name)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SaveKind {
-    Conviction,
-    Opportunity,
-    Timing,
-    Price,
-}
-
-impl SaveKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SaveKind::Conviction => "conviction",
-            SaveKind::Opportunity => "opportunity",
-            SaveKind::Timing => "timing",
-            SaveKind::Price => "price",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "conviction" => Some(SaveKind::Conviction),
-            "opportunity" => Some(SaveKind::Opportunity),
-            "timing" => Some(SaveKind::Timing),
-            "price" => Some(SaveKind::Price),
-            _ => None,
-        }
-    }
-
-    pub fn score_column(&self) -> &'static str {
-        match self {
-            SaveKind::Conviction => "conviction_score",
-            SaveKind::Opportunity => "opportunity_score",
-            SaveKind::Timing => "timing_score",
-            SaveKind::Price => "price_value",
-        }
-    }
-
-    pub fn reasoning_column(&self) -> &'static str {
-        match self {
-            SaveKind::Conviction => "conviction_rationale",
-            SaveKind::Opportunity => "opportunity_reasoning",
-            SaveKind::Timing => "timing_reasoning",
-            SaveKind::Price => "",
-        }
-    }
-
-    pub fn timestamp_column(&self) -> &'static str {
-        match self {
-            SaveKind::Conviction => "conviction_updated_at",
-            SaveKind::Opportunity => "opportunity_fetched_at",
-            SaveKind::Timing => "timing_as_of",
-            SaveKind::Price => "price_fetched_at",
-        }
-    }
-
-    pub fn details_column(&self) -> Option<&'static str> {
-        match self {
-            SaveKind::Opportunity => Some("opportunity_dimensions"),
-            _ => None,
-        }
-    }
-
-    pub fn currency_column(&self) -> Option<&'static str> {
-        match self {
-            SaveKind::Price => Some("price_currency"),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineDef {
     pub id: String,
@@ -130,7 +59,6 @@ pub struct PipelineDef {
     pub freshness_secs: i64,
     pub timeout_secs: i64,
     pub interval_secs: i64,
-    pub save_kind: SaveKind,
     pub expose_columns: Vec<String>,
     pub workdir_suffix: String,
 }

@@ -4,7 +4,7 @@ use axum::Json;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
-use crate::pipelines::{self, PipelineDef, PipelineStatus, SaveKind};
+use crate::pipelines::{self, PipelineDef, PipelineStatus};
 
 use super::AppState;
 
@@ -29,7 +29,6 @@ pub struct UpdatePipelineRequest {
     pub freshness_secs: Option<i64>,
     pub timeout_secs: Option<i64>,
     pub interval_secs: Option<i64>,
-    pub save_kind: Option<String>,
     pub expose_columns: Option<Vec<String>>,
     pub workdir_suffix: Option<String>,
 }
@@ -65,12 +64,6 @@ pub async fn update_pipeline(
         }
     }
 
-    let save_kind = match &req.save_kind {
-        Some(k) => SaveKind::parse(k)
-            .ok_or((StatusCode::BAD_REQUEST, format!("invalid save_kind: {k}")))?,
-        None => existing.save_kind,
-    };
-
     let def = PipelineDef {
         id: existing.id,
         enabled: req.enabled.unwrap_or(existing.enabled),
@@ -79,7 +72,6 @@ pub async fn update_pipeline(
         freshness_secs: req.freshness_secs.unwrap_or(existing.freshness_secs),
         timeout_secs: req.timeout_secs.unwrap_or(existing.timeout_secs),
         interval_secs: req.interval_secs.unwrap_or(existing.interval_secs),
-        save_kind,
         expose_columns: req.expose_columns.unwrap_or(existing.expose_columns),
         workdir_suffix: req.workdir_suffix.unwrap_or(existing.workdir_suffix),
     };

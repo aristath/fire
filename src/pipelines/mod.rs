@@ -13,7 +13,7 @@ pub use storage::{
     ensure_schema, load_all_defs, load_all_statuses, load_def, load_due_defs, load_enabled_defs,
     mark_run, reset_run, save_def, seed_defaults,
 };
-pub use types::{is_valid_column, PipelineDef, PipelineRunResult, PipelineStatus, SaveKind};
+pub use types::{is_valid_column, PipelineDef, PipelineRunResult, PipelineStatus};
 
 const TICK: Duration = Duration::from_secs(60);
 

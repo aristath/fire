@@ -661,7 +661,6 @@
                   <input type="checkbox" :checked="p.enabled" @change="togglePipeline(p, $event.target.checked)">
                   <strong x-text="p.id"></strong>
                 </label>
-                <span class="dim" x-text="'saves: ' + p.save_kind"></span>
                 <span class="dim" x-text="'every ' + formatDuration(p.interval_secs)"></span>
                 <span class="dim" x-show="p.last_run_at" x-text="'last run ' + timeAgo(p.last_run_at)"></span>
                 <span class="dim" x-show="!p.last_run_at" style="color:var(--yellow)">never run</span>
@@ -722,14 +721,6 @@
           </div>
           <h3>Judgment</h3>
           <div class="cfg-grid">
-            <label>Save kind
-              <select x-model="pipelineEdit.save_kind">
-                <option value="conviction">conviction</option>
-                <option value="opportunity">opportunity</option>
-                <option value="timing">timing</option>
-                <option value="price">price</option>
-              </select>
-            </label>
             <label>Freshness column<input type="text" x-model="pipelineEdit.freshness_column"></label>
             <label>Workdir suffix<input type="text" x-model="pipelineEdit.workdir_suffix" placeholder="(none)"></label>
           </div>
@@ -1105,7 +1096,6 @@
                 freshness_secs: this.composeDuration(p.freshness_value, p.freshness_unit),
                 timeout_secs: this.composeDuration(p.timeout_value, p.timeout_unit),
                 interval_secs: this.composeDuration(p.interval_value, p.interval_unit),
-                save_kind: p.save_kind,
                 expose_columns: p.expose_columns,
                 workdir_suffix: p.workdir_suffix,
               }),

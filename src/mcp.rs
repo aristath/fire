@@ -499,19 +499,16 @@ fn save_judgment(args: &Value, db_path: &Path) -> (String, bool) {
         Some(c) => c as i32,
         None => return ("save_judgment needs an integer conid".into(), true),
     };
-    let kind_str = match args.get("kind").and_then(Value::as_str) {
+    let kind = match args.get("kind").and_then(Value::as_str) {
         Some(k) => k,
         None => return ("save_judgment needs a kind string".into(), true),
     };
-    let kind = match crate::pipelines::SaveKind::parse(kind_str) {
-        Some(k) => k,
-        None => {
-            return (
-                format!("save_judgment: unknown kind '{kind_str}'; expected conviction, opportunity, timing, or price"),
-                true,
-            )
-        }
-    };
+    if !["conviction", "opportunity", "timing", "price"].contains(&kind) {
+        return (
+            format!("save_judgment: unknown kind '{kind}'; expected conviction, opportunity, timing, or price"),
+            true,
+        );
+    }
     let score = match args.get("score").and_then(Value::as_f64) {
         Some(s) => s,
         None => return ("save_judgment needs a numeric score".into(), true),
@@ -523,7 +520,7 @@ fn save_judgment(args: &Value, db_path: &Path) -> (String, bool) {
     };
 
     let result = match kind {
-        crate::pipelines::SaveKind::Conviction => {
+        "conviction" => {
             let rationale = match args.get("reasoning").and_then(Value::as_str) {
                 Some(r) => r,
                 None => {
@@ -536,7 +533,7 @@ fn save_judgment(args: &Value, db_path: &Path) -> (String, bool) {
             convictions::store_conviction(&mut conn, conid, score, rationale)
                 .map_err(|e| e.to_string())
         }
-        crate::pipelines::SaveKind::Opportunity => {
+        "opportunity" => {
             let reasoning = match args.get("reasoning").and_then(Value::as_str) {
                 Some(r) => r,
                 None => {
@@ -553,7 +550,7 @@ fn save_judgment(args: &Value, db_path: &Path) -> (String, bool) {
             opportunities::store_opportunity(&mut conn, conid, score, reasoning, &dimensions)
                 .map_err(|e| e.to_string())
         }
-        crate::pipelines::SaveKind::Timing => {
+        "timing" => {
             let reasoning = match args.get("reasoning").and_then(Value::as_str) {
                 Some(r) => r,
                 None => {
@@ -565,20 +562,21 @@ fn save_judgment(args: &Value, db_path: &Path) -> (String, bool) {
             };
             timings::store_timing(&mut conn, conid, score, reasoning).map_err(|e| e.to_string())
         }
-        crate::pipelines::SaveKind::Price => {
+        "price" => {
             let currency = match args.get("currency").and_then(Value::as_str) {
                 Some(c) => c,
                 None => return ("save_judgment: price needs a currency string".into(), true),
             };
             prices::store_price(&mut conn, conid, score, currency).map_err(|e| e.to_string())
         }
+        _ => unreachable!(),
     };
 
     match result {
         Ok(ts) => (
             format!(
                 "stored {} judgment score {score} for conid {conid} at {ts}",
-                kind.as_str()
+                kind
             ),
             false,
         ),
