@@ -435,7 +435,12 @@
                   x-html="sparkline(r)"></td>
               <td class="num" x-text="money(r.market_value)"></td>
               <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
-              <td class="num" x-text="idealWeight(r.symbol)"></td>
+              <td class="num">
+                <span x-text="idealWeight(r.symbol)"></span>
+                <span x-show="weightDiff(r) !== null && Math.abs(weightDiff(r)) > 0.0001"
+                      :style="weightDiff(r) > 0 ? 'color:var(--green)' : 'color:var(--red)'"
+                      x-text="weightDiff(r) > 0 ? ' ▲' : ' ▼'"></span>
+              </td>
             </tr>
           </template>
         </tbody>
