@@ -21,4 +21,4 @@ fire.sqlite
 deploy/ib-gateway/.env
 
 # OS
-.DS_Store
+.DS_Storefire.db
