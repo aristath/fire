@@ -692,9 +692,33 @@
           <h3>Schedule</h3>
           <div class="cfg-grid">
             <label>Enabled<input type="checkbox" x-model="pipelineEdit.enabled"></label>
-            <label>Run every (seconds)<input type="number" min="60" step="60" x-model.number="pipelineEdit.interval_secs"></label>
-            <label>Stale after (seconds)<input type="number" min="60" step="60" x-model.number="pipelineEdit.freshness_secs"></label>
-            <label>Session timeout (seconds)<input type="number" min="60" step="60" x-model.number="pipelineEdit.timeout_secs"></label>
+            <label>Run every
+              <input type="number" min="1" x-model.number="pipelineEdit.interval_value" style="width:70px;">
+              <select x-model="pipelineEdit.interval_unit">
+                <option value="seconds">seconds</option>
+                <option value="minutes">minutes</option>
+                <option value="hours">hours</option>
+                <option value="days">days</option>
+              </select>
+            </label>
+            <label>Stale after
+              <input type="number" min="1" x-model.number="pipelineEdit.freshness_value" style="width:70px;">
+              <select x-model="pipelineEdit.freshness_unit">
+                <option value="seconds">seconds</option>
+                <option value="minutes">minutes</option>
+                <option value="hours">hours</option>
+                <option value="days">days</option>
+              </select>
+            </label>
+            <label>Session timeout
+              <input type="number" min="1" x-model.number="pipelineEdit.timeout_value" style="width:70px;">
+              <select x-model="pipelineEdit.timeout_unit">
+                <option value="seconds">seconds</option>
+                <option value="minutes">minutes</option>
+                <option value="hours">hours</option>
+                <option value="days">days</option>
+              </select>
+            </label>
           </div>
           <h3>Judgment</h3>
           <div class="cfg-grid">
@@ -1039,6 +1063,15 @@
         },
         editPipeline(p) {
           this.pipelineEdit = JSON.parse(JSON.stringify(p));
+          const interval = this.decomposeDuration(p.interval_secs);
+          this.pipelineEdit.interval_value = interval.value;
+          this.pipelineEdit.interval_unit = interval.unit;
+          const freshness = this.decomposeDuration(p.freshness_secs);
+          this.pipelineEdit.freshness_value = freshness.value;
+          this.pipelineEdit.freshness_unit = freshness.unit;
+          const timeout = this.decomposeDuration(p.timeout_secs);
+          this.pipelineEdit.timeout_value = timeout.value;
+          this.pipelineEdit.timeout_unit = timeout.unit;
           this.pipelineEditOpen = true;
           this.pipelineEditMsg = "";
         },
@@ -1069,9 +1102,9 @@
                 enabled: p.enabled,
                 prompt_template: p.prompt_template,
                 freshness_column: p.freshness_column,
-                freshness_secs: p.freshness_secs,
-                timeout_secs: p.timeout_secs,
-                interval_secs: p.interval_secs,
+                freshness_secs: this.composeDuration(p.freshness_value, p.freshness_unit),
+                timeout_secs: this.composeDuration(p.timeout_value, p.timeout_unit),
+                interval_secs: this.composeDuration(p.interval_value, p.interval_unit),
                 save_kind: p.save_kind,
                 expose_columns: p.expose_columns,
                 workdir_suffix: p.workdir_suffix,
@@ -1087,6 +1120,16 @@
           } catch (e) {
             this.pipelineEditMsg = "failed: " + e;
           }
+        },
+        decomposeDuration(secs) {
+          if (secs % 86400 === 0) return { value: secs / 86400, unit: "days" };
+          if (secs % 3600 === 0) return { value: secs / 3600, unit: "hours" };
+          if (secs % 60 === 0) return { value: secs / 60, unit: "minutes" };
+          return { value: secs, unit: "seconds" };
+        },
+        composeDuration(value, unit) {
+          const multipliers = { seconds: 1, minutes: 60, hours: 3600, days: 86400 };
+          return Math.round(value * (multipliers[unit] || 1));
         },
         formatDuration(secs) {
           if (secs < 60) return secs + "s";
