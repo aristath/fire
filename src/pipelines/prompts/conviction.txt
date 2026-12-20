@@ -1,9 +1,15 @@
 We have this security in our portfolio:
 
-{{security}}
+Symbol: {{symbol}}
+Name: {{name}}
+ISIN: {{isin}}
+Venue: {{venue}}
+Currency: {{currency}}
 
 Go online and look at various sources. Analyse the 10-year prospects of the company. Its current economics are not important. The day-to-day movements are not important. Minor fluctuations are not important. What matters is the long-term, 10-year prospects of the company. Does it have a vision? Does it have a plan? Do recent and evolving macroeconomic and geopolitical things affect its 10-year-long prospects? Things that are transient don't matter. Is the company making any moves to get ahead? Is it working towards getting better?
 
 Do you think that this company is a good investment for the next decade? Rate it from 0 to 1 for a 10-year investment/retirement portfolio: 0.5 neutral, above 0.5 leans own, below 0.5 leans avoid. If the research yields nothing reliable, save nothing.
 
-Save by writing the judgment as JSON to judgment.json in your working directory — keys: conid (exactly as in the definition), score (the 0..1 number), rationale (a few sentences of prose saying what earns the rating and what would move it up or down). Then save it in bash: {{save_cmd}} save-judgment --kind conviction < judgment.json
+When done, save your judgment by running this bash command (replace SCORE and REASONING with your verdict):
+
+{{save_cmd}} save-judgment '{"conid": {{conid}}, "kind": "conviction", "score": SCORE, "reasoning": "REASONING"}'

@@ -17,21 +17,23 @@ CREATE TABLE IF NOT EXISTS pipelines (
     interval_secs     INTEGER NOT NULL,
     save_kind         TEXT NOT NULL,
     expose_columns    TEXT NOT NULL DEFAULT '',
-    include_previous  INTEGER NOT NULL DEFAULT 0,
     workdir_suffix    TEXT NOT NULL DEFAULT '',
     last_run_at       INTEGER,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL
 );";
 
-const MIGRATIONS: [&str; 1] = ["ALTER TABLE pipelines ADD COLUMN last_run_at INTEGER"];
+const MIGRATIONS: &[&str] = &[
+    "ALTER TABLE pipelines ADD COLUMN last_run_at INTEGER",
+    "ALTER TABLE pipelines DROP COLUMN include_previous",
+];
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
     for migration in MIGRATIONS {
         if let Err(e) = conn.execute_batch(migration) {
             let msg = e.to_string();
-            if !msg.contains("duplicate column name") {
+            if !msg.contains("duplicate column name") && !msg.contains("no such column") {
                 return Err(e);
             }
         }
@@ -45,6 +47,9 @@ fn now_secs() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+const DEF_COLUMNS: &str = "id, enabled, prompt_template, freshness_column, freshness_secs,
+    timeout_secs, interval_secs, save_kind, expose_columns, workdir_suffix";
 
 fn row_to_def(row: &rusqlite::Row) -> rusqlite::Result<PipelineDef> {
     let save_kind_str: String = row.get(7)?;
@@ -68,18 +73,13 @@ fn row_to_def(row: &rusqlite::Row) -> rusqlite::Result<PipelineDef> {
         interval_secs: row.get(6)?,
         save_kind,
         expose_columns,
-        include_previous: row.get::<_, i64>(9)? != 0,
-        workdir_suffix: row.get(10)?,
+        workdir_suffix: row.get(9)?,
     })
 }
 
 pub fn load_def(conn: &Connection, id: &str) -> rusqlite::Result<Option<PipelineDef>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, enabled, prompt_template, freshness_column, freshness_secs,
-                timeout_secs, interval_secs, save_kind, expose_columns,
-                include_previous, workdir_suffix
-         FROM pipelines WHERE id = ?1",
-    )?;
+    let sql = format!("SELECT {DEF_COLUMNS} FROM pipelines WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query_map(params![id], row_to_def)?;
     match rows.next() {
         Some(row) => Ok(Some(row?)),
@@ -88,26 +88,20 @@ pub fn load_def(conn: &Connection, id: &str) -> rusqlite::Result<Option<Pipeline
 }
 
 pub fn load_enabled_defs(conn: &Connection) -> rusqlite::Result<Vec<PipelineDef>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, enabled, prompt_template, freshness_column, freshness_secs,
-                timeout_secs, interval_secs, save_kind, expose_columns,
-                include_previous, workdir_suffix
-         FROM pipelines WHERE enabled = 1 ORDER BY id",
-    )?;
+    let sql = format!("SELECT {DEF_COLUMNS} FROM pipelines WHERE enabled = 1 ORDER BY id");
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_def)?;
     rows.collect()
 }
 
 pub fn load_due_defs(conn: &Connection, now: i64) -> rusqlite::Result<Vec<PipelineDef>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, enabled, prompt_template, freshness_column, freshness_secs,
-                timeout_secs, interval_secs, save_kind, expose_columns,
-                include_previous, workdir_suffix
-         FROM pipelines
+    let sql = format!(
+        "SELECT {DEF_COLUMNS} FROM pipelines
          WHERE enabled = 1
            AND (last_run_at IS NULL OR (last_run_at + interval_secs) <= ?1)
-         ORDER BY id",
-    )?;
+         ORDER BY id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![now], row_to_def)?;
     rows.collect()
 }
@@ -121,26 +115,18 @@ pub fn mark_run(conn: &Connection, id: &str, timestamp: i64) -> rusqlite::Result
 }
 
 pub fn load_all_defs(conn: &Connection) -> rusqlite::Result<Vec<PipelineDef>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, enabled, prompt_template, freshness_column, freshness_secs,
-                timeout_secs, interval_secs, save_kind, expose_columns,
-                include_previous, workdir_suffix
-         FROM pipelines ORDER BY id",
-    )?;
+    let sql = format!("SELECT {DEF_COLUMNS} FROM pipelines ORDER BY id");
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_def)?;
     rows.collect()
 }
 
 pub fn load_all_statuses(conn: &Connection) -> rusqlite::Result<Vec<super::types::PipelineStatus>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, enabled, prompt_template, freshness_column, freshness_secs,
-                timeout_secs, interval_secs, save_kind, expose_columns,
-                include_previous, workdir_suffix, last_run_at
-         FROM pipelines ORDER BY id",
-    )?;
+    let sql = format!("SELECT {DEF_COLUMNS}, last_run_at FROM pipelines ORDER BY id");
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
         let def = row_to_def(row)?;
-        let last_run_at: Option<i64> = row.get(11)?;
+        let last_run_at: Option<i64> = row.get(10)?;
         Ok(super::types::PipelineStatus { def, last_run_at })
     })?;
     rows.collect()
@@ -160,9 +146,9 @@ pub fn save_def(conn: &Connection, def: &PipelineDef) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO pipelines (id, enabled, prompt_template, freshness_column,
                                 freshness_secs, timeout_secs, interval_secs,
-                                save_kind, expose_columns, include_previous,
-                                workdir_suffix, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+                                save_kind, expose_columns, workdir_suffix,
+                                created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
          ON CONFLICT(id) DO UPDATE SET
             enabled = excluded.enabled,
             prompt_template = excluded.prompt_template,
@@ -172,7 +158,6 @@ pub fn save_def(conn: &Connection, def: &PipelineDef) -> rusqlite::Result<()> {
             interval_secs = excluded.interval_secs,
             save_kind = excluded.save_kind,
             expose_columns = excluded.expose_columns,
-            include_previous = excluded.include_previous,
             workdir_suffix = excluded.workdir_suffix,
             updated_at = excluded.updated_at",
         params![
@@ -185,7 +170,6 @@ pub fn save_def(conn: &Connection, def: &PipelineDef) -> rusqlite::Result<()> {
             def.interval_secs,
             def.save_kind.as_str(),
             expose_str,
-            def.include_previous as i64,
             def.workdir_suffix,
             now,
         ],
@@ -204,8 +188,12 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
             timeout_secs: 3600,
             interval_secs: 6 * 3600,
             save_kind: SaveKind::Conviction,
-            expose_columns: vec![],
-            include_previous: false,
+            expose_columns: vec![
+                "conid".to_string(),
+                "symbol".to_string(),
+                "isin".to_string(),
+                "currency".to_string(),
+            ],
             workdir_suffix: String::new(),
         },
         PipelineDef {
@@ -217,8 +205,12 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
             timeout_secs: 3600,
             interval_secs: 6 * 3600,
             save_kind: SaveKind::Opportunity,
-            expose_columns: vec![],
-            include_previous: false,
+            expose_columns: vec![
+                "conid".to_string(),
+                "symbol".to_string(),
+                "isin".to_string(),
+                "currency".to_string(),
+            ],
             workdir_suffix: String::new(),
         },
         PipelineDef {
@@ -231,6 +223,10 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
             interval_secs: 6 * 3600,
             save_kind: SaveKind::Timing,
             expose_columns: vec![
+                "conid".to_string(),
+                "symbol".to_string(),
+                "isin".to_string(),
+                "currency".to_string(),
                 "conviction_score".to_string(),
                 "conviction_rationale".to_string(),
                 "conviction_updated_at".to_string(),
@@ -238,7 +234,6 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
                 "opportunity_reasoning".to_string(),
                 "opportunity_fetched_at".to_string(),
                 "contrarian_score".to_string(),
-                "contrarian_bundle".to_string(),
                 "contrarian_computed_at".to_string(),
                 "position_quantity".to_string(),
                 "position_average_cost".to_string(),
@@ -248,7 +243,6 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
                 "timing_reasoning".to_string(),
                 "timing_as_of".to_string(),
             ],
-            include_previous: true,
             workdir_suffix: "timing".to_string(),
         },
     ];

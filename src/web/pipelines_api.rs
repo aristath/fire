@@ -31,7 +31,6 @@ pub struct UpdatePipelineRequest {
     pub interval_secs: Option<i64>,
     pub save_kind: Option<String>,
     pub expose_columns: Option<Vec<String>>,
-    pub include_previous: Option<bool>,
     pub workdir_suffix: Option<String>,
 }
 
@@ -82,7 +81,6 @@ pub async fn update_pipeline(
         interval_secs: req.interval_secs.unwrap_or(existing.interval_secs),
         save_kind,
         expose_columns: req.expose_columns.unwrap_or(existing.expose_columns),
-        include_previous: req.include_previous.unwrap_or(existing.include_previous),
         workdir_suffix: req.workdir_suffix.unwrap_or(existing.workdir_suffix),
     };
 

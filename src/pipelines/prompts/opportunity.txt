@@ -1,6 +1,10 @@
 Judge one security for one question: is NOW a good time to buy it, or is it too high? Buy low, sell high.
 
-{{security}}
+Symbol: {{symbol}}
+Name: {{name}}
+ISIN: {{isin}}
+Venue: {{venue}}
+Currency: {{currency}}
 
 Score each dimension 0..1 and weigh them into one overall score 0..1:
 
@@ -13,4 +17,8 @@ Score each dimension 0..1 and weigh them into one overall score 0..1:
 
 Above 0.5 leans buy; 0.8+ screaming buy; below 0.3 too high. If no reliable data exists, save nothing.
 
-Save by writing the judgment as JSON to judgment.json in your working directory — keys: conid (exactly as in the definition), score (the overall 0..1 number), reasoning (one or two sentences), dimensions (an object with the six keys, each {"score": 0..1, "reasoning": one sentence}). Then save it in bash: {{save_cmd}} save-judgment --kind opportunity < judgment.json
+When done, save your judgment by running this bash command (replace SCORE, REASONING, and DIMENSIONS with your verdict):
+
+{{save_cmd}} save-judgment '{"conid": {{conid}}, "kind": "opportunity", "score": SCORE, "reasoning": "REASONING", "details": DIMENSIONS}'
+
+DIMENSIONS is a JSON object with keys fair_value, peers, own_history, fundamental_momentum, tailwind, entry_timing, each {"score": 0..1, "reasoning": "one sentence"}

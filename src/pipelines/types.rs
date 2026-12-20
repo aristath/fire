@@ -132,7 +132,6 @@ pub struct PipelineDef {
     pub interval_secs: i64,
     pub save_kind: SaveKind,
     pub expose_columns: Vec<String>,
-    pub include_previous: bool,
     pub workdir_suffix: String,
 }
 

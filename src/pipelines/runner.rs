@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
-use super::types::{PipelineDef, PipelineRunResult};
+use super::types::{is_valid_column, PipelineDef, PipelineRunResult, VALID_COLUMNS};
 
 const AGENT_SESSION_PAUSE_SECS: u64 = 60;
 
@@ -24,13 +24,6 @@ fn now_secs() -> i64 {
 }
 
 struct SecurityRow {
-    conid: i32,
-    symbol: String,
-    long_name: String,
-    isin: String,
-    exchange: String,
-    currency: String,
-    venue_override: Option<String>,
     columns: HashMap<String, Option<String>>,
 }
 
@@ -48,39 +41,41 @@ pub struct PreparedSession {
     pub prompt: String,
 }
 
+fn find_template_columns(template: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("}}") {
+            let name = after_open[..end].trim();
+            if is_valid_column(name) && !cols.contains(&name.to_string()) {
+                cols.push(name.to_string());
+            }
+            rest = &after_open[end + 2..];
+        } else {
+            break;
+        }
+    }
+    cols
+}
+
 fn load_universe(conn: &Connection, def: &PipelineDef) -> rusqlite::Result<Vec<SecurityRow>> {
-    let mut all_columns = vec![
-        "conid".to_string(),
-        "symbol".to_string(),
-        "long_name".to_string(),
-        "isin".to_string(),
-        "exchange".to_string(),
-        "currency".to_string(),
-        "venue_override".to_string(),
-    ];
-    let mut extra_columns: Vec<String> = def.expose_columns.clone();
-    extra_columns.push(def.freshness_column.clone());
-    extra_columns.push(def.save_kind.score_column().to_string());
-    if !def.save_kind.reasoning_column().is_empty() {
-        extra_columns.push(def.save_kind.reasoning_column().to_string());
-    }
-    extra_columns.push(def.save_kind.timestamp_column().to_string());
-    if let Some(details_col) = def.save_kind.details_column() {
-        extra_columns.push(details_col.to_string());
-    }
-    if let Some(currency_col) = def.save_kind.currency_column() {
-        extra_columns.push(currency_col.to_string());
-    }
-    for col in &extra_columns {
-        if !super::types::is_valid_column(col) {
+    let mut all_columns: Vec<String> = Vec::new();
+
+    let mut needed: Vec<String> = def.expose_columns.clone();
+    needed.push(def.freshness_column.clone());
+    needed.extend(find_template_columns(&def.prompt_template));
+    needed.push("conid".to_string());
+    needed.push("symbol".to_string());
+
+    for col in &needed {
+        if !is_valid_column(col) {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "invalid column name: {col}"
             )));
         }
-    }
-    for col in extra_columns {
-        if !all_columns.contains(&col) {
-            all_columns.push(col);
+        if !all_columns.contains(col) {
+            all_columns.push(col.clone());
         }
     }
 
@@ -90,20 +85,11 @@ fn load_universe(conn: &Connection, def: &PipelineDef) -> rusqlite::Result<Vec<S
 
     let rows = stmt.query_map([], |row| {
         let mut columns = HashMap::new();
-        for (i, col) in all_columns.iter().enumerate().skip(7) {
+        for (i, col) in all_columns.iter().enumerate() {
             let val: Option<String> = row.get(i)?;
             columns.insert(col.clone(), val);
         }
-        Ok(SecurityRow {
-            conid: row.get(0)?,
-            symbol: row.get(1)?,
-            long_name: row.get(2)?,
-            isin: row.get(3)?,
-            exchange: row.get(4)?,
-            currency: row.get(5)?,
-            venue_override: row.get(6)?,
-            columns,
-        })
+        Ok(SecurityRow { columns })
     })?;
     rows.collect()
 }
@@ -118,79 +104,42 @@ fn is_stale(row: &SecurityRow, freshness_column: &str, freshness_secs: i64, now:
     }
 }
 
-fn build_security_json(row: &SecurityRow) -> String {
-    let venue = row.venue_override.as_deref().unwrap_or(&row.exchange);
-    serde_json::json!({
-        "conid": row.conid,
-        "symbol": row.symbol,
-        "name": row.long_name,
-        "isin": row.isin,
-        "venue": venue,
-        "currency": row.currency,
-    })
-    .to_string()
-}
-
-fn build_beliefs(row: &SecurityRow, expose_columns: &[String]) -> String {
-    if expose_columns.is_empty() {
-        return String::new();
-    }
-    let mut parts = Vec::new();
-    for col in expose_columns {
-        let val = row
-            .columns
-            .get(col)
-            .and_then(|v| v.as_deref())
-            .unwrap_or("none");
-        parts.push(format!("{col}: {val}"));
-    }
-    parts.join("\n")
-}
-
-fn build_previous(row: &SecurityRow, def: &PipelineDef) -> String {
-    let score_col = def.save_kind.score_column();
-    let reasoning_col = def.save_kind.reasoning_column();
-    let ts_col = def.save_kind.timestamp_column();
-
-    let score = row
-        .columns
-        .get(score_col)
+fn column_value(row: &SecurityRow, col: &str) -> String {
+    row.columns
+        .get(col)
         .and_then(|v| v.as_deref())
-        .unwrap_or("none");
-    let reasoning = if reasoning_col.is_empty() {
-        ""
-    } else {
-        row.columns
-            .get(reasoning_col)
-            .and_then(|v| v.as_deref())
-            .unwrap_or("")
-    };
-    let ts = row
-        .columns
-        .get(ts_col)
-        .and_then(|v| v.as_deref())
-        .unwrap_or("none");
-
-    if score == "none" {
-        "none — this is the first judgment".to_string()
-    } else {
-        format!("as of {ts}, score {score} — \"{reasoning}\"")
-    }
+        .unwrap_or("")
+        .to_string()
 }
 
 fn build_prompt(row: &SecurityRow, def: &PipelineDef, fire_mcp_bin: &str) -> String {
-    let security = build_security_json(row);
-    let beliefs = build_beliefs(row, &def.expose_columns);
-    let previous = if def.include_previous {
-        build_previous(row, def)
+    let mut prompt = def.prompt_template.clone();
+
+    for col in VALID_COLUMNS {
+        let placeholder = format!("{{{{{col}}}}}");
+        if !prompt.contains(&placeholder) {
+            continue;
+        }
+        let value = if def.expose_columns.iter().any(|c| c == col) {
+            column_value(row, col)
+        } else {
+            "(not exposed)".to_string()
+        };
+        prompt = prompt.replace(&placeholder, &value);
+    }
+
+    let long_name = column_value(row, "long_name");
+    let exchange = column_value(row, "exchange");
+    let venue_override = column_value(row, "venue_override");
+    let venue = if venue_override.is_empty() {
+        exchange
     } else {
-        String::new()
+        venue_override
     };
 
-    def.prompt_template
-        .replace("{{security}}", &security)
-        .replace("{{beliefs}}", &beliefs)
-        .replace("{{previous}}", &previous)
+    prompt
+        .replace("{{name}}", &long_name)
+        .replace("{{venue}}", &venue)
         .replace("{{save_cmd}}", fire_mcp_bin)
 }
 
@@ -206,10 +155,14 @@ pub fn prepare_run(
     let sessions: Vec<PreparedSession> = rows
         .iter()
         .filter(|r| is_stale(r, &def.freshness_column, def.freshness_secs, now))
-        .map(|r| PreparedSession {
-            conid: r.conid,
-            symbol: r.symbol.clone(),
-            prompt: build_prompt(r, def, fire_mcp_bin),
+        .map(|r| {
+            let conid = column_value(r, "conid").parse::<i32>().unwrap_or(0);
+            let symbol = column_value(r, "symbol");
+            PreparedSession {
+                conid,
+                symbol: symbol.clone(),
+                prompt: build_prompt(r, def, fire_mcp_bin),
+            }
         })
         .collect();
 

@@ -672,7 +672,6 @@
               <div class="dim" style="margin-top:6px;font-size:0.8rem;">
                 <span x-text="'stale after ' + formatDuration(p.freshness_secs) + ' · timeout ' + formatDuration(p.timeout_secs)"></span>
                 <span x-show="p.expose_columns && p.expose_columns.length" x-text="' · exposes: ' + p.expose_columns.length + ' columns'"></span>
-                <span x-show="p.include_previous"> · includes previous</span>
               </div>
             </div>
           </template>
@@ -709,22 +708,24 @@
             </label>
             <label>Freshness column<input type="text" x-model="pipelineEdit.freshness_column"></label>
             <label>Workdir suffix<input type="text" x-model="pipelineEdit.workdir_suffix" placeholder="(none)"></label>
-            <label>Include previous judgment<input type="checkbox" x-model="pipelineEdit.include_previous"></label>
           </div>
           <h3>Data exposed to the agent</h3>
-          <p class="dim">Checked columns are read from the securities table and included
-          in the prompt as <code>column: value</code> lines under <code>{{beliefs}}</code>.</p>
+          <p class="dim">Checked columns become available as placeholders in the prompt
+          template. For example, checking <code>conviction_score</code> makes
+          <code>{{conviction_score}}</code> resolve to the stored value. Unchecked
+          columns used in the template render as <code>(not exposed)</code>.</p>
+          <p class="dim">Always available: <code>{{conid}}</code>, <code>{{symbol}}</code>,
+          <code>{{name}}</code>, <code>{{isin}}</code>, <code>{{venue}}</code>,
+          <code>{{currency}}</code>, <code>{{save_cmd}}</code></p>
           <div class="cfg-grid">
             <template x-for="col in availableColumns" :key="col">
               <label style="display:flex;align-items:center;gap:6px;">
-                <input type="checkbox" :checked="pipelineEdit.expose_columns.includes(col)" @change="toggleExposeColumn(col, $event.target.checked)">
-                <span x-text="col" style="font-family:monospace;font-size:0.8rem;"></span>
+                <input type="checkbox" :checked="(pipelineEdit.expose_columns || []).includes(col)" @change="toggleExposeColumn(col, $event.target.checked)">
+                <span x-text="'{{' + col + '}}'" style="font-family:monospace;font-size:0.8rem;"></span>
               </label>
             </template>
           </div>
           <h3>Prompt template</h3>
-          <p class="dim">Placeholders: <code>{{security}}</code>, <code>{{beliefs}}</code>,
-          <code>{{previous}}</code>, <code>{{save_cmd}}</code></p>
           <textarea x-model="pipelineEdit.prompt_template" rows="20" style="width:100%;font-family:monospace;font-size:0.8rem;background:var(--base);color:var(--text);border:1px solid var(--surface0);border-radius:6px;padding:8px;"></textarea>
           <div style="margin-top:12px;display:flex;gap:8px;">
             <button @click="savePipelineEdit()">Save</button>
@@ -778,6 +779,7 @@
         pipelineEdit: null,
         pipelineEditMsg: "",
         availableColumns: [
+          "conid", "symbol", "long_name", "isin", "exchange", "currency", "venue_override",
           "conviction_score", "conviction_rationale", "conviction_updated_at", "conviction_ideal_weight",
           "contrarian_score", "contrarian_bundle", "contrarian_computed_at",
           "opportunity_score", "opportunity_reasoning", "opportunity_dimensions", "opportunity_fetched_at",
@@ -1048,7 +1050,10 @@
         },
         toggleExposeColumn(col, checked) {
           if (!this.pipelineEdit) return;
-          const cols = this.pipelineEdit.expose_columns || [];
+          if (!this.pipelineEdit.expose_columns) {
+            this.pipelineEdit.expose_columns = [];
+          }
+          const cols = this.pipelineEdit.expose_columns;
           if (checked && !cols.includes(col)) {
             this.pipelineEdit.expose_columns = [...cols, col];
           } else if (!checked) {
@@ -1071,7 +1076,6 @@
                 interval_secs: p.interval_secs,
                 save_kind: p.save_kind,
                 expose_columns: p.expose_columns,
-                include_previous: p.include_previous,
                 workdir_suffix: p.workdir_suffix,
               }),
             });
