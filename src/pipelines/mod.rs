@@ -8,12 +8,12 @@ pub mod runner;
 pub mod storage;
 pub mod types;
 
-pub use runner::{run_pipeline, RunnerConfig};
+pub use runner::{get_running_state, run_pipeline, RunnerConfig};
 pub use storage::{
     ensure_schema, load_all_defs, load_all_statuses, load_def, load_due_defs, load_enabled_defs,
     mark_run, reset_run, save_def, seed_defaults,
 };
-pub use types::{is_valid_column, PipelineDef, PipelineRunResult, PipelineStatus};
+pub use types::{is_valid_column, PipelineDef, PipelineRunResult, PipelineStatus, RunningInfo};
 
 const TICK: Duration = Duration::from_secs(60);
 

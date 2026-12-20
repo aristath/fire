@@ -339,6 +339,9 @@
         <span title="broker-reported profit/loss today">Today</span>
         <strong :class="pnlClass(perf ? perf.daily_pnl_eur : null)" x-text="money(perf ? perf.daily_pnl_eur : null, true)"></strong>
       </div>
+      <div class="row sub" x-show="pipelineRunningInfo" style="color:var(--accent)">
+        <span x-text="'▶ ' + pipelineRunningInfo.pipeline_id + ' · ' + pipelineRunningInfo.symbol"></span>
+      </div>
     </div>
     <div class="card fire" id="card-fire">
       <h2>FIRE plan</h2>
@@ -796,6 +799,7 @@
         pipelines: [],
         pipelineMsg: "",
         pipelineRunning: null,
+        pipelineRunningInfo: null,
         pipelineEditOpen: false,
         pipelineEdit: null,
         pipelineEditMsg: "",
@@ -888,6 +892,7 @@
               this.loadExecutor(),
               this.loadUi(),
               this.loadWatchlist(),
+              this.loadPipelineRunning(),
             ]);
           } finally {
             this._pollInflight = false;
@@ -1024,6 +1029,12 @@
           } catch (e) {
             this.pipelineMsg = "could not load pipelines: " + e;
           }
+        },
+        async loadPipelineRunning() {
+          try {
+            const res = await fetch("/api/pipelines/running");
+            this.pipelineRunningInfo = await res.json();
+          } catch (e) { /* the next tick retries */ }
         },
         async togglePipeline(p, enabled) {
           try {

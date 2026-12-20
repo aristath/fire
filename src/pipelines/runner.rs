@@ -1,12 +1,19 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rusqlite::Connection;
 
-use super::types::{is_valid_column, PipelineDef, PipelineRunResult, VALID_COLUMNS};
+use super::types::{is_valid_column, PipelineDef, PipelineRunResult, RunningInfo, VALID_COLUMNS};
 
 const AGENT_SESSION_PAUSE_SECS: u64 = 60;
+
+static RUNNING_STATE: Mutex<Option<RunningInfo>> = Mutex::new(None);
+
+pub fn get_running_state() -> Option<RunningInfo> {
+    RUNNING_STATE.lock().ok()?.clone()
+}
 
 #[derive(Clone)]
 pub struct RunnerConfig {
@@ -214,7 +221,14 @@ pub async fn execute_run(config: &RunnerConfig, prepared: &PreparedRun) -> Pipel
         if index > 0 {
             tokio::time::sleep(Duration::from_secs(AGENT_SESSION_PAUSE_SECS)).await;
         }
-        match launch_session(
+        if let Ok(mut state) = RUNNING_STATE.lock() {
+            *state = Some(RunningInfo {
+                pipeline_id: prepared.pipeline_id.clone(),
+                symbol: session.symbol.clone(),
+                conid: session.conid,
+            });
+        }
+        let result = launch_session(
             config,
             session.conid,
             &session.symbol,
@@ -222,8 +236,11 @@ pub async fn execute_run(config: &RunnerConfig, prepared: &PreparedRun) -> Pipel
             &prepared.workdir_suffix,
             prepared.timeout_secs,
         )
-        .await
-        {
+        .await;
+        if let Ok(mut state) = RUNNING_STATE.lock() {
+            *state = None;
+        }
+        match result {
             Ok(()) => {
                 launched += 1;
                 eprintln!(

@@ -78,3 +78,10 @@ pub struct PipelineStatus {
     pub def: PipelineDef,
     pub last_run_at: Option<i64>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RunningInfo {
+    pub pipeline_id: String,
+    pub symbol: String,
+    pub conid: i32,
+}

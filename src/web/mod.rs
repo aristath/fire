@@ -85,6 +85,7 @@ fn router(state: AppState) -> Router {
             get(settings_api::ui_prefs_api).put(settings_api::set_ui_prefs_api),
         )
         .route("/api/pipelines", get(pipelines_api::list_pipelines))
+        .route("/api/pipelines/running", get(pipelines_api::get_running))
         .route("/api/pipelines/{id}", put(pipelines_api::update_pipeline))
         .route(
             "/api/pipelines/{id}/run",

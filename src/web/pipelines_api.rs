@@ -4,7 +4,7 @@ use axum::Json;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
-use crate::pipelines::{self, PipelineDef, PipelineStatus};
+use crate::pipelines::{self, PipelineDef, PipelineStatus, RunningInfo};
 
 use super::AppState;
 
@@ -19,6 +19,10 @@ pub async fn list_pipelines(State(state): State<AppState>) -> Json<Vec<PipelineS
             Json(Vec::new())
         }
     }
+}
+
+pub async fn get_running() -> Json<Option<RunningInfo>> {
+    Json(pipelines::get_running_state())
 }
 
 #[derive(Deserialize)]
