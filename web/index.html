@@ -101,9 +101,11 @@
     .fire-grid input[type="range"] { width: 10rem; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
     .fire-grid select { width: 9rem; padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
 
-    .cfg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 0.6rem 1rem; margin: 0.6rem 0; }
-    .cfg-grid label { display: flex; flex-direction: column; gap: 0.2rem; }
-    .cfg-grid input { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
+    .form-table { width: 100%; border-collapse: collapse; margin: 0.6rem 0; }
+    .form-table td { padding: 0.3rem 0.5rem; vertical-align: middle; }
+    .form-table td:first-child { color: var(--subtext); white-space: nowrap; width: 1%; padding-right: 1rem; }
+    .form-table input[type="text"], .form-table input[type="number"], .form-table input[type="password"] { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
+    .form-table select { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .cash-row { display: flex; gap: 0.3rem; align-items: center; }
     .cash-row select { width: 4.5rem; }
     .cash-row input { width: 6rem; }
@@ -603,32 +605,32 @@
           the gateway, which re-logs-in unattended. Addresses and paths apply on the
           next restart.</p>
           <h3>App</h3>
-          <div class="cfg-grid">
-            <label>Web address<input type="text" x-model="cfg.web_addr"></label>
-            <label>Work dir<input type="text" x-model="cfg.work_dir"></label>
-            <label>Pipelines dir<input type="text" x-model="cfg.pipelines_dir"></label>
-            <label>Python<input type="text" x-model="cfg.python_bin"></label>
-            <label>Agent<input type="text" x-model="cfg.agent_bin"></label>
-          </div>
+          <table class="form-table">
+            <tr><td>Web address</td><td><input type="text" x-model="cfg.web_addr"></td></tr>
+            <tr><td>Work dir</td><td><input type="text" x-model="cfg.work_dir"></td></tr>
+            <tr><td>Pipelines dir</td><td><input type="text" x-model="cfg.pipelines_dir"></td></tr>
+            <tr><td>Python</td><td><input type="text" x-model="cfg.python_bin"></td></tr>
+            <tr><td>Agent</td><td><input type="text" x-model="cfg.agent_bin"></td></tr>
+          </table>
           <h3>IBKR gateway &amp; API</h3>
-          <div class="cfg-grid">
-            <label>Gateway address<input type="text" x-model="cfg.gateway_addr"></label>
-            <label>IBKR user<input type="text" x-model="cfg.ibkr_userid"></label>
-            <label>IBKR password<input type="text" x-model="cfg.ibkr_password"></label>
-            <label>TOTP secret<input type="text" x-model="cfg.totp_secret"></label>
-            <label>TWS server<input type="text" x-model="cfg.tws_server"></label>
-            <label>TWS server (paper)<input type="text" x-model="cfg.tws_server_paper"></label>
-            <label>Read-only API<input type="text" x-model="cfg.read_only_api"></label>
-            <label>Master client id<input type="text" x-model="cfg.tws_master_client_id"></label>
-            <label>Controller debug<input type="text" x-model="cfg.controller_debug"></label>
-            <label>Gateway trading mode<input type="text" x-model="cfg.gateway_trading_mode"></label>
-          </div>
+          <table class="form-table">
+            <tr><td>Gateway address</td><td><input type="text" x-model="cfg.gateway_addr"></td></tr>
+            <tr><td>IBKR user</td><td><input type="text" x-model="cfg.ibkr_userid"></td></tr>
+            <tr><td>IBKR password</td><td><input type="text" x-model="cfg.ibkr_password"></td></tr>
+            <tr><td>TOTP secret</td><td><input type="text" x-model="cfg.totp_secret"></td></tr>
+            <tr><td>TWS server</td><td><input type="text" x-model="cfg.tws_server"></td></tr>
+            <tr><td>TWS server (paper)</td><td><input type="text" x-model="cfg.tws_server_paper"></td></tr>
+            <tr><td>Read-only API</td><td><input type="text" x-model="cfg.read_only_api"></td></tr>
+            <tr><td>Master client id</td><td><input type="text" x-model="cfg.tws_master_client_id"></td></tr>
+            <tr><td>Controller debug</td><td><input type="text" x-model="cfg.controller_debug"></td></tr>
+            <tr><td>Gateway trading mode</td><td><input type="text" x-model="cfg.gateway_trading_mode"></td></tr>
+          </table>
           <h3>Data feeds</h3>
-          <div class="cfg-grid">
-            <label>EODHD token<input type="text" x-model="cfg.eodhd_api_token"></label>
-            <label>Flex token<input type="text" x-model="cfg.flex_token"></label>
-            <label>Flex query id<input type="text" x-model="cfg.flex_query_id"></label>
-          </div>
+          <table class="form-table">
+            <tr><td>EODHD token</td><td><input type="text" x-model="cfg.eodhd_api_token"></td></tr>
+            <tr><td>Flex token</td><td><input type="text" x-model="cfg.flex_token"></td></tr>
+            <tr><td>Flex query id</td><td><input type="text" x-model="cfg.flex_query_id"></td></tr>
+          </table>
           <h3>Broker sync</h3>
           <div class="fire-grid">
             <label>Broker sync every (min)<input type="number" min="1" step="1" x-model="syncInterval"></label>
@@ -689,9 +691,9 @@
         </div>
         <div class="detail-body" x-show="pipelineEdit">
           <h3>Schedule</h3>
-          <div class="cfg-grid">
-            <label>Enabled<input type="checkbox" x-model="pipelineEdit.enabled"></label>
-            <label>Run every
+          <table class="form-table">
+            <tr><td>Enabled</td><td><input type="checkbox" x-model="pipelineEdit.enabled"></td></tr>
+            <tr><td>Run every</td><td>
               <input type="number" min="1" x-model.number="pipelineEdit.interval_value" style="width:70px;">
               <select x-model="pipelineEdit.interval_unit">
                 <option value="seconds">seconds</option>
@@ -699,8 +701,8 @@
                 <option value="hours">hours</option>
                 <option value="days">days</option>
               </select>
-            </label>
-            <label>Stale after
+            </td></tr>
+            <tr><td>Stale after</td><td>
               <input type="number" min="1" x-model.number="pipelineEdit.freshness_value" style="width:70px;">
               <select x-model="pipelineEdit.freshness_unit">
                 <option value="seconds">seconds</option>
@@ -708,8 +710,8 @@
                 <option value="hours">hours</option>
                 <option value="days">days</option>
               </select>
-            </label>
-            <label>Session timeout
+            </td></tr>
+            <tr><td>Session timeout</td><td>
               <input type="number" min="1" x-model.number="pipelineEdit.timeout_value" style="width:70px;">
               <select x-model="pipelineEdit.timeout_unit">
                 <option value="seconds">seconds</option>
@@ -717,33 +719,33 @@
                 <option value="hours">hours</option>
                 <option value="days">days</option>
               </select>
-            </label>
-          </div>
+            </td></tr>
+          </table>
           <h3>Judgment</h3>
-          <div class="cfg-grid">
-            <label>Freshness column
+          <table class="form-table">
+            <tr><td>Freshness column</td><td>
               <select x-model="pipelineEdit.freshness_column">
                 <template x-for="col in availableColumns" :key="col">
                   <option :value="col" x-text="col"></option>
                 </template>
               </select>
-            </label>
-            <label>Workdir suffix<input type="text" x-model="pipelineEdit.workdir_suffix" placeholder="(none)"></label>
-          </div>
+            </td></tr>
+            <tr><td>Workdir suffix</td><td><input type="text" x-model="pipelineEdit.workdir_suffix" placeholder="(none)"></td></tr>
+          </table>
           <h3>Data exposed to the agent</h3>
           <p class="dim">Checked columns become available as placeholders in the prompt
           template. For example, checking <code>conviction_score</code> makes
           <code>{{conviction_score}}</code> resolve to the stored value. Unchecked
           columns used in the template render as <code>(not exposed)</code>.</p>
           <p class="dim">Always resolved (not a data column): <code>{{save_cmd}}</code> (fire-mcp binary path)</p>
-          <div class="cfg-grid">
+          <table class="form-table">
             <template x-for="col in availableColumns" :key="col">
-              <label style="display:flex;align-items:center;gap:6px;">
-                <input type="checkbox" :checked="(pipelineEdit.expose_columns || []).includes(col)" @change="toggleExposeColumn(col, $event.target.checked)">
-                <span x-text="'{{' + col + '}}'" style="font-family:monospace;font-size:0.8rem;"></span>
-              </label>
+              <tr>
+                <td><code x-text="'{{' + col + '}}'" style="font-family:monospace;font-size:0.8rem;"></code></td>
+                <td><input type="checkbox" :checked="(pipelineEdit.expose_columns || []).includes(col)" @change="toggleExposeColumn(col, $event.target.checked)"></td>
+              </tr>
             </template>
-          </div>
+          </table>
           <h3>Prompt template</h3>
           <textarea x-model="pipelineEdit.prompt_template" rows="20" style="width:100%;font-family:monospace;font-size:0.8rem;background:var(--base);color:var(--text);border:1px solid var(--surface0);border-radius:6px;padding:8px;"></textarea>
           <div style="margin-top:12px;display:flex;gap:8px;">
