@@ -1,15 +1,3 @@
-//! The broker picture, copied into fire's database.
-//!
-//! The app never asks the broker for anything at display time. A job pings
-//! IBKR on a configurable heartbeat, stores positions and the account summary
-//! here, and every read path in the app reads this database. When the broker
-//! is down, in its maintenance window, or occupied by another login, the app
-//! keeps showing the last stored picture instead of spinning or failing.
-//!
-//! Two tables: `positions` (one row per held security, the last synced
-//! picture of it) and `account_snapshot` (one row, the account totals). Both
-//! carry `synced_at` so readers can say how old the picture is.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,21 +8,14 @@ use crate::broker::{Broker, IbkrBroker};
 use crate::scheduler::Job;
 use crate::settings;
 
-/// The client id the sync job connects with; the web UI no longer connects at
-/// all, so the slots are free for this.
 pub const CLIENT_ID: i32 = 122;
 
-/// How often the job looks when the setting is untouched.
 pub const DEFAULT_INTERVAL_MINUTES: i64 = 5;
 
-/// The ticker cadence: the job wakes this often and skips the sync unless the
-/// configured interval has passed, so changing the interval needs no restart.
 const TICK: Duration = Duration::from_secs(60);
 
-/// The minutes between syncs, as a setting.
 pub const INTERVAL_MINUTES: &str = "sync_interval_minutes";
 
-/// The schemas: one row per held security, and one row for the account.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -57,8 +38,6 @@ CREATE TABLE IF NOT EXISTS account_snapshot (
     synced_at        INTEGER NOT NULL
 );",
     )?;
-    // Later additions: the richer account tags, nullable so an old row stays
-    // readable until the next sync fills them in.
     for (col, ty) in [
         ("buying_power", "REAL"),
         ("settled_cash", "REAL"),
@@ -87,14 +66,12 @@ CREATE TABLE IF NOT EXISTS account_snapshot (
     Ok(())
 }
 
-/// One held security as last synced.
 #[derive(Debug, Clone, serde::Serialize, PartialEq)]
 pub struct StoredPosition {
     pub conid: i32,
     pub quantity: f64,
     pub average_cost: f64,
     pub market_price: f64,
-    /// The currency the amounts are stated in (the listing currency).
     pub currency: String,
     pub market_value: f64,
     pub unrealized_pnl: f64,
@@ -102,9 +79,6 @@ pub struct StoredPosition {
     pub synced_at: i64,
 }
 
-/// The account totals as last synced, in the account's base currency. The
-/// optional tags are null until the broker has reported them (and stay null
-/// when the gateway does not send a tag at all).
 #[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
 pub struct StoredAccount {
     pub net_liquidation: f64,
@@ -115,8 +89,6 @@ pub struct StoredAccount {
     pub buying_power: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settled_cash: Option<f64>,
-    /// Raw `SettledCashByDate` ledger row ("20261218:507.41;20261222:106.19"),
-    /// base currency — when cash from recent trades settles (T+2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settled_cash_by_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,7 +101,6 @@ pub struct StoredAccount {
     pub available_funds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excess_liquidity: Option<f64>,
-    /// Broker-reported P&L (reqPnL), as of the same sync.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daily_pnl: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,7 +109,6 @@ pub struct StoredAccount {
     pub broker_realized_pnl: Option<f64>,
 }
 
-/// Store one position, replacing the previous picture of it.
 pub fn upsert_position(conn: &Connection, pos: &StoredPosition) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO positions (conid, quantity, average_cost, market_price, currency,
@@ -168,7 +138,6 @@ pub fn upsert_position(conn: &Connection, pos: &StoredPosition) -> rusqlite::Res
     Ok(())
 }
 
-/// Store the account totals; the single row is replaced whole.
 pub fn upsert_account(conn: &Connection, account: &StoredAccount) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO account_snapshot (id, net_liquidation, cash, currency, synced_at,
@@ -215,8 +184,6 @@ pub fn upsert_account(conn: &Connection, account: &StoredAccount) -> rusqlite::R
     Ok(())
 }
 
-/// Every stored position. A plain read — no schema creation — so a read-only
-/// connection against a database without the tables degrades to "nothing".
 pub fn load_positions(conn: &Connection) -> rusqlite::Result<Vec<StoredPosition>> {
     let mut stmt = conn.prepare(
         "SELECT conid, quantity, average_cost, market_price, currency, market_value,
@@ -239,7 +206,6 @@ pub fn load_positions(conn: &Connection) -> rusqlite::Result<Vec<StoredPosition>
     rows.collect()
 }
 
-/// The stored account totals, or None when nothing has been synced yet.
 pub fn load_account(conn: &Connection) -> rusqlite::Result<Option<StoredAccount>> {
     conn.query_row(
         "SELECT net_liquidation, cash, currency, synced_at, buying_power, settled_cash,
@@ -271,8 +237,6 @@ pub fn load_account(conn: &Connection) -> rusqlite::Result<Option<StoredAccount>
     .optional_or_none()
 }
 
-/// Whether a sync is due: never synced, or the last one is older than the
-/// interval.
 pub fn due(synced_at: Option<i64>, now: i64, interval_secs: i64) -> bool {
     match synced_at {
         None => true,
@@ -280,7 +244,6 @@ pub fn due(synced_at: Option<i64>, now: i64, interval_secs: i64) -> bool {
     }
 }
 
-/// The configured heartbeat in seconds.
 pub fn interval_secs(conn: &Connection) -> i64 {
     let minutes = settings::get(conn, INTERVAL_MINUTES)
         .and_then(|v| v.parse::<i64>().ok())
@@ -289,9 +252,6 @@ pub fn interval_secs(conn: &Connection) -> i64 {
     minutes * 60
 }
 
-/// The heartbeat job: wake every minute, sync when the configured interval
-/// has passed. One broker connection per sync, closed afterwards, so a gateway
-/// restart heals itself on the next tick and nothing else depends on it.
 pub fn sync_job(addr: String, db_path: String) -> Job {
     Job {
         name: "broker_sync",
@@ -315,11 +275,7 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
 
                 let broker = IbkrBroker::connect(&addr, CLIENT_ID).await?;
                 let account = broker.account().await?;
-                // The broker-side P&L rides along; a gateway that refuses
-                // reqPnL must not fail the whole sync.
                 let pnl = broker.account_pnl().await.ok();
-                // Same for the streaming ledger: SettledCashByDate carries the
-                // T+2 settlement schedule plain SettledCash does not.
                 let settled_by_date = broker.account_values().await.ok().and_then(|rows| {
                     rows.iter()
                         .find(|r| r.tag == "SettledCashByDate" && r.currency == "BASE")
@@ -328,9 +284,6 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 });
                 let holdings = broker.holdings().await?;
 
-                // The position feed names securities by symbol and exchange;
-                // the reference table is where the conid and the listing
-                // currency live.
                 let by_name: HashMap<(String, String), (i32, String)> = securities_names(&conn)?;
                 let mut stored = Vec::with_capacity(holdings.len());
                 let mut skipped = 0;
@@ -375,8 +328,6 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                         broker_realized_pnl: pnl.and_then(|p| p.realized),
                     },
                 )?;
-                // The return series rides along: today's row takes today's
-                // last reading, so the daily nav needs no job of its own.
                 let rates = crate::fx::load_rates(&tx).unwrap_or_default();
                 let value = if account.currency == "EUR" {
                     Some(account.net_liquidation)
@@ -401,7 +352,6 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
     }
 }
 
-/// (symbol, exchange) -> (conid, listing currency), from the reference table.
 fn securities_names(
     conn: &Connection,
 ) -> rusqlite::Result<HashMap<(String, String), (i32, String)>> {
@@ -509,8 +459,6 @@ mod tests {
         let path = std::env::temp_dir().join("fire-sync-account-tags.sqlite");
         let _ = std::fs::remove_file(&path);
         let conn = Connection::open(&path).unwrap();
-        // Simulate an old database: the table without the newer columns, and a
-        // row written before the migration — it must read back as nulls.
         conn.execute_batch(
             "CREATE TABLE account_snapshot (
                 id               INTEGER PRIMARY KEY CHECK (id = 1),
@@ -523,7 +471,6 @@ mod tests {
             VALUES (1, 1.0, 1.0, 'EUR', 1);",
         )
         .unwrap();
-        // ensure_schema migrates the old table in place.
         ensure_schema(&conn).unwrap();
         let old = load_account(&conn).unwrap().unwrap();
         assert_eq!(old.net_liquidation, 1.0);

@@ -1,18 +1,5 @@
-//! The `prices` table — the current market price of each security, stamped
-//! with the moment fire learned it.
-//!
-//! Holdings are priced for free by the broker's position feed. The rest of the
-//! universe is not: IBKR gates market data by subscription, not by ownership,
-//! and this account holds no equity subscriptions. Prices for those names come
-//! from a pipeline — an agent session finds the price online and stores it
-//! through the `put_price` tool. This table is where that lands: one row per
-//! security (current state, upsert — fire cares about now, not about history),
-//! stamped with `fetched_at` so every reader knows how old the number is.
-//! A price without its timestamp is not a price.
-
 use rusqlite::{params, Connection};
 
-/// The `prices` schema: one row per security, current price and its moment.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -25,23 +12,11 @@ CREATE TABLE IF NOT EXISTS prices (
     )
 }
 
-/// Why a price write was refused, in words the calling agent can act on.
 #[derive(Debug, PartialEq)]
 pub enum PriceError {
-    /// Fire does not know this conid — the caller keyed on a security that is
-    /// not in the `securities` table.
     UnknownSecurity(i32),
-    /// The price arrived in a currency other than the listing's: the agent
-    /// fetched the wrong thing, or converted when it should not have.
-    CurrencyMismatch {
-        /// What the security actually trades in.
-        listing: String,
-        /// What the write carried.
-        received: String,
-    },
-    /// Not a usable number (zero, negative, NaN, infinite).
+    CurrencyMismatch { listing: String, received: String },
     NotAPrice(f64),
-    /// The database itself refused the write.
     Storage(String),
 }
 
@@ -64,12 +39,6 @@ impl std::fmt::Display for PriceError {
 
 impl std::error::Error for PriceError {}
 
-/// Store `price` for `conid` in `currency`, stamped now; a prior row for the
-/// same conid is replaced. Returns the timestamp stored.
-///
-/// Validation is the write door: an unknown conid, a currency other than the
-/// listing's, or a non-price number is refused before anything lands, so a
-/// bad agent call changes nothing and the pipeline's next trigger retries.
 pub fn store_price(
     conn: &mut Connection,
     conid: i32,
@@ -110,8 +79,6 @@ pub fn store_price(
     Ok(now)
 }
 
-/// One security of fire's universe with its stored price, if any: the shape
-/// the universe tools and the price pipeline read.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct UniverseRow {
     pub conid: i32,
@@ -120,16 +87,11 @@ pub struct UniverseRow {
     pub isin: String,
     pub exchange: String,
     pub currency: String,
-    /// The stored price, in [`UniverseRow::price_currency`]; absent when the
-    /// pipeline has not priced this security yet.
     pub price: Option<f64>,
     pub price_currency: Option<String>,
-    /// Unix seconds when the price was stored; absent with the price.
     pub fetched_at: Option<i64>,
 }
 
-/// The whole universe — everything in `securities` (holdings plus watchlist,
-/// which share the table) with prices left-joined.
 pub fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseRow>> {
     ensure_schema(conn)?;
     let mut stmt = conn.prepare(
@@ -162,8 +124,6 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// One stored price, as the UI reads it: the number, its currency, and the
-/// moment it was learned.
 #[derive(Debug, Clone)]
 pub struct StoredPrice {
     pub conid: i32,
@@ -172,9 +132,6 @@ pub struct StoredPrice {
     pub fetched_at: i64,
 }
 
-/// Every stored price. A plain read — no schema creation — so a read-only
-/// connection against a database without the table yet simply errors and the
-/// caller degrades to "no stored prices".
 pub fn load_prices(conn: &Connection) -> rusqlite::Result<Vec<StoredPrice>> {
     let mut stmt =
         conn.prepare("SELECT conid, price, currency, fetched_at FROM prices ORDER BY conid")?;
@@ -193,7 +150,6 @@ pub fn load_prices(conn: &Connection) -> rusqlite::Result<Vec<StoredPrice>> {
 mod tests {
     use super::*;
 
-    /// Fictional security, same spirit as the other table tests.
     fn fictional(conid: i32, currency: &str) -> crate::broker::SecurityDetails {
         crate::broker::SecurityDetails {
             conid,
@@ -229,7 +185,6 @@ mod tests {
         assert_eq!(rows[0].price_currency.as_deref(), Some("EUR"));
         assert_eq!(rows[0].fetched_at, Some(ts));
 
-        // A second store replaces, never duplicates.
         store_price(&mut conn, 424242, 13.0, "EUR").unwrap();
         let rows = universe(&conn).unwrap();
         assert_eq!(rows.len(), 1);
@@ -286,7 +241,6 @@ mod tests {
             store_price(&mut conn, 424242, f64::NAN, "EUR"),
             Err(PriceError::NotAPrice(_))
         ));
-        // Nothing landed despite the refusals.
         assert_eq!(universe(&conn).unwrap()[0].price, None);
     }
 }

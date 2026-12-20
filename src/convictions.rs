@@ -1,15 +1,5 @@
-//! The `convictions` table — the current structural verdict per security.
-//!
-//! The opportunity pipeline answers "is NOW a good time to buy". This table
-//! answers the other question: "is this a good 10-year investment for a
-//! retirement portfolio?" — a slow judgment an agent session reasons about
-//! from online research, not arithmetic over indicators. One row per security
-//! (current state, upsert): the score, the prose why, and the moment fire
-//! learned it. A score without its timestamp is not a score.
-
 use rusqlite::{params, Connection};
 
-/// The `convictions` schema: one row per security, the verdict and its moment.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -21,8 +11,6 @@ CREATE TABLE IF NOT EXISTS convictions (
     ideal_weight REAL
 );",
     )?;
-    // Databases written before the goal-weight column existed get it once;
-    // a fresh one already carries it above.
     if let Err(e) = conn.execute_batch("ALTER TABLE convictions ADD COLUMN ideal_weight REAL") {
         if !e.to_string().contains("duplicate column name") {
             return Err(e);
@@ -31,16 +19,11 @@ CREATE TABLE IF NOT EXISTS convictions (
     Ok(())
 }
 
-/// Why a conviction write was refused, in words the calling agent can act on.
 #[derive(Debug, PartialEq)]
 pub enum ConvictionError {
-    /// Fire does not know this conid — it is not in the `securities` table.
     UnknownSecurity(i32),
-    /// Not a usable score: outside 0..=1, or not a finite number.
     BadScore(f64),
-    /// The prose rationale was empty — a score without a why is not auditable.
     EmptyRationale,
-    /// The database itself refused the write.
     Storage(String),
 }
 
@@ -63,12 +46,6 @@ impl std::fmt::Display for ConvictionError {
 
 impl std::error::Error for ConvictionError {}
 
-/// Store one conviction for `conid`, stamped now; a prior row for the same
-/// conid is replaced. Returns the timestamp stored.
-///
-/// Validation is the write door: an unknown conid, a score outside 0..=1, or
-/// an empty rationale is refused before anything lands, so a bad agent call
-/// changes nothing and the pipeline's next trigger retries.
 pub fn store_conviction(
     conn: &mut Connection,
     conid: i32,
@@ -103,26 +80,19 @@ pub fn store_conviction(
         params![conid, score, rationale.trim(), now],
     )
     .map_err(|e| ConvictionError::Storage(e.to_string()))?;
-    // The goal weight is derived state: keep the column honest on every write.
     crate::ideal::refresh(conn).map_err(|e| ConvictionError::Storage(e.to_string()))?;
     Ok(now)
 }
 
-/// One stored conviction, as the pipeline and the UI read it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StoredConviction {
     pub conid: i32,
     pub score: f64,
     pub rationale: String,
     pub updated_at: i64,
-    /// The goal weight the ideal portfolio gives this name; null when it is
-    /// outside the goal.
     pub ideal_weight: Option<f64>,
 }
 
-/// Every stored conviction. A plain read — no schema creation — so a
-/// read-only connection against a database without the table yet simply
-/// errors and the caller degrades to "no convictions stored".
 pub fn load_convictions(conn: &Connection) -> rusqlite::Result<Vec<StoredConviction>> {
     let mut stmt = conn.prepare(
         "SELECT conid, score, rationale, updated_at, ideal_weight FROM convictions ORDER BY conid",
@@ -150,8 +120,6 @@ fn now_secs() -> i64 {
 mod tests {
     use super::*;
 
-    /// A fresh database per test: tests run in parallel and must not share
-    /// (or delete each other's) files.
     fn fictional_db(name: &str) -> (Connection, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("fire-convictions-{name}.sqlite"));
         let _ = std::fs::remove_file(&path);
@@ -192,7 +160,6 @@ mod tests {
         assert_eq!(rows[0].rationale, "structural tailwind");
         assert_eq!(rows[0].updated_at, ts);
 
-        // A second store replaces, never duplicates.
         store_conviction(&mut conn, 424242, 0.8, "better now").unwrap();
         let rows = load_convictions(&conn).unwrap();
         assert_eq!(rows.len(), 1);
@@ -220,7 +187,6 @@ mod tests {
             store_conviction(&mut conn, 424242, 0.5, "   "),
             Err(ConvictionError::EmptyRationale)
         );
-        // Nothing landed despite the refusals.
         assert_eq!(load_convictions(&conn).unwrap().len(), 0);
         std::fs::remove_file(path).ok();
     }

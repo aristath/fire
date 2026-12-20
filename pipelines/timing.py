@@ -36,42 +36,18 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# A stored judgment younger than this is good enough; older (or missing) means
-# this run judges it. The moment moves on a day scale: one day, by decision.
-FRESHNESS_SECS = 24 * 3600
-
-# Breathing room between sessions: one pi session at a time, a minute apart.
-PAUSE_SECS = 60
-
-# A research session does real reading; bound it so one stuck session cannot
-# swallow the run.
-SESSION_TIMEOUT_SECS = 3600
+TIMING_FRESHNESS_SECS = 24 * 3600
+AGENT_SESSION_PAUSE_SECS = 60
+AGENT_SESSION_TIMEOUT_SECS = 3600
 
 WORK_ROOT = Path(os.environ.get("FIRE_WORK", str(Path.home() / "fire-work")))
 AGENT = os.environ.get("FIRE_AGENT", "pi")
-# The fire-mcp binary reads go through: same env knob as the prompt's write
-# path, so a scheduled run and a manual run agree on which binary they use.
 MCP = os.environ.get("FIRE_MCP", "fire-mcp")
-# The tool surface a judging session may declare: fire's tools plus the two
-# built-ins it needs to look things up. Everything else pi knows about (other
-# MCP servers included) stays connected but undeclared, so a judging session
-# can only do judging work.
 SESSION_TOOLS = os.environ.get("FIRE_SESSION_TOOLS", "bash,read")
-
-# The fire-mcp binary a session invokes through bash. One-shot pi sessions
-# never see MCP tools: pi freezes the request's tool list before the
-# background connect finishes, so a single-request session cannot wait for a
-# server. The write contract is therefore the CLI, same door, same validation.
 FIRE_MCP_BIN = os.environ.get("FIRE_MCP") or str(
     Path(__file__).resolve().parents[1] / "target" / "debug" / "fire-mcp"
 )
 
-
-# The prompt lives here, with the pipeline that uses it: one file, one thing.
-# Four placeholders: the security's definition, what fire believes today
-# (conviction, opportunity, contrarian, position), the previous judgment for
-# reference, and the save command. The band scale is fixed — one score means
-# the same thing across securities and across runs.
 PROMPT = """Judge one security for one question: is NOW a good time to buy it, hold it, or sell it?
 
 {{security}}
@@ -242,7 +218,7 @@ def judge_one(row: dict, conid: int, prompt: str) -> None:
             cwd=workdir,
             capture_output=True,
             text=True,
-            timeout=SESSION_TIMEOUT_SECS,
+            timeout=AGENT_SESSION_TIMEOUT_SECS,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         log(f"conid {conid} ({row.get('symbol')}): session failed: {error}")
@@ -274,7 +250,7 @@ def main() -> int:
         row
         for row in rows
         if (timings.get(row.get("conid")) or {}).get("as_of") is None
-        or (now - (timings.get(row.get("conid")) or {}).get("as_of", 0)) > FRESHNESS_SECS
+        or (now - (timings.get(row.get("conid")) or {}).get("as_of", 0)) > TIMING_FRESHNESS_SECS
     ]
 
     if wanted is not None:
@@ -291,12 +267,12 @@ def main() -> int:
     for index, row in enumerate(stale):
         conid = row.get("conid")
         if index:
-            time.sleep(PAUSE_SECS)
+            time.sleep(AGENT_SESSION_PAUSE_SECS)
         try:
             prompt = build_prompt(row, conid, convictions, opportunities,
                                   signals, positions, timings)
             judge_one(row, conid, prompt)
-        except Exception as error:  # noqa: BLE001 - one bad item must not end the run
+        except Exception as error:
             log(f"conid {conid}: unexpected failure: {error}")
     log("timing pipeline run finished")
     return 0

@@ -1,41 +1,19 @@
-//! The ideal portfolio — what conviction says the portfolio should become.
-//!
-//! One number per name (the conviction score) goes in, one weight per name
-//! comes out. The mapping is deliberately plain: a name enters the goal once
-//! its score clears the threshold, and among qualifiers its weight grows
-//! exponentially with its score — stronger conviction takes more than
-//! proportionally more capital. Every knob of that mapping is an editable
-//! setting; nothing here is a commitment.
-//!
-//! The result is a destination, not an instruction: a held name that falls out
-//! of the goal gets weight zero and is not sold for being under target.
-
 use rusqlite::Connection;
 use serde::Serialize;
 
-/// How the cash hold is stated: as a share of the portfolio, or as a fixed
-/// amount of money.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CashMode {
-    /// Percent of the whole portfolio.
     Pct,
-    /// A fixed amount in the display currency.
     Eur,
 }
 
-/// The four knobs of the mapping, as stored in the settings table.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IdealParams {
-    /// Conviction score a name must clear to enter the goal (0..1).
     pub threshold: f64,
-    /// How steeply conviction becomes weight; 0 is equal-weight.
     pub strength: f64,
-    /// Maximum weight of a single name, percent.
     pub max_cap_pct: f64,
-    /// Whether the cash hold is a percent or a fixed amount.
     pub cash_mode: CashMode,
-    /// The hold itself: percent when `cash_mode` is Pct, euros when Eur.
     pub cash_value: f64,
 }
 
@@ -52,9 +30,6 @@ impl Default for IdealParams {
 }
 
 impl IdealParams {
-    /// The share of the portfolio that may be invested, given the whole
-    /// portfolio's value: a percent hold applies directly; a fixed hold is
-    /// its share of the total.
     pub fn investable_share(&self, total_eur: f64) -> f64 {
         match self.cash_mode {
             CashMode::Pct => 1.0 - (self.cash_value / 100.0).clamp(0.0, 1.0),
@@ -68,7 +43,6 @@ impl IdealParams {
         }
     }
 
-    /// The cash hold in euros, given the whole portfolio's value.
     pub fn hold_eur(&self, total_eur: f64) -> f64 {
         match self.cash_mode {
             CashMode::Pct => self.cash_value / 100.0 * total_eur,
@@ -77,20 +51,13 @@ impl IdealParams {
     }
 }
 
-/// One qualifier: who it is, what it scored, what share of the goal it gets.
 #[derive(Debug, Clone, Serialize)]
 pub struct IdealWeight {
     pub symbol: String,
     pub score: f64,
-    /// Share of the whole portfolio (cash included), 0..1.
     pub weight: f64,
 }
 
-/// The core of the mapping: tilt the aligned scores, normalize them to the
-/// investable share, then water-fill the cap — any name over the cap is pinned
-/// at it and the remainder redistributed among the others, repeatedly, until
-/// nobody is over. When even every qualifier at the cap cannot fill the
-/// investable share, the shortfall simply stays as cash.
 pub fn tilted_weights(scores: &[f64], params: &IdealParams, total_eur: f64) -> Vec<f64> {
     let capacity = params.investable_share(total_eur);
     let cap = (params.max_cap_pct / 100.0).clamp(0.0, 1.0);
@@ -111,7 +78,6 @@ pub fn tilted_weights(scores: &[f64], params: &IdealParams, total_eur: f64) -> V
         return scores.iter().map(|_| 0.0).collect();
     }
 
-    // Water-fill the cap over the qualifying indices only.
     let mut free = capacity;
     let mut rest: Vec<usize> = (0..tilted.len()).filter(|&i| tilted[i] > 0.0).collect();
     let mut out = vec![0.0; tilted.len()];
@@ -146,7 +112,6 @@ pub fn tilted_weights(scores: &[f64], params: &IdealParams, total_eur: f64) -> V
     out
 }
 
-/// The goal weights for the given scores, keyed by symbol.
 pub fn ideal_weights(
     scores: &[(String, f64)],
     params: &IdealParams,
@@ -173,8 +138,6 @@ pub fn ideal_weights(
     out
 }
 
-/// The same mapping keyed by conid — the stored mirror on the convictions
-/// table, which is what a consumer reads without recomputing.
 pub fn ideal_weights_by_conid(
     scores: &[(i32, f64)],
     params: &IdealParams,
@@ -195,7 +158,6 @@ pub fn ideal_weights_by_conid(
     out
 }
 
-/// The stored knobs, or the code defaults for keys nobody has touched.
 pub fn params_from(conn: &Connection) -> IdealParams {
     let defaults = IdealParams::default();
     let num = |key: &str, fallback: f64| -> f64 {
@@ -203,8 +165,6 @@ pub fn params_from(conn: &Connection) -> IdealParams {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(fallback)
     };
-    // The old percent-only key seeds the pair once, so a database written
-    // before the mode existed keeps its hold instead of resetting to zero.
     let mode = crate::settings::get(conn, crate::settings::IDEAL_CASH_MODE);
     let cash_mode = match mode.as_deref() {
         Some("eur") => CashMode::Eur,
@@ -226,11 +186,7 @@ pub fn params_from(conn: &Connection) -> IdealParams {
     }
 }
 
-/// The whole portfolio in the display currency: stored positions plus cash.
-/// Zero when nothing has been synced yet.
 pub fn portfolio_total(conn: &Connection) -> rusqlite::Result<f64> {
-    // Every piece is optional: a database without the sync tables yet has a
-    // total of zero, and the weights stay fully invested until it does.
     let rates = crate::fx::load_rates(conn).unwrap_or_default();
     let account = crate::sync::load_account(conn).unwrap_or(None);
     let mut total = 0.0;
@@ -247,9 +203,6 @@ pub fn portfolio_total(conn: &Connection) -> rusqlite::Result<f64> {
     Ok(total)
 }
 
-/// Recompute every name's goal weight and store it on its conviction row. The
-/// column is derived state, so both write doors call this: a new conviction
-/// and a change of knobs.
 pub fn refresh(conn: &mut Connection) -> rusqlite::Result<()> {
     let params = params_from(conn);
     let total = portfolio_total(conn)?;
@@ -339,7 +292,6 @@ mod tests {
 
     #[test]
     fn cap_can_leave_unavoidable_cash() {
-        // Two qualifiers, cap 30%: 60% maximum deployment, 40% stays cash.
         let params = IdealParams {
             max_cap_pct: 30.0,
             ..IdealParams::default()
@@ -361,7 +313,6 @@ mod tests {
         let weights = ideal_weights(&scores(), &params, 10_000.0);
         let total: f64 = weights.iter().map(|w| w.weight).sum();
         assert!((total - 0.80).abs() < 1e-9, "{total}");
-        // The same fixed hold on a bigger portfolio is a smaller share.
         let big = ideal_weights(&scores(), &params, 20_000.0);
         let total: f64 = big.iter().map(|w| w.weight).sum();
         assert!((total - 0.90).abs() < 1e-9, "{total}");
@@ -378,8 +329,6 @@ mod tests {
 mod refresh_tests {
     use super::*;
 
-    /// The stored mirror: every conviction row carries its goal weight, and a
-    /// name below the threshold carries zero rather than a stale number.
     #[test]
     fn refresh_stores_the_weight_on_each_conviction() {
         let path = std::env::temp_dir().join("fire-ideal-refresh.sqlite");
@@ -393,8 +342,6 @@ mod refresh_tests {
         crate::convictions::ensure_schema(&conn).unwrap();
         crate::convictions::store_conviction(&mut conn, 1, 0.9, "why").unwrap();
         crate::convictions::store_conviction(&mut conn, 2, 0.4, "why").unwrap();
-        // A lone qualifier at the default 25% cap would hold only a quarter;
-        // lift the cap so the test reads the mapping, not the cap.
         crate::settings::set(&conn, crate::settings::IDEAL_MAX_CAP_PCT, "100").unwrap();
         crate::ideal::refresh(&mut conn).unwrap();
         let top: f64 = conn

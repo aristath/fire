@@ -1,17 +1,5 @@
-//! The `opportunities` table — the current opportunity judgment per security.
-//!
-//! The price pipeline answers "what is it worth today". This table answers
-//! the other question: "is NOW a good time to buy, or is it too high?" — a
-//! perishable, timing-sensitive judgment an agent session reasons about from
-//! online sources, not arithmetic over indicators. One row per security
-//! (current state, upsert): the score, the full dimension breakdown behind
-//! it, the prose reasoning, and the moment fire learned it. A score without
-//! its timestamp is not a score.
-
 use rusqlite::{params, Connection};
 
-/// The `opportunities` schema: one row per security, the judgment and its
-/// moment.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -25,9 +13,6 @@ CREATE TABLE IF NOT EXISTS opportunities (
     )
 }
 
-/// The dimensions every score is broken into, fixed so that a score means the
-/// same thing across securities. Each is judged 0..1 by the session; the
-/// overall score is the session's weighted synthesis of them.
 pub const DIMENSIONS: [&str; 6] = [
     "fair_value",
     "peers",
@@ -37,18 +22,12 @@ pub const DIMENSIONS: [&str; 6] = [
     "entry_timing",
 ];
 
-/// Why a judgment write was refused, in words the calling agent can act on.
 #[derive(Debug, PartialEq)]
 pub enum OpportunityError {
-    /// Fire does not know this conid — it is not in the `securities` table.
     UnknownSecurity(i32),
-    /// Not a usable score: outside 0..=1, or not a finite number.
     BadScore(f64),
-    /// The prose reasoning was empty — a score without a why is not auditable.
     EmptyReasoning,
-    /// The dimension breakdown is missing, incomplete, or malformed.
     BadDimensions(String),
-    /// The database itself refused the write.
     Storage(String),
 }
 
@@ -74,8 +53,6 @@ impl std::fmt::Display for OpportunityError {
 
 impl std::error::Error for OpportunityError {}
 
-/// Check the dimension breakdown: an object carrying every fixed dimension,
-/// each an object with a score in 0..=1 and a non-empty one-line reasoning.
 fn validate_dimensions(dimensions: &serde_json::Value) -> Result<(), String> {
     let object = dimensions.as_object().ok_or_else(|| {
         "dimensions must be an object mapping dimension names to {\"score\", \"reasoning\"}"
@@ -104,13 +81,6 @@ fn validate_dimensions(dimensions: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Store one opportunity judgment for `conid`, stamped now; a prior row for
-/// the same conid is replaced. Returns the timestamp stored.
-///
-/// Validation is the write door: an unknown conid, a score outside 0..=1, an
-/// empty reasoning, or an incomplete dimension breakdown is refused before
-/// anything lands, so a bad agent call changes nothing and the pipeline's
-/// next trigger retries.
 pub fn store_opportunity(
     conn: &mut Connection,
     conid: i32,
@@ -153,7 +123,6 @@ pub fn store_opportunity(
     Ok(now)
 }
 
-/// One stored judgment, as the pipeline and the UI read it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StoredOpportunity {
     pub conid: i32,
@@ -163,9 +132,6 @@ pub struct StoredOpportunity {
     pub fetched_at: i64,
 }
 
-/// Every stored judgment. A plain read — no schema creation — so a read-only
-/// connection against a database without the table yet simply errors and the
-/// caller degrades to "no judgments stored".
 pub fn load_opportunities(conn: &Connection) -> rusqlite::Result<Vec<StoredOpportunity>> {
     let mut stmt = conn.prepare(
         "SELECT conid, score, reasoning, dimensions, fetched_at FROM opportunities ORDER BY conid",
@@ -176,8 +142,6 @@ pub fn load_opportunities(conn: &Connection) -> rusqlite::Result<Vec<StoredOppor
             conid: row.get(0)?,
             score: row.get(1)?,
             reasoning: row.get(2)?,
-            // Rows are validated at the write door; unparseable content
-            // surfaces as null rather than killing the whole read.
             dimensions: serde_json::from_str(&dimensions_text).unwrap_or(serde_json::Value::Null),
             fetched_at: row.get(4)?,
         })
@@ -197,8 +161,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A fresh database per test: tests run in parallel and must not share
-    /// (or delete each other's) files.
     fn fictional_db(name: &str) -> (Connection, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("fire-opportunities-{name}.sqlite"));
         let _ = std::fs::remove_file(&path);
@@ -258,7 +220,6 @@ mod tests {
         assert_eq!(rows[0].dimensions, good_dimensions());
         assert_eq!(rows[0].fetched_at, ts);
 
-        // A second store replaces, never duplicates.
         store_opportunity(&mut conn, 424242, 0.7, "better now", &good_dimensions()).unwrap();
         let rows = load_opportunities(&conn).unwrap();
         assert_eq!(rows.len(), 1);
@@ -286,7 +247,6 @@ mod tests {
             store_opportunity(&mut conn, 424242, 0.5, "   ", &good_dimensions()),
             Err(OpportunityError::EmptyReasoning)
         );
-        // A missing dimension, and a dimension with an out-of-range score.
         let missing = json!({"fair_value": {"score": 0.5, "reasoning": "x"}});
         assert!(matches!(
             store_opportunity(&mut conn, 424242, 0.5, "why", &missing),
@@ -298,7 +258,6 @@ mod tests {
             store_opportunity(&mut conn, 424242, 0.5, "why", &hot),
             Err(OpportunityError::BadDimensions(_))
         ));
-        // Nothing landed despite the refusals.
         assert_eq!(load_opportunities(&conn).unwrap().len(), 0);
         std::fs::remove_file(path).ok();
     }

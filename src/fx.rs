@@ -1,15 +1,3 @@
-//! The `fx_rates` table and the job that keeps it current.
-//!
-//! fire thinks in one currency — the account's base, EUR — so every monetary
-//! number that leaves the server is converted to EUR. The rates for that
-//! conversion live here: one row per currency-pair direction, refreshed every
-//! [`INTERVAL`] by [`sync_job`].
-//!
-//! IBKR quotes only some directions of a pair directly (EUR/USD, USD/HKD,
-//! EUR/HKD — the inverses resolve to "no security definition"). The job
-//! therefore stores each fetched rate *and its reciprocal* in one transaction,
-//! so every lookup is a plain read and no caller ever has to invert a rate.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,9 +7,6 @@ use rusqlite::{params, Connection};
 use crate::broker::{Broker, FxPair, FxRate, IbkrBroker};
 use crate::scheduler::Job;
 
-/// Convert a monetary amount from one currency into the display currency
-/// (EUR) using stored rates. `None` when no rate exists for the pair — a
-/// missing rate must show as a dash, never as a wrong number.
 pub fn to_eur(
     value: f64,
     currency: &str,
@@ -35,7 +20,6 @@ pub fn to_eur(
         .map(|rate| value * rate)
 }
 
-/// The inverse of [`to_eur`]: euros into `currency` at the stored rate.
 pub fn from_eur(
     value_eur: f64,
     currency: &str,
@@ -49,9 +33,6 @@ pub fn from_eur(
         .and_then(|rate| (*rate > 0.0).then(|| value_eur / rate))
 }
 
-/// The `fx_rates` schema: one row per currency-pair direction. `rate` is the
-/// number of `quote` units per one `base` unit; `fetched_at` is Unix seconds,
-/// so the table can answer "how stale are these rates?" from one source.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS fx_rates (
     base       TEXT    NOT NULL,
@@ -61,27 +42,16 @@ CREATE TABLE IF NOT EXISTS fx_rates (
     PRIMARY KEY (base, quote)
 );";
 
-/// How often the sync job refreshes the rates.
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// The broker client id this job connects with. Must be unique per connection:
-/// 100 is ibg-controller, 108 securities_sync, 110+ the web layer.
 const CLIENT_ID: i32 = 109;
 
-/// The pair directions IBKR quotes directly. The inverses of these are stored
-/// alongside them by [`sync_job`], which is what fills the whole set fire
-/// needs: every direction of every currency pair the account touches. Extend
-/// this list when a new currency enters the account.
 const QUOTED: &[(&str, &str)] = &[("EUR", "HKD"), ("EUR", "USD"), ("USD", "HKD")];
 
-/// Upsert fetched rates and their reciprocals into an open `fx_rates` table.
-/// Atomic — all rows land or none do. Returns the number of rows written.
 pub fn upsert(conn: &mut Connection, rates: &[FxRate], fetched_at: i64) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
     let mut written = 0;
     for r in rates {
-        // The fetched direction and its reciprocal, in one transaction, so the
-        // two never disagree about which run produced them.
         for (base, quote, rate) in [
             (r.base.as_str(), r.quote.as_str(), r.rate),
             (r.quote.as_str(), r.base.as_str(), 1.0 / r.rate),
@@ -101,7 +71,6 @@ pub fn upsert(conn: &mut Connection, rates: &[FxRate], fetched_at: i64) -> rusql
     Ok(written)
 }
 
-/// Load every stored rate as `(base, quote) -> rate`.
 pub fn load_rates(conn: &Connection) -> rusqlite::Result<HashMap<(String, String), f64>> {
     let mut stmt = conn.prepare("SELECT base, quote, rate FROM fx_rates")?;
     let rows = stmt.query_map([], |row| {
@@ -119,14 +88,6 @@ pub fn load_rates(conn: &Connection) -> rusqlite::Result<HashMap<(String, String
     Ok(out)
 }
 
-/// Build fire's FX heartbeat job: every [`INTERVAL`], connect to the broker,
-/// fetch the quoted pair directions, and upsert them plus their reciprocals
-/// into the `fx_rates` table at `db_path`.
-///
-/// Like [`crate::securities::sync_job`], the job opens its own broker
-/// connection per run and closes it afterwards, so a gateway restart heals
-/// itself on the next tick. `addr` is the broker API socket, e.g.
-/// `"127.0.0.1:4001"`.
 pub fn sync_job(addr: String, db_path: String) -> Job {
     Job {
         name: "fx_sync",
@@ -137,8 +98,6 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
             let addr = addr.clone();
             let db_path = db_path.clone();
             Box::pin(async move {
-                // A fresh connection each run: self-healing after any gateway
-                // restart, and no state shared with other jobs.
                 let broker = IbkrBroker::connect(&addr, CLIENT_ID).await?;
                 let pairs: Vec<FxPair> = QUOTED
                     .iter()
@@ -167,8 +126,6 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
 mod tests {
     use super::*;
 
-    /// A fetched rate must land alongside its reciprocal, and a second sync
-    /// must update rather than duplicate. The test rates are fictional.
     #[test]
     fn upsert_stores_rates_and_reciprocals() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -195,8 +152,6 @@ mod tests {
         assert_eq!(load_rates(&conn).unwrap().len(), 2);
     }
 
-    /// The three quoted directions must fill all six stored directions of the
-    /// currencies fire trades in.
     #[test]
     fn quoted_directions_fill_every_stored_direction() {
         let mut conn = Connection::open_in_memory().unwrap();

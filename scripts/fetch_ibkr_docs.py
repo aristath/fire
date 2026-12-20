@@ -53,7 +53,7 @@ def fetch(url: str, timeout: int = 30) -> str:
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             current = url
-            for _hop in range(10):  # bound any redirect chain
+            for _hop in range(10):
                 parsed = urlparse(current)
                 if parsed.scheme != "https":
                     raise ValueError(f"refusing non-https URL: {current}")
@@ -68,7 +68,7 @@ def fetch(url: str, timeout: int = 30) -> str:
                     raise RuntimeError(f"HTTP {status} for {current}")
                 return body
             raise RuntimeError(f"too many redirects: {url}")
-        except Exception as err:  # noqa: BLE001 - record and retry
+        except Exception as err:
             last_err = err
             if attempt < MAX_RETRIES:
                 time.sleep(RETRY_DELAY_S * attempt)
@@ -81,7 +81,7 @@ def crawl_index(index_url: str, leaves: set[str], visited: set[str], errors: lis
     visited.add(index_url)
     try:
         text = fetch(index_url)
-    except Exception as err:  # noqa: BLE001
+    except Exception as err:
         errors.append((index_url, str(err)))
         return
     for match in LINK_RE.finditer(text):
@@ -108,7 +108,7 @@ def download_page(md_url: str, errors: list[tuple[str, str]]) -> bool:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
         content = fetch(md_url)
-    except Exception as err:  # noqa: BLE001
+    except Exception as err:
         errors.append((md_url, str(err)))
         return False
     with open(dest, "w", encoding="utf-8") as handle:
@@ -140,7 +140,6 @@ def main() -> int:
             print(f"     - {url}: {err}")
 
     if args.dry_run:
-        # Show a breakdown by top-level section.
         sections: dict[str, int] = {}
         for url in sorted(leaves):
             rel = remote_relpath(url)

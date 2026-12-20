@@ -1,22 +1,5 @@
-//! The `timings` table — the timing judgment per security: is NOW the moment?
-//!
-//! fire's three judgment layers split their questions: **conviction** judges
-//! what is worth owning (the quality guard), **opportunity** judges whether a
-//! name is relatively cheap right now, and the deterministic **contrarian**
-//! signal measures the state of the price. This table is the fourth
-//! instrument: an agent session that reads all three, looks at the world, and
-//! judges the *moment* — is now favorable or hostile to deploying cash into
-//! this name, or to reducing it. Unlike the other two agent judgments it is
-//! bidirectional: a low score is an active "sell the moment," not a passive
-//! "no case."
-//!
-//! One row per security (current state, upsert): the score, the prose why,
-//! and the moment it was learned. A score without its timestamp is not a
-//! score — the judgment is about *now* and perishes fastest of all.
-
 use rusqlite::{params, Connection};
 
-/// The `timings` schema: one row per security, the judgment and its moment.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -29,9 +12,6 @@ CREATE TABLE IF NOT EXISTS timings (
     )
 }
 
-/// The five bands the 0..1 scale divides into. The bands are the score's
-/// meaning: 0.5 is neutral ("no edge either way"), and each band is a
-/// distinct instruction, not a shade of enthusiasm.
 pub fn band_of(score: f64) -> &'static str {
     if score < 0.2 {
         "strong sell"
@@ -46,16 +26,11 @@ pub fn band_of(score: f64) -> &'static str {
     }
 }
 
-/// Why a timing write was refused, in words the calling agent can act on.
 #[derive(Debug, PartialEq)]
 pub enum TimingError {
-    /// Fire does not know this conid — it is not in the `securities` table.
     UnknownSecurity(i32),
-    /// Not a usable score: outside 0..=1, or not a finite number.
     BadScore(f64),
-    /// The prose reasoning was empty — a score without a why is not auditable.
     EmptyReasoning,
-    /// The database itself refused the write.
     Storage(String),
 }
 
@@ -78,12 +53,6 @@ impl std::fmt::Display for TimingError {
 
 impl std::error::Error for TimingError {}
 
-/// Store one timing judgment for `conid`, stamped now; a prior row for the
-/// same conid is replaced. Returns the timestamp stored.
-///
-/// Validation is the write door: an unknown conid, a score outside 0..=1, or
-/// an empty reasoning is refused before anything lands, so a bad agent call
-/// changes nothing and the pipeline's next trigger retries.
 pub fn store_timing(
     conn: &mut Connection,
     conid: i32,
@@ -121,7 +90,6 @@ pub fn store_timing(
     Ok(now)
 }
 
-/// One stored timing judgment, as the pipeline and the UI read it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StoredTiming {
     pub conid: i32,
@@ -130,7 +98,6 @@ pub struct StoredTiming {
     pub as_of: i64,
 }
 
-/// Every stored timing judgment, by conid. A plain read — no schema creation.
 pub fn load_timings(conn: &Connection) -> rusqlite::Result<Vec<StoredTiming>> {
     let mut stmt =
         conn.prepare("SELECT conid, score, reasoning, as_of FROM timings ORDER BY conid")?;
@@ -190,7 +157,6 @@ mod tests {
         )
         .unwrap();
         assert!(ts > 0);
-        // a second store replaces, never duplicates
         store_timing(&mut conn, 424242, 0.3, "Revised: the bounce failed.").unwrap();
         let rows = load_timings(&conn).unwrap();
         assert_eq!(rows.len(), 1);
@@ -225,8 +191,6 @@ mod tests {
         assert!(load_timings(&conn).unwrap().is_empty());
     }
 
-    /// The bands are the score's meaning: five fixed instructions, hold
-    /// centered on neutral.
     #[test]
     fn bands_are_five_and_hold_is_neutral() {
         assert_eq!(band_of(0.0), "strong sell");

@@ -1,0 +1,246 @@
+use super::constants::*;
+use super::logic::*;
+use super::storage::*;
+use super::types::*;
+use crate::contrarian::ContrarianSignal;
+use crate::scheduler::Job;
+use crate::settings;
+use rusqlite::{params, Connection};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn plan_job(db_path: String) -> Job {
+    Job {
+        name: "planner_plan",
+        interval: Duration::from_secs(1),
+        requires: vec![],
+        timeout: None,
+        body: Arc::new(move || {
+            let db_path = db_path.clone();
+            Box::pin(async move {
+                let mut conn = Connection::open(&db_path)?;
+                ensure_schema(&conn)?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if !due(&conn, now) {
+                    return Ok(());
+                }
+
+                let rates = crate::fx::load_rates(&conn)?;
+                let account = crate::sync::load_account(&conn)?;
+                let account = match account {
+                    Some(a) => a,
+                    None => {
+                        println!("planner_plan: no account snapshot yet, waiting");
+                        return Ok(());
+                    }
+                };
+                let cash = crate::fx::to_eur(account.cash, &account.currency, &rates);
+                let cash_eur = match cash {
+                    Some(c) => c,
+                    None => {
+                        println!("planner_plan: no rate for account currency, waiting");
+                        return Ok(());
+                    }
+                };
+
+                let positions = crate::sync::load_positions(&conn)?;
+                let convictions = crate::convictions::load_convictions(&conn)?;
+                let secs = crate::securities::load_all(&conn)?;
+                let sec_by_conid: std::collections::HashMap<i32, crate::broker::SecurityDetails> =
+                    secs.into_iter().map(|d| (d.conid, d)).collect();
+                let timings: std::collections::HashMap<i32, f64> =
+                    crate::timings::load_timings(&conn)?
+                        .into_iter()
+                        .map(|t| (t.conid, t.score))
+                        .collect();
+                let ratings: std::collections::HashMap<i32, f64> =
+                    convictions.iter().map(|c| (c.conid, c.score)).collect();
+                let signals: std::collections::HashMap<i32, ContrarianSignal> =
+                    crate::history::load_all_signals(&conn)?
+                        .into_iter()
+                        .map(|s| (s.conid, s.bundle))
+                        .collect();
+                let states: std::collections::HashMap<i32, PositionState> =
+                    load_position_states(&conn)?
+                        .into_iter()
+                        .map(|s| (s.conid, s))
+                        .collect();
+                let last_trades = load_last_trades(&conn).unwrap_or_default();
+                let closes30 = load_closes30_avg(&conn).unwrap_or_default();
+                let stored_prices: std::collections::HashMap<i32, crate::prices::StoredPrice> =
+                    crate::prices::load_prices(&conn)?
+                        .into_iter()
+                        .map(|p| (p.conid, p))
+                        .collect();
+                let switches = crate::securities::load_switches(&conn).unwrap_or_default();
+
+                let mut conids: std::collections::BTreeSet<i32> =
+                    positions.iter().map(|p| p.conid).collect();
+                for c in &convictions {
+                    if c.ideal_weight.unwrap_or(0.0) > 0.0 {
+                        conids.insert(c.conid);
+                    }
+                }
+
+                let mut entries = Vec::new();
+                let mut total = 0.0;
+                for conid in conids {
+                    let sec = match sec_by_conid.get(&conid) {
+                        Some(s) => s,
+                        None => continue,
+                    };
+                    let pos = positions.iter().find(|p| p.conid == conid);
+                    let (value_eur, price_listing, currency, quantity, average_cost) = match pos {
+                        Some(p) => {
+                            let v = crate::fx::to_eur(p.market_value, &p.currency, &rates);
+                            (
+                                v,
+                                Some(p.market_price),
+                                p.currency.clone(),
+                                p.quantity,
+                                p.average_cost,
+                            )
+                        }
+                        None => match stored_prices.get(&conid) {
+                            Some(sp) => (
+                                crate::fx::to_eur(sp.price, &sp.currency, &rates),
+                                Some(sp.price),
+                                sp.currency.clone(),
+                                0.0,
+                                0.0,
+                            ),
+                            None => (None, None, "EUR".to_string(), 0.0, 0.0),
+                        },
+                    };
+                    let current_value_eur = value_eur.unwrap_or(0.0);
+                    if pos.is_some() && value_eur.is_none() {
+                        continue;
+                    }
+                    if pos.is_some() {
+                        total += current_value_eur;
+                    }
+                    let price_eur =
+                        price_listing.and_then(|pl| crate::fx::to_eur(pl, &currency, &rates));
+                    let average_cost_eur =
+                        crate::fx::to_eur(average_cost, &currency, &rates).unwrap_or(0.0);
+                    let anomaly_blocked = match (price_listing, closes30.get(&conid)) {
+                        (Some(pl), Some((avg, count))) if *count >= 30 && *avg > 0.0 => {
+                            pl > 10.0 * avg
+                        }
+                        _ => false,
+                    };
+                    let ideal_weight = convictions
+                        .iter()
+                        .find(|c| c.conid == conid)
+                        .and_then(|c| c.ideal_weight)
+                        .unwrap_or(0.0);
+                    entries.push(Entry {
+                        conid,
+                        symbol: sec.symbol.clone(),
+                        current_value_eur,
+                        ideal_weight,
+                        timing: timings.get(&conid).copied(),
+                        conviction: ratings.get(&conid).copied(),
+                        signal: signals.get(&conid).cloned(),
+                        price_eur,
+                        hard_increment: crate::securities::effective_step(sec),
+                        quantity,
+                        average_cost_eur,
+                        state: states.get(&conid).cloned().unwrap_or(PositionState {
+                            conid,
+                            scaleout_stage: 0,
+                            tranche_stage: 0,
+                            last_entry_ts: None,
+                            last_entry_price: None,
+                        }),
+                        last_trade: last_trades.get(&conid).copied(),
+                        anomaly_blocked,
+                        allow_buy: switches.get(&conid).map(|s| s.allow_buy).unwrap_or(true),
+                        allow_sell: switches.get(&conid).map(|s| s.allow_sell).unwrap_or(true),
+                    });
+                }
+                total += cash_eur;
+
+                let params = params_from(&conn);
+                let total_so_far = crate::ideal::portfolio_total(&conn)?;
+                let cash_hold = crate::ideal::params_from(&conn).hold_eur(total_so_far);
+                let fallback_days = params.fallback_wait_days;
+
+                let stuck = settings::get(&conn, STUCK_SINCE).and_then(|v| v.parse::<i64>().ok());
+                let input = PlanInput {
+                    total_eur: total,
+                    cash_eur,
+                    cash_hold_eur: cash_hold,
+                    projected_deposits_eur: settings::get(&conn, settings::MONTHLY_DEPOSIT_EUR)
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .unwrap_or(crate::fire::DEFAULT_MONTHLY_DEPOSIT_EUR)
+                        * HORIZON_MONTHS,
+                    fallback_due: stuck
+                        .map(|t| now - t >= fallback_days * 86_400)
+                        .unwrap_or(false),
+                    now,
+                    params: params.clone(),
+                    entries,
+                };
+                let plan = plan_cycle(&input);
+                let has_eligible = plan.buys.iter().any(|b| !b.fallback);
+                let budget = input.budget_base();
+                if budget > 0.0 {
+                    if has_eligible {
+                        if stuck.is_some() {
+                            let _ = settings::set(&conn, STUCK_SINCE, "");
+                        }
+                    } else if stuck.is_none() {
+                        settings::set(&conn, STUCK_SINCE, &now.to_string())?;
+                    }
+                }
+
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM planner_plan", [])?;
+                tx.execute("DELETE FROM planner_sells", [])?;
+                let n_sells = plan.sells.len() as i64;
+                for (i, sell) in plan.sells.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO planner_sells (conid, quantity, reason, updated_at, rank)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            sell.conid,
+                            sell.quantity,
+                            sell.reason.as_str(),
+                            now,
+                            i as i64 + 1
+                        ],
+                    )?;
+                }
+                for (i, buy) in plan.buys.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO planner_plan (conid, amount_eur, fallback, updated_at, quantity, rank, reason)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            buy.conid,
+                            buy.amount_eur,
+                            buy.fallback as i64,
+                            now,
+                            buy.quantity,
+                            i as i64 + 1 + n_sells,
+                            buy.reason
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                settings::set(&conn, LAST_RUN, &now.to_string())?;
+                println!(
+                    "planner_plan: {} sells, {} buys for {:.2} EUR cash (budget {:.2})",
+                    plan.sells.len(),
+                    plan.buys.len(),
+                    cash_eur,
+                    budget
+                );
+                Ok(())
+            })
+        }),
+    }
+}

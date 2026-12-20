@@ -21,8 +21,6 @@ import sys
 import urllib.parse
 from collections.abc import Iterator
 
-# ------------------------- minimal protobuf wire parser -------------------------
-
 
 def _read_varint(buf: bytes, i: int) -> tuple[int, int]:
     result = 0
@@ -60,14 +58,14 @@ def _fields(buf: bytes) -> Iterator[tuple[int, int, int | bytes]]:
 
 
 _ALG = {0: "unspecified", 1: "SHA1", 2: "SHA256", 3: "SHA512", 4: "MD5"}
-_DIGITS = {0: 0, 1: 6, 2: 8}  # DigitCount enum -> actual digit count
+_DIGITS = {0: 0, 1: 6, 2: 8}
 _TOK = {0: "unspecified", 1: "HOTP", 2: "TOTP"}
 
 
 def parse_migration_payload(raw: bytes) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for fn, wt, val in _fields(raw):
-        if fn == 1 and wt == 2 and isinstance(val, bytes):  # otp_parameters
+        if fn == 1 and wt == 2 and isinstance(val, bytes):
             e: dict[str, object] = {}
             for ofn, owt, oval in _fields(val):
                 if ofn == 1 and owt == 2:
@@ -106,7 +104,7 @@ def decode_migration_uri(uri: str) -> list[dict[str, object]]:
     if idx < 0:
         raise ValueError("no data= parameter in URI")
     raw = uri[idx + 5 :].split("&")[0]
-    decoded = urllib.parse.unquote(raw)  # %XX -> bytes; keeps '+' literal
+    decoded = urllib.parse.unquote(raw)
     payload = _b64decode_flex(decoded)
     entries = parse_migration_payload(payload)
     for e in entries:
@@ -117,10 +115,8 @@ def decode_migration_uri(uri: str) -> list[dict[str, object]]:
 
 
 def decode_qr_image(path: str) -> str:
-    # OpenCV is an optional runtime dependency (absent from static-analysis
-    # environments); import it lazily so the module loads cleanly without it.
     try:
-        import cv2  # type: ignore
+        import cv2
     except ImportError as exc:
         raise SystemExit(
             "decoding a QR *image* needs OpenCV — install it with:\n"
@@ -133,9 +129,6 @@ def decode_qr_image(path: str) -> str:
     if not data:
         raise ValueError("no QR code detected in image")
     return data
-
-
-# ------------------------------- self-test ------------------------------------
 
 
 def _enc_varint(n: int) -> bytes:

@@ -1,16 +1,3 @@
-//! fire's MCP server — the tools agents get, spoken in JSON-RPC over stdio.
-//!
-//! Hand-rolled on purpose: the protocol surface fire needs is three messages
-//! (`initialize`, `tools/list`, `tools/call`), and a dependency here would be
-//! more surface than the server itself. Every tool validates at its door and
-//! answers in words a calling agent can act on — a refused write says *why*,
-//! so the caller can fix its call. Nothing here fails silently, and nothing
-//! here can take the caller down: a bad line is logged and skipped.
-//!
-//! The same tools are exposed as CLI subcommands on the `fire-mcp` binary,
-//! because scripts (pipelines included) do not speak the protocol — they
-//! shell out. One implementation, two doors.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,15 +14,11 @@ use crate::securities;
 use crate::sync;
 use crate::timings;
 
-/// The name pi registers the server under; tools arrive as `mcp__fire__<tool>`.
 pub const SERVER_NAME: &str = "fire";
 const SERVER_VERSION: &str = "0.1.0";
 
-/// The broker client id this module's reads connect with. 100 is the
-/// controller, 101 the app, 108/109 the data jobs, 110-119 the web UI.
 const CLIENT_ID: i32 = 120;
 
-/// The tool surface, in MCP's shape.
 fn tools() -> Value {
     json!([
         {
@@ -164,9 +147,6 @@ fn tools() -> Value {
     ])
 }
 
-/// Handle one JSON-RPC line from an MCP client. `Some(response)` when the line
-/// expects a reply; `None` for notifications and unreadable input (logged,
-/// never fatal).
 pub fn handle(line: &str, db_path: &Path) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -179,7 +159,7 @@ pub fn handle(line: &str, db_path: &Path) -> Option<String> {
             return None;
         }
     };
-    let id = req.get("id").cloned()?; // notifications carry no id: no reply
+    let id = req.get("id").cloned()?;
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let response = match method {
         "initialize" => json!({
@@ -207,8 +187,6 @@ pub fn handle(line: &str, db_path: &Path) -> Option<String> {
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": response }).to_string())
 }
 
-/// Run one tool. Returns the answer text and whether it is an error the
-/// caller should read as "your call did not land".
 pub fn call(name: &str, args: &Value, db_path: &Path) -> (String, bool) {
     match name {
         "get_fire_securities" => match open(db_path) {
@@ -260,8 +238,6 @@ fn put_price(args: &Value, db_path: &Path) -> (String, bool) {
     }
 }
 
-/// Set one or both trade switches for a known conid; the planner reads them
-/// on its next cycle.
 fn set_security_switches(args: &Value, db_path: &Path) -> (String, bool) {
     let conid = match args.get("conid").and_then(Value::as_i64) {
         Some(c) => c as i32,
@@ -275,7 +251,6 @@ fn set_security_switches(args: &Value, db_path: &Path) -> (String, bool) {
             true,
         );
     }
-    // A present-but-wrong-typed field is a refusal, not a silent skip.
     for (k, v) in [("allow_buy", allow_buy), ("allow_sell", allow_sell)] {
         if args.get(k).is_some() && v.is_none() {
             return (
@@ -309,8 +284,6 @@ fn set_security_switches(args: &Value, db_path: &Path) -> (String, bool) {
     }
 }
 
-/// Route a conid to another venue of the same listing (override), or clear
-/// the override with a null exchange.
 fn set_security_venue(args: &Value, db_path: &Path) -> (String, bool) {
     let conid = match args.get("conid").and_then(Value::as_i64) {
         Some(c) => c as i32,
@@ -356,8 +329,6 @@ fn get_convictions(db_path: &Path) -> (String, bool) {
     }
 }
 
-/// Store one 10-year conviction; the same validation the pipeline's write
-/// door enforces, surfaced to the calling agent as a refusal it can act on.
 fn save_conviction(args: &Value, db_path: &Path) -> (String, bool) {
     let conid = match args.get("conid").and_then(Value::as_i64) {
         Some(c) => c as i32,
@@ -394,8 +365,6 @@ fn get_opportunities(db_path: &Path) -> (String, bool) {
     }
 }
 
-/// Store one opportunity judgment; the same validation the pipeline's write
-/// door enforces, surfaced to the calling agent as a refusal it can act on.
 fn save_opportunity_score(args: &Value, db_path: &Path) -> (String, bool) {
     let conid = match args.get("conid").and_then(Value::as_i64) {
         Some(c) => c as i32,
@@ -436,7 +405,6 @@ fn save_opportunity_score(args: &Value, db_path: &Path) -> (String, bool) {
     }
 }
 
-/// Every stored timing judgment, as the pipeline and the UI read them.
 fn get_timings(db_path: &Path) -> (String, bool) {
     match open(db_path) {
         Ok(conn) => match timings::load_timings(&conn) {
@@ -447,8 +415,6 @@ fn get_timings(db_path: &Path) -> (String, bool) {
     }
 }
 
-/// Store one timing judgment; the same validation the pipeline's write door
-/// enforces, surfaced to the calling agent as a refusal it can act on.
 fn save_timing(args: &Value, db_path: &Path) -> (String, bool) {
     let conid = match args.get("conid").and_then(Value::as_i64) {
         Some(c) => c as i32,
@@ -478,8 +444,6 @@ fn save_timing(args: &Value, db_path: &Path) -> (String, bool) {
     }
 }
 
-/// The deterministic contrarian signals with their full bundles — the audit
-/// trail behind each score, in the shape the timing sessions read.
 fn get_signals(db_path: &Path) -> (String, bool) {
     match open(db_path) {
         Ok(conn) => match history::load_all_signals(&conn) {
@@ -503,7 +467,6 @@ fn get_signals(db_path: &Path) -> (String, bool) {
     }
 }
 
-/// The stored broker picture of what fire holds.
 fn get_positions(db_path: &Path) -> (String, bool) {
     match open(db_path) {
         Ok(conn) => match sync::load_positions(&conn) {
@@ -514,9 +477,6 @@ fn get_positions(db_path: &Path) -> (String, bool) {
     }
 }
 
-/// Spawn a pipeline script detached, with `args` as JSON on its stdin, and
-/// answer immediately with where its log lives. On-demand means on-demand:
-/// a run can take hours (agent sessions), and no caller should wait for it.
 pub fn call_pipeline(args: &Value, db_path: &std::path::Path) -> (String, bool) {
     let conn = match open(db_path) {
         Ok(c) => c,
@@ -526,8 +486,6 @@ pub fn call_pipeline(args: &Value, db_path: &std::path::Path) -> (String, bool) 
         Some(i) => i,
         None => return ("call_pipeline needs a pipeline_id".into(), true),
     };
-    // Pipeline ids name files in the pipelines directory: keep the charset
-    // tight so a crafted id cannot walk out of it.
     if id.is_empty()
         || !id
             .chars()
@@ -584,14 +542,11 @@ pub fn call_pipeline(args: &Value, db_path: &std::path::Path) -> (String, bool) 
                 .as_bytes(),
         );
     }
-    // Detached: the child outlives this process; the log is the record.
     std::mem::forget(child);
     (format!("started pipeline {id}; log at {log_path:?}"), false)
 }
 
 fn open(db_path: &Path) -> Result<Connection, String> {
-    // fire refuses to boot into an empty world; its CLI twin must not undo
-    // that by creating the file first.
     if !db_path.exists() {
         return Err(format!(
             "the database {} does not exist yet — start fire once first",
@@ -609,27 +564,18 @@ fn open(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-/// One security the broker can price right now, without an agent session.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct LivePrice {
     pub conid: i32,
     pub price: f64,
     pub currency: String,
-    /// Where the broker's price came from: the position feed (fire holds it)
-    /// or the free delayed feed.
     pub source: &'static str,
 }
 
-/// Which of fire's universe the broker can price live — and at what. Holdings
-/// come from the position feed; everything else gets one delayed-snapshot
-/// attempt, which succeeds on the venues IBKR's free tier covers and fails on
-/// the rest. Those failures are the answer, and they are what sends a
-/// security to the agent pipeline instead.
 pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String> {
     let conn = open(db_path)?;
     let rows = prices::universe(&conn).map_err(|e| format!("could not read the universe: {e}"))?;
     let addr = crate::config::gateway_addr(&conn);
-    // Carry the stored trading switch on the connection, same as the web UI.
     let mode = crate::settings::get_trading_mode(&conn);
     let broker = crate::broker::IbkrBroker::connect_with_mode(&addr, CLIENT_ID, mode)
         .await
@@ -661,13 +607,11 @@ pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String>
                 currency: row.currency.clone(),
                 source: "delayed",
             });
-        } // Err: not priceable here — the agent pipeline's job
+        }
     }
     Ok(out)
 }
 
-/// The synchronous door for the CLI and the MCP loop: the async core on a
-/// current-thread runtime.
 pub fn live_prices(db_path: &Path) -> Result<Vec<LivePrice>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -680,8 +624,6 @@ pub fn live_prices(db_path: &Path) -> Result<Vec<LivePrice>, String> {
 mod tests {
     use super::*;
 
-    /// A fresh database per test: tests run in parallel and must not share
-    /// (or delete each other's) files.
     fn fictional_db(name: &str) -> (Db, PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("fire-mcp-test-{}-{}", std::process::id(), name));
@@ -692,7 +634,6 @@ mod tests {
         (Db(db.clone()), db)
     }
 
-    /// Removes the database file when the test ends.
     struct Db(PathBuf);
     impl Drop for Db {
         fn drop(&mut self) {
@@ -970,7 +911,6 @@ mod tests {
         let (_db, path) = fictional_db("garbage");
         assert!(handle("not json at all", &path).is_none());
         assert!(handle("", &path).is_none());
-        // A notification has no id: nothing to reply to, nothing breaks.
         assert!(handle(
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             &path

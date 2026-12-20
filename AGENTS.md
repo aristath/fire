@@ -15,6 +15,10 @@
 - Always implement the optimal solution. No hacks, patches, or workarounds; address root causes with architecturally sound solutions.
 - Prefer the smallest correct implementation. If 10 lines can do the job instead of 50, use 10 lines.
 - Be strategic and deliberate.
+- The code should be readable and understandable by humnas.
+- The code should be self-explanatory. Prefer verbose names for variables, constants etc.
+- If the code is not self-explanatory, if a reader won't be able to understand it at a glance, then the code is bad and needs to be refactored.
+- This project is hosted locally, on a device that is not accessible from the web. Security is not a concern.
 
 ## Communication and documentation
 

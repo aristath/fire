@@ -23,40 +23,18 @@ import sys
 import time
 from pathlib import Path
 
-# A stored price younger than this is good enough; older (or missing) means
-# this run prices it. The universe is small and the strategy is slow, so this
-# is a day-scale freshness window, not a tick.
-FRESHNESS_SECS = 24 * 3600
-
-# Breathing room between sessions: one pi session at a time, a minute apart.
-PAUSE_SECS = 60
-
-# A single session may spend a long time thinking; bound it so one stuck
-# session cannot swallow the run.
-SESSION_TIMEOUT_SECS = 1800
+PRICE_FRESHNESS_SECS = 24 * 3600
+AGENT_SESSION_PAUSE_SECS = 60
+AGENT_SESSION_TIMEOUT_SECS = 1800
 
 WORK_ROOT = Path(os.environ.get("FIRE_WORK", str(Path.home() / "fire-work")))
 MCP = os.environ.get("FIRE_MCP", "fire-mcp")
 AGENT = os.environ.get("FIRE_AGENT", "pi")
-# The tool surface a pricing session may declare: fire's tools plus the two
-# built-ins it needs to look things up. Everything else pi knows about (other
-# MCP servers included) stays connected but undeclared, so a pricing session
-# can only do pricing work.
 SESSION_TOOLS = os.environ.get("FIRE_SESSION_TOOLS", "bash,read")
-
-# The fire-mcp binary a session invokes through bash. One-shot pi sessions
-# never see MCP tools: pi freezes the request's tool list before the
-# background connect finishes, so a single-request session cannot wait for a
-# server. The write contract is therefore the CLI, same door, same validation.
 FIRE_MCP_BIN = os.environ.get("FIRE_MCP") or str(
     Path(__file__).resolve().parents[1] / "target" / "debug" / "fire-mcp"
 )
 
-
-# The prompt lives here, with the pipeline that uses it: one file, one thing.
-# One placeholder, filled with the security's definition as JSON — the only
-# thing the session needs: identity to find the price, conid+currency to save
-# it. No framing, no audience, nothing performative.
 PROMPT = """Find the current market price of this security, in its listing currency:
 
 {{security}}
@@ -140,7 +118,7 @@ def broker_priced():
 
 def is_stale(row: dict, now: int) -> bool:
     fetched = row.get("fetched_at")
-    return fetched is None or (now - fetched) > FRESHNESS_SECS
+    return fetched is None or (now - fetched) > PRICE_FRESHNESS_SECS
 
 
 def build_prompt(row: dict) -> str:
@@ -168,7 +146,7 @@ def price_one(row: dict) -> None:
             cwd=workdir,
             capture_output=True,
             text=True,
-            timeout=SESSION_TIMEOUT_SECS,
+            timeout=AGENT_SESSION_TIMEOUT_SECS,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         log(f"conid {row['conid']} ({row.get('symbol')}): session failed: {error}")
@@ -196,10 +174,6 @@ def main() -> int:
 
     stale = [row for row in rows if is_stale(row, int(time.time()))]
 
-    # The broker already prices some of these live (the position feed for
-    # holdings, the free delayed feed for venues it covers); spending an agent
-    # session on those is waste. When the check itself fails, keep the old
-    # behavior rather than guess.
     broker_ids = broker_priced()
     if broker_ids is not None:
         kept = []
@@ -220,10 +194,10 @@ def main() -> int:
     log(f"universe {len(rows)}, stale {len(stale)}")
     for index, row in enumerate(stale):
         if index:
-            time.sleep(PAUSE_SECS)
+            time.sleep(AGENT_SESSION_PAUSE_SECS)
         try:
             price_one(row)
-        except Exception as error:  # noqa: BLE001 - one bad item must not end the run
+        except Exception as error:
             log(f"conid {row.get('conid')}: unexpected failure: {error}")
     log("price pipeline run finished")
     return 0

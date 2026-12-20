@@ -1,49 +1,15 @@
-//! The deterministic contrarian signal — Sentinel's timing arithmetic, ported
-//! line for line from `sentinel/strategy/contrarian.py`, plus two deliberate
-//! extensions the price history can support (see below).
-//!
-//! Given a daily close series (oldest first), it computes the drawdown from
-//! the rolling 252-day max, RSI-14, momentum over 20/60/120 days, and volatility
-//! ratios, and folds them into one opportunity score in 0..1: how much of a dip
-//! this is (`dip_score`), how oversold it is (`capitulation_score`), and whether
-//! the short-term trend has turned up (`cycle_turn`). A freefall block zeroes
-//! the score while momentum is sharply down on high volatility — catching a
-//! falling knife is not a dip.
-//!
-//! The one deliberate extension beyond Sentinel:
-//!
-//! - **Volume-aware capitulation.** A washout is a *panic*: prices down on
-//!   abnormally heavy turnover. When volume history exists, the capitulation
-//!   term blends RSI oversold with the recent volume surge
-//!   ([`CAP_VOLUME_WEIGHT`]); without volume data the term is pure RSI, which
-//!   is exactly Sentinel's behavior.
-//!
-//! This is the *deterministic* half of fire's timing brain. The other half is
-//! the agent-judged [`crate::opportunities`] score; how the two mix is a
-//! planner decision, not made here. Everything here is pure math over closes:
-//! no I/O, no broker, no clock, so it is trivially testable and replayable by
-//! a backtester.
-//!
-//! Fewer than [`MIN_SERIES`] closes is not a series: a neutral default signal
-//! comes back, never a fabricated one.
-
 use serde::Serialize;
 
-/// Fewer closes than this and the signal is the neutral default.
 pub const MIN_SERIES: usize = 130;
 
-/// The lookback window for the recent-minimum drawdown, in trading days.
 pub const RECENT_DD_WINDOW_DAYS: usize = 42;
 
-/// The share of the capitulation term that comes from the volume surge (the
-/// rest from RSI oversold), when volume history exists.
 pub const CAP_VOLUME_WEIGHT: f64 = 0.4;
 
 fn clip(value: f64, min_value: f64, max_value: f64) -> f64 {
     value.max(min_value).min(max_value)
 }
 
-/// Population standard deviation (divides by n, matching the Python original).
 fn stdev(values: &[f64]) -> f64 {
     if values.len() < 2 {
         return 0.0;
@@ -53,7 +19,6 @@ fn stdev(values: &[f64]) -> f64 {
     var.sqrt()
 }
 
-/// Minimum rolling-252-day drawdown observed in the recent lookback window.
 pub fn recent_dd252_min(closes_oldest_first: &[f64], window_days: usize) -> f64 {
     if closes_oldest_first.is_empty() {
         return 0.0;
@@ -77,7 +42,6 @@ pub fn recent_dd252_min(closes_oldest_first: &[f64], window_days: usize) -> f64 
     mins.into_iter().fold(0.0, f64::min)
 }
 
-/// RSI over the last 14 moves. Fewer than 15 closes means neutral (50).
 fn rsi14(closes: &[f64]) -> f64 {
     if closes.len() < 15 {
         return 50.0;
@@ -103,40 +67,25 @@ fn rsi14(closes: &[f64]) -> f64 {
     100.0 - 100.0 / (1.0 + rs)
 }
 
-/// The full deterministic signal bundle for one close series.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct ContrarianSignal {
-    /// Drawdown from the rolling 252-day maximum (≤ 0).
     pub dd252: f64,
-    /// Minimum drawdown seen in the recent window (≤ 0).
     pub dd252_recent_min: f64,
     pub rsi14: f64,
     pub mom20: f64,
     pub mom60: f64,
     pub mom120: f64,
-    /// Stdev of the last 20 log returns.
     pub vol20: f64,
-    /// vol20 over the longer-window stdev — how elevated volatility is now.
     pub vol_ratio: f64,
-    /// (abs(dd252) − 0.12) / 0.23, clipped to 0..1: how deep the dip is.
     pub dip_score: f64,
-    /// (30 − rsi14) / 20, clipped to 0..1: how oversold.
     pub capitulation_score: f64,
-    /// 1 when mom20 > mom60 and mom20 > −0.02: the short trend has turned.
     pub cycle_turn: i64,
-    /// 1 when mom20 < −0.12 and vol_ratio > 1.5: freefall, not a dip.
     pub freefall_block: i64,
-    /// 0.5·dip + 0.3·cap + 0.2·turn, clipped; zeroed while the freefall block is on.
     pub opp_score: f64,
-    /// mom120 − 0.5·vol20: long-trend rank for ordering the core.
     pub core_rank: f64,
-    /// Average volume of the last 20 sessions over the trailing 120-session
-    /// average — 1.0 when volume history is missing. A surge means the
-    /// selling is panicked, not drifting.
     pub vol_surge: f64,
 }
 
-/// The neutral signal returned when the series is too short to mean anything.
 pub fn neutral_signal() -> ContrarianSignal {
     ContrarianSignal {
         dd252: 0.0,
@@ -157,9 +106,6 @@ pub fn neutral_signal() -> ContrarianSignal {
     }
 }
 
-/// Average volume of the last 20 sessions over the trailing 120-session
-/// average. `None` when the volume history is too sparse to mean anything —
-/// the caller then falls back to the volume-free behavior.
 fn volume_surge(volumes_oldest_first: &[Option<f64>]) -> Option<f64> {
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     let recent: Vec<f64> = volumes_oldest_first
@@ -188,9 +134,6 @@ fn volume_surge(volumes_oldest_first: &[Option<f64>]) -> Option<f64> {
     Some(mean(&recent) / base_mean)
 }
 
-/// Compute the contrarian signal from a close series, oldest first. The
-/// volumes ride along — same days as the closes, `None` where the bar carries
-/// none. Without volume data the result is exactly Sentinel's arithmetic.
 pub fn compute_contrarian_signal(
     closes_oldest_first: &[f64],
     volumes_oldest_first: &[Option<f64>],
@@ -250,8 +193,6 @@ pub fn compute_contrarian_signal(
 
     let dip = clip((dd252.abs() - 0.12) / 0.23, 0.0, 1.0);
 
-    // The capitulation term: RSI oversold, plus the volume surge when the
-    // history supports it. Without volumes this is Sentinel's pure RSI term.
     let rsi_part = clip((30.0 - rsi14) / 20.0, 0.0, 1.0);
     let surge = if volumes_oldest_first.len() >= closes.len().min(MIN_SERIES) {
         volume_surge(volumes_oldest_first)
@@ -305,15 +246,10 @@ pub fn compute_contrarian_signal(
 mod tests {
     use super::*;
 
-    /// Python's `round(x, 6)`: half-to-even on the scaled value. The oracle
-    /// series were rounded this way, so the test series must be too or the
-    /// last-digit differences leak into ratios like RSI.
     fn py_round6(x: f64) -> f64 {
         let y = x * 1e6;
         let fl = y.floor();
         let frac = y - fl;
-        // half-to-even: exact .5 goes to the even neighbour, anything else
-        // rounds away from zero as usual
         let r = if frac == 0.5 && (fl as i64) % 2 != 0 {
             fl + 1.0
         } else {
@@ -322,8 +258,6 @@ mod tests {
         r / 1e6
     }
 
-    /// The same LCG the Python oracle used, so the series (and every expected
-    /// value below) is reproducible in Rust without embedding 300 floats.
     fn lcg_series(n: usize, seed: u64, start: f64, drift: f64, amplitude: f64) -> Vec<f64> {
         let mut state = seed;
         let mut price = start;
@@ -337,7 +271,6 @@ mod tests {
         out
     }
 
-    /// Rise, then a sharp drawdown, then sideways — a dip with a turn.
     fn dip_series() -> Vec<f64> {
         let mut a: Vec<f64> = (0..200).map(|i| 100.0 * 1.004_f64.powi(i)).collect();
         let peak = *a.last().unwrap();
@@ -351,7 +284,6 @@ mod tests {
         a.into_iter().map(py_round6).collect()
     }
 
-    // The oracle's outputs were rounded to 12 dp, so agreement to 1e-9 is exact.
     const EPS: f64 = 1e-9;
 
     fn assert_close(actual: f64, expected: f64) {
@@ -361,8 +293,6 @@ mod tests {
         );
     }
 
-    /// Cross-checked against Sentinel's `compute_contrarian_signal` run on the
-    /// same LCG series (seed 42, start 100, drift 0.48, amplitude 0.04).
     #[test]
     fn lcg_series_matches_python_oracle() {
         let closes = lcg_series(300, 42, 100.0, 0.48, 0.04);
@@ -383,8 +313,6 @@ mod tests {
         assert_close(sig.core_rank, 0.295037562871);
     }
 
-    /// The dip series: deep drawdown, turned short trend — dip 1.0, turn 1,
-    /// opp 0.7, per the Python oracle.
     #[test]
     fn dip_series_matches_python_oracle() {
         let sig = compute_contrarian_signal(&dip_series(), &[]);
@@ -404,9 +332,6 @@ mod tests {
         assert_close(sig.core_rank, -0.407619823846);
     }
 
-    /// A persistent freefall with elevated volatility: Python gives
-    /// freefall_block 0 here (vol_ratio 1.02 < 1.5) — the block needs both
-    /// conditions; this pins the exact oracle values.
     #[test]
     fn freefall_series_matches_python_oracle() {
         let closes = lcg_series(260, 7, 200.0, 0.62, 0.06);
@@ -436,9 +361,6 @@ mod tests {
         );
     }
 
-    /// A quiet uptrend followed by violent alternating moves: mom20 < −0.12 and
-    /// vol_ratio > 1.5, so the freefall block fires and zeroes the score.
-    /// Values cross-checked against the Python oracle.
     #[test]
     fn freefall_block_zeroes_the_score() {
         let mut closes: Vec<f64> = (0..240).map(|i| 100.0 * 1.001_f64.powi(i)).collect();
@@ -454,30 +376,22 @@ mod tests {
         assert_close(sig.dip_score, 0.971439919102);
     }
 
-    /// The dip series with panic volume: prices washed out on heavy turnover
-    /// earn more capitulation credit than the same prices on drifting volume.
     #[test]
     fn panic_volume_raises_the_capitulation_term() {
         let closes = dip_series();
         let flat: Vec<Option<f64>> = closes.iter().map(|_| Some(10_000.0)).collect();
         let mut panic = flat.clone();
-        // the last 20 sessions — the washout — trade 2.5x the normal volume
         for v in panic.iter_mut().rev().take(20) {
             *v = Some(25_000.0);
         }
         let calm = compute_contrarian_signal(&closes, &flat);
         let loud = compute_contrarian_signal(&closes, &panic);
         assert_close(calm.vol_surge, 1.0);
-        // the trailing 120-session base includes the surge days, so the
-        // surge reads 2.0x, not 2.5x — the baseline is dampened by design
         assert_close(loud.vol_surge, 2.0);
         assert!(loud.capitulation_score > calm.capitulation_score);
-        // rsi ~ 50 here, so the calm cap is 0; the panic cap rides the surge
         assert_close(calm.capitulation_score, 0.0);
         assert_close(loud.capitulation_score, 0.4 * 1.0);
-        // volumes alone don't move the other terms
         assert_close(calm.opp_score, loud.opp_score - 0.3 * 0.4);
-        // and absent volumes keep Sentinel's pure-RSI behavior
         let bare = compute_contrarian_signal(&closes, &[]);
         assert_close(bare.capitulation_score, calm.capitulation_score);
     }
