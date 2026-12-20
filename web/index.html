@@ -714,9 +714,7 @@
           template. For example, checking <code>conviction_score</code> makes
           <code>{{conviction_score}}</code> resolve to the stored value. Unchecked
           columns used in the template render as <code>(not exposed)</code>.</p>
-          <p class="dim">Always available: <code>{{conid}}</code>, <code>{{symbol}}</code>,
-          <code>{{name}}</code>, <code>{{isin}}</code>, <code>{{venue}}</code>,
-          <code>{{currency}}</code>, <code>{{save_cmd}}</code></p>
+          <p class="dim">Always resolved (not data columns): <code>{{name}}</code> (alias for long_name), <code>{{venue}}</code> (exchange with venue_override applied), <code>{{save_cmd}}</code> (fire-mcp binary path)</p>
           <div class="cfg-grid">
             <template x-for="col in availableColumns" :key="col">
               <label style="display:flex;align-items:center;gap:6px;">
