@@ -1,9 +1,8 @@
 Judge one security for one question: is NOW a good time to buy it, hold it, or sell it?
 
 Symbol: {{symbol}}
-Name: {{name}}
+Name: {{long_name}}
 ISIN: {{isin}}
-Venue: {{venue}}
 Currency: {{currency}}
 
 What fire believes today:

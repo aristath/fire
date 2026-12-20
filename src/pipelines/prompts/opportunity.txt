@@ -1,9 +1,8 @@
 Judge one security for one question: is NOW a good time to buy it, or is it too high? Buy low, sell high.
 
 Symbol: {{symbol}}
-Name: {{name}}
+Name: {{long_name}}
 ISIN: {{isin}}
-Venue: {{venue}}
 Currency: {{currency}}
 
 Score each dimension 0..1 and weigh them into one overall score 0..1:

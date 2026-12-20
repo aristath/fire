@@ -191,6 +191,7 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
             expose_columns: vec![
                 "conid".to_string(),
                 "symbol".to_string(),
+                "long_name".to_string(),
                 "isin".to_string(),
                 "currency".to_string(),
             ],
@@ -208,6 +209,7 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
             expose_columns: vec![
                 "conid".to_string(),
                 "symbol".to_string(),
+                "long_name".to_string(),
                 "isin".to_string(),
                 "currency".to_string(),
             ],
@@ -225,6 +227,7 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
             expose_columns: vec![
                 "conid".to_string(),
                 "symbol".to_string(),
+                "long_name".to_string(),
                 "isin".to_string(),
                 "currency".to_string(),
                 "conviction_score".to_string(),

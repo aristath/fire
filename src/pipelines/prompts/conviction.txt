@@ -1,9 +1,8 @@
 We have this security in our portfolio:
 
 Symbol: {{symbol}}
-Name: {{name}}
+Name: {{long_name}}
 ISIN: {{isin}}
-Venue: {{venue}}
 Currency: {{currency}}
 
 Go online and look at various sources. Analyse the 10-year prospects of the company. Its current economics are not important. The day-to-day movements are not important. Minor fluctuations are not important. What matters is the long-term, 10-year prospects of the company. Does it have a vision? Does it have a plan? Do recent and evolving macroeconomic and geopolitical things affect its 10-year-long prospects? Things that are transient don't matter. Is the company making any moves to get ahead? Is it working towards getting better?

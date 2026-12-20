@@ -128,19 +128,7 @@ fn build_prompt(row: &SecurityRow, def: &PipelineDef, fire_mcp_bin: &str) -> Str
         prompt = prompt.replace(&placeholder, &value);
     }
 
-    let long_name = column_value(row, "long_name");
-    let exchange = column_value(row, "exchange");
-    let venue_override = column_value(row, "venue_override");
-    let venue = if venue_override.is_empty() {
-        exchange
-    } else {
-        venue_override
-    };
-
-    prompt
-        .replace("{{name}}", &long_name)
-        .replace("{{venue}}", &venue)
-        .replace("{{save_cmd}}", fire_mcp_bin)
+    prompt.replace("{{save_cmd}}", fire_mcp_bin)
 }
 
 pub fn prepare_run(
