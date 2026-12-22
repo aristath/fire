@@ -151,11 +151,12 @@ fn last_synced(conn: &Connection) -> rusqlite::Result<Option<i64>> {
 struct UniverseMember {
     conid: i32,
     security: Security,
+    currency: String,
 }
 
 fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseMember>> {
     let mut stmt = conn.prepare(
-        "SELECT conid, symbol, exchange, venue_override FROM securities ORDER BY symbol",
+        "SELECT conid, symbol, exchange, venue_override, currency FROM securities ORDER BY symbol",
     )?;
     let rows = stmt.query_map([], |row| {
         let primary: String = row.get(2)?;
@@ -166,6 +167,7 @@ fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseMember>> {
                 symbol: row.get(1)?,
                 exchange: venue,
             },
+            currency: row.get(4)?,
         })
     })?;
     rows.collect()
@@ -208,6 +210,8 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 for m in &members {
                     let request = HistoryRequest {
                         security: m.security.clone(),
+                        conid: m.conid,
+                        currency: m.currency.clone(),
                         bar_size: BarSize::Day,
                         span: HistorySpan::Back(time::Duration::days(HISTORY_DAYS)),
                         series: PriceSeries::Trades,

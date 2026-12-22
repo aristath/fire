@@ -160,6 +160,8 @@ pub enum HistorySpan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRequest {
     pub security: Security,
+    pub conid: i32,
+    pub currency: String,
     pub bar_size: BarSize,
     pub span: HistorySpan,
     pub series: PriceSeries,

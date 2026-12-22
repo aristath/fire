@@ -104,6 +104,67 @@ fn stock_contract(security: &Security) -> Result<Contract, BrokerError> {
         .map_err(|_| BrokerError::SecurityNotFound(security.symbol.clone()))
 }
 
+fn stock_contract_on(
+    symbol: &str,
+    exchange: &str,
+    currency: &str,
+) -> Result<Contract, BrokerError> {
+    ContractBuilder::new()
+        .symbol(symbol)
+        .security_type(SecurityType::Stock)
+        .exchange(exchange)
+        .currency(currency)
+        .build()
+        .map_err(|_| BrokerError::SecurityNotFound(symbol.to_string()))
+}
+
+pub(crate) fn direct_history_contracts(request: &HistoryRequest) -> Vec<Contract> {
+    let mut contracts = Vec::new();
+    if request.conid != 0 {
+        if let Ok(c) = ContractBuilder::new().contract_id(request.conid).build() {
+            contracts.push(c);
+        }
+    }
+    if request.security.exchange != "SMART" {
+        if let Ok(c) = stock_contract_on(
+            &request.security.symbol,
+            &request.security.exchange,
+            &request.currency,
+        ) {
+            contracts.push(c);
+        }
+    }
+    if let Ok(c) = stock_contract_on(&request.security.symbol, "SMART", &request.currency) {
+        contracts.push(c);
+    }
+    contracts
+}
+
+pub(crate) fn description_history_contracts(
+    request: &HistoryRequest,
+    descriptions: &[ibapi::contracts::ContractDescription],
+) -> Vec<Contract> {
+    let mut hits: Vec<&ibapi::contracts::ContractDescription> = descriptions
+        .iter()
+        .filter(|d| {
+            d.contract.symbol.0 == request.security.symbol
+                && d.contract.currency.0 == request.currency
+                && d.contract.primary_exchange.0 != "SMART"
+        })
+        .collect();
+    hits.sort_by_key(|d| d.contract.primary_exchange.0 != request.security.exchange);
+    hits.iter()
+        .filter_map(|d| {
+            stock_contract_on(
+                &request.security.symbol,
+                &d.contract.primary_exchange.0,
+                &request.currency,
+            )
+            .ok()
+        })
+        .collect()
+}
+
 fn quote_from(ticks: &[TickTypes], security: &Security) -> Result<FireQuote, BrokerError> {
     let quote = Quote::from_ticks(ticks.iter());
     let mid = match (quote.bid, quote.ask) {
@@ -333,13 +394,6 @@ fn ensure_trading_allowed(mode: &TradingMode) -> Result<(), BrokerError> {
 
 fn is_routing_msg(m: &str) -> bool {
     m.contains("[162]") || m.contains("[200]")
-}
-
-fn is_routing_error(e: &BrokerError) -> bool {
-    match e {
-        BrokerError::Other(m) => is_routing_msg(m),
-        _ => false,
-    }
 }
 
 fn ib_history_duration(span: time::Duration) -> IbHistoryDuration {
@@ -892,14 +946,35 @@ impl Broker for IbkrBroker {
                 )));
             }
         }
-        let contract = self.stock_contract_resolved(&request.security).await?;
-        match self.fetch_history(&contract, request).await {
-            Err(e) if is_routing_error(&e) => {
-                let smart = self.stock_contract_smart(&request.security).await?;
-                self.fetch_history(&smart, request).await
+        let mut contracts = direct_history_contracts(request);
+        let descriptions = self
+            .matching_symbols_paced(&request.security.symbol)
+            .await
+            .unwrap_or_default();
+        contracts.extend(description_history_contracts(request, &descriptions));
+        let mut last_empty: Option<Vec<Bar>> = None;
+        let mut first_error: Option<BrokerError> = None;
+        for contract in &contracts {
+            match self.fetch_history(contract, request).await {
+                Ok(bars) if !bars.is_empty() => return Ok(bars),
+                Ok(bars) => last_empty = Some(bars),
+                Err(e) => {
+                    eprintln!(
+                        "broker: history attempt failed for conid {} ({} on {}, {}): {e}",
+                        request.conid,
+                        request.security.symbol,
+                        contract.exchange.0,
+                        request.currency
+                    );
+                    first_error = first_error.or(Some(e));
+                }
             }
-            other => other,
         }
+        if let Some(bars) = last_empty {
+            return Ok(bars);
+        }
+        Err(first_error
+            .unwrap_or_else(|| BrokerError::SecurityNotFound(request.security.symbol.clone())))
     }
 
     async fn earliest_bar(

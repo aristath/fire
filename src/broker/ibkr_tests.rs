@@ -342,3 +342,72 @@ fn order_stream_errors_classify_rejections_apart() {
         other => panic!("io errors stay generic, got {other:?}"),
     }
 }
+
+fn history_request(symbol: &str, exchange: &str, conid: i32, currency: &str) -> HistoryRequest {
+    HistoryRequest {
+        security: Security {
+            symbol: symbol.to_string(),
+            exchange: exchange.to_string(),
+        },
+        conid,
+        currency: currency.to_string(),
+        bar_size: BarSize::Day,
+        span: HistorySpan::Back(time::Duration::days(30)),
+        series: PriceSeries::Trades,
+        regular_hours_only: true,
+    }
+}
+
+fn description(
+    symbol: &str,
+    exchange: &str,
+    currency: &str,
+) -> ibapi::contracts::ContractDescription {
+    ibapi::contracts::ContractDescription {
+        contract: ibapi::contracts::Contract {
+            symbol: ibapi::contracts::Symbol(symbol.to_string()),
+            primary_exchange: ibapi::contracts::Exchange(exchange.to_string()),
+            currency: ibapi::contracts::Currency(currency.to_string()),
+            ..Default::default()
+        },
+        derivative_security_types: Vec::new(),
+    }
+}
+
+#[test]
+fn direct_history_candidates_lead_with_the_conid() {
+    let request = history_request("HO", "SMART", 917799, "EUR");
+    let contracts = direct_history_contracts(&request);
+    assert_eq!(contracts[0].contract_id, 917799);
+    assert_eq!(contracts[1].exchange.0, "SMART");
+    assert_eq!(contracts[1].currency.0, "EUR");
+    assert_eq!(contracts.len(), 2, "SMART must not be tried twice");
+}
+
+#[test]
+fn a_real_venue_is_tried_before_smart() {
+    let request = history_request("SAP", "IBIS", 5432, "EUR");
+    let contracts = direct_history_contracts(&request);
+    let exchanges: Vec<&str> = contracts.iter().map(|c| c.exchange.0.as_str()).collect();
+    assert_eq!(exchanges, vec!["", "IBIS", "SMART"]);
+    assert_eq!(contracts[0].contract_id, 5432);
+}
+
+#[test]
+fn description_candidates_stay_in_the_security_currency_and_prefer_the_stored_venue() {
+    let request = history_request("HO", "SMART", 917799, "EUR");
+    let descriptions = vec![
+        description("HO", "LSE", "GBP"),
+        description("HO", "EPA", "EUR"),
+        description("HO", "XETRA", "EUR"),
+        description("HOX", "EPA", "EUR"),
+    ];
+    let contracts = description_history_contracts(&request, &descriptions);
+    let exchanges: Vec<&str> = contracts.iter().map(|c| c.exchange.0.as_str()).collect();
+    assert_eq!(
+        exchanges,
+        vec!["EPA", "XETRA"],
+        "wrong-currency and wrong-symbol listings are dropped"
+    );
+    assert!(contracts.iter().all(|c| c.currency.0 == "EUR"));
+}

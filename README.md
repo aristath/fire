@@ -77,7 +77,7 @@ belt.
 | `pipelines/` | script pipelines (`price.py`) |
 | `deploy/ib-gateway/` | Dockerized IB Gateway + ibg-controller auth stack |
 | `scripts/` | Tooling: `fetch_ibkr_docs.py` (IBKR docs mirror), `ga_decode.py` (TOTP-secret extractor) |
-| `docs/design/` | Design documents (authentication, config & secrets, order routing, planner timing, executor window, manual intent, removing securities) |
+| `docs/design/` | Design documents (authentication, config & secrets, order routing, planner timing, executor window, manual intent, removing securities, history fallback) |
 | `docs/IBKR/` | Mirrored IBKR TWS API documentation (474 pages) |
 | `docs/SETUP.md` | **How to set this up on a target device** |
 | `docs/PIPELINES.md` | The research pipeline system |
@@ -94,6 +94,7 @@ belt.
 - **[docs/MCP-SERVER.md](docs/MCP-SERVER.md)** — `fire-mcp`: tools, CLI, how agents save judgments.
 - **[docs/design/manual-intent.md](docs/design/manual-intent.md)** — the per-security buy/sell nudge: what one click changes, how it decays, and its guardrails.
 - **[docs/design/removing-securities.md](docs/design/removing-securities.md)** — removing a name from the universe: flat vs held, the full-position exit, and what survives deletion.
+- **[docs/design/history-fallback.md](docs/design/history-fallback.md)** — how daily bars are fetched robustly: a conid-first candidate ladder that never leaves the security's own currency.
 - **[docs/design/authentication.md](docs/design/authentication.md)** — why auth is
   hard and the design that solves it.
 
