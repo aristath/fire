@@ -11,8 +11,9 @@ AI currently thinks. The manual intent nudge is a short-lived, per-security
 overlay for exactly that case.
 
 It is deliberately not a permanent target. The owner does not type a weight
-and the AI does not store a new belief. Instead the UI offers a **buy** and a
-**sell** button per security, and each click nudges the planner by one step.
+and the AI does not store a new belief. Instead the UI's **Steer** column
+offers a `[-] NUMBER [+]` control per security, and each click nudges the
+planner by one step.
 The nudge then decays back to zero over a configurable horizon, after which
 the AI-only plan is fully in control again.
 
@@ -81,7 +82,7 @@ A negative bias mirrors the buy side:
    consumes one queued trim, so repeated clicks queue repeated trims.
 
 A manual sell still requires `allow_sell`. If sells are disabled for a
-security, the sell button does nothing to the plan.
+security, the `−` button does nothing to the plan.
 
 ## Funding a manual buy
 
@@ -114,8 +115,8 @@ cash. The default minimum is **€300**; it is adjustable in Plan settings.
 
 ## UI and API
 
-- **Securities table:** per-security Buy and Sell buttons, plus the raw
-  bias badge (`+N` or `-N`).
+- **Securities table:** the Steer column — `[-] NUMBER [+]` per security,
+  where the number is the raw signed bias (`0` when neutral).
 - **Plan settings:** `Manual decay months` (1..24, default 5).
 - **JSON API:** `POST /api/securities/{conid}/intent` with
   `{"side": "buy" | "sell"}`.

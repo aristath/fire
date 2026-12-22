@@ -39,12 +39,14 @@ lock between the plan and the market; see
 
 ## Manual intent nudge
 
-Each security row has **Buy** and **Sell** buttons. One click:
+The **Steer** column of each security row shows `[-] NUMBER [+]`. One click:
 
-- **Buy** adds `+1.0` to the security’s manual bias and raises its timing and
+- **+** adds `+1.0` to the security’s manual bias and raises its timing and
   target weight for the current plan.
-- **Sell** adds `-1.0`, lowers them, and queues a trim of about 10% of the
+- **−** adds `-1.0`, lowers them, and queues a trim of about 10% of the
   position.
+
+The number between the buttons is the raw signed bias (`0` when neutral).
 
 The bias is stored in `securities.manual_bias` and `manual_bias_at`. It does
 not overwrite the AI’s conviction, timing, opportunity, or ideal-weight

@@ -227,7 +227,7 @@
     .badge.sell { color: var(--red);   border-color: var(--red);   background: color-mix(in srgb, var(--red) 12%, transparent); }
     .badge.next { outline: 2px solid var(--peach); outline-offset: 1px; }
     .intent { display: flex; align-items: center; gap: 4px; justify-content: flex-end; }
-    .intent button { padding: 2px 7px; font-size: 0.72rem; }
+    .intent button { padding: 2px 7px; font-size: 0.72rem; min-width: 1.5rem; text-align: center; }
     .intent .bias { min-width: 2rem; text-align: right; color: var(--subtext0); font-size: 0.75rem; }
     .intent .bias.exiting { color: var(--red); font-weight: 700; }
     button.danger { color: var(--red); border-color: var(--red); }
@@ -423,7 +423,7 @@
             <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('weight')">Weight<span class="arrow" x-text="sort.key === 'weight' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
-            <th class="num" title="manual intent, decaying back to the AI plan">Intent</th>
+            <th class="num" title="manual steering, decaying back to the AI plan">Steer</th>
           </tr>
         </thead>
         <tbody>
@@ -451,9 +451,9 @@
               </td>
               <td class="num">
                 <span class="intent">
-                  <button @click="nudgeIntent(r, 'buy')" :disabled="!r.allow_buy || r.exiting" title="raise the timing, target and priority for this name">Buy</button>
-                  <button @click="nudgeIntent(r, 'sell')" :disabled="!r.allow_sell || r.exiting" title="lower the timing and target, and trim this name">Sell</button>
+                  <button @click="nudgeIntent(r, 'sell')" :disabled="!r.allow_sell || r.exiting" title="steer down: lower the timing and target, and trim this name">−</button>
                   <span class="bias" :class="{ exiting: r.exiting }" x-text="intentLabel(r)"></span>
+                  <button @click="nudgeIntent(r, 'buy')" :disabled="!r.allow_buy || r.exiting" title="steer up: raise the timing, target and priority for this name">+</button>
                 </span>
               </td>
             </tr>
@@ -1471,7 +1471,7 @@
         intentLabel(row) {
           if (row.exiting) return "exit";
           const bias = Number(row.manual_bias) || 0;
-          if (bias === 0) return "";
+          if (bias === 0) return "0";
           const text = Number.isInteger(bias) ? String(Math.abs(bias)) : Math.abs(bias).toFixed(1);
           return (bias > 0 ? "+" : "−") + text;
         },
