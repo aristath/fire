@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS securities (
     allow_buy  INTEGER NOT NULL DEFAULT 1,
     allow_sell INTEGER NOT NULL DEFAULT 1,
     venue_override TEXT,
+    manual_bias REAL NOT NULL DEFAULT 0,
+    manual_bias_at INTEGER,
     conviction_score REAL,
     conviction_rationale TEXT,
     conviction_updated_at INTEGER,
@@ -53,7 +55,7 @@ CREATE TABLE IF NOT EXISTS securities (
     timing_as_of INTEGER
 );";
 
-const MIGRATIONS: [&str; 31] = [
+const MIGRATIONS: [&str; 33] = [
     "ALTER TABLE securities ADD COLUMN size_increment REAL",
     "ALTER TABLE securities ADD COLUMN suggested_size_increment REAL",
     "ALTER TABLE securities DROP COLUMN user_step",
@@ -85,6 +87,8 @@ const MIGRATIONS: [&str; 31] = [
     "ALTER TABLE securities ADD COLUMN timing_score REAL",
     "ALTER TABLE securities ADD COLUMN timing_reasoning TEXT",
     "ALTER TABLE securities ADD COLUMN timing_as_of INTEGER",
+    "ALTER TABLE securities ADD COLUMN manual_bias REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE securities ADD COLUMN manual_bias_at INTEGER",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -136,6 +140,69 @@ pub fn set_switches(
         )?;
     }
     Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManualBias {
+    pub value: f64,
+    pub updated_at: i64,
+}
+
+pub fn load_manual_biases(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashMap<i32, ManualBias>> {
+    let mut stmt = conn.prepare(
+        "SELECT conid, manual_bias, manual_bias_at
+         FROM securities
+         WHERE manual_bias != 0 AND manual_bias_at IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i32>(0)?,
+            ManualBias {
+                value: row.get(1)?,
+                updated_at: row.get(2)?,
+            },
+        ))
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+pub fn nudge_manual_bias(
+    conn: &Connection,
+    conid: i32,
+    delta: f64,
+    now: i64,
+) -> rusqlite::Result<Option<ManualBias>> {
+    let changed = conn.execute(
+        "UPDATE securities
+         SET manual_bias = manual_bias + ?2, manual_bias_at = ?3
+         WHERE conid = ?1",
+        params![conid, delta, now],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let (value, updated_at) = conn.query_row(
+        "SELECT manual_bias, manual_bias_at FROM securities WHERE conid = ?1",
+        params![conid],
+        |row| Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    Ok(Some(ManualBias { value, updated_at }))
+}
+
+pub fn consume_manual_sell(conn: &Connection, conid: i32, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE securities
+         SET manual_bias = CASE
+                WHEN manual_bias > -1.0 THEN 0.0
+                ELSE manual_bias + 1.0
+             END,
+             manual_bias_at = ?2
+         WHERE conid = ?1 AND manual_bias < 0",
+        params![conid, now],
+    )?;
+    Ok(())
 }
 
 pub fn set_venue_override(
@@ -480,6 +547,58 @@ mod switches_tests {
         let conn = conn_with_one_security();
         assert!(!set_switches(&conn, 999, Some(false), Some(false)).unwrap());
         assert!(!load_switches(&conn).unwrap().contains_key(&999));
+    }
+}
+
+#[cfg(test)]
+mod manual_bias_tests {
+    use super::*;
+
+    fn conn_with_one_security() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+                category, subcategory, stock_type, exchange, currency, time_zone_id)
+             VALUES (1, 'ACME', 'XX0000000000', 'Acme Corp', 'STK', 'Tech', 'Software', '',
+                'COMMON', 'IBIS', 'EUR', 'MET')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn nudges_accumulate_and_load() {
+        let conn = conn_with_one_security();
+        let first = nudge_manual_bias(&conn, 1, 1.0, 100).unwrap().unwrap();
+        assert_eq!(first.value, 1.0);
+        assert_eq!(first.updated_at, 100);
+        let second = nudge_manual_bias(&conn, 1, 1.0, 200).unwrap().unwrap();
+        assert_eq!(second.value, 2.0);
+        assert_eq!(second.updated_at, 200);
+        let loaded = load_manual_biases(&conn).unwrap();
+        assert_eq!(loaded.get(&1), Some(&second));
+    }
+
+    #[test]
+    fn unknown_conid_is_refused_not_stored() {
+        let conn = conn_with_one_security();
+        assert!(nudge_manual_bias(&conn, 999, 1.0, 100).unwrap().is_none());
+        assert!(load_manual_biases(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_manual_sell_fill_consumes_one_queued_trim() {
+        let conn = conn_with_one_security();
+        nudge_manual_bias(&conn, 1, -2.0, 100).unwrap();
+        consume_manual_sell(&conn, 1, 200).unwrap();
+        assert_eq!(
+            load_manual_biases(&conn).unwrap().get(&1).unwrap().value,
+            -1.0
+        );
+        consume_manual_sell(&conn, 1, 300).unwrap();
+        assert!(load_manual_biases(&conn).unwrap().is_empty());
     }
 }
 

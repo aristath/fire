@@ -180,6 +180,7 @@ pub struct PlannerInterval {
     pub value: i64,
     pub unit: String,
     pub min_trade_value: f64,
+    pub manual_decay_months: i64,
 }
 
 #[derive(Deserialize)]
@@ -187,6 +188,7 @@ pub struct PlannerIntervalRequest {
     pub value: i64,
     pub unit: String,
     pub min_trade_value: Option<f64>,
+    pub manual_decay_months: Option<i64>,
 }
 
 pub async fn planner_interval_api(State(state): State<AppState>) -> Json<PlannerInterval> {
@@ -200,6 +202,7 @@ pub async fn planner_interval_api(State(state): State<AppState>) -> Json<Planner
             min_trade_value: settings::get(&conn, settings::PLANNER_MIN_TRADE)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(settings::DEFAULT_MIN_TRADE),
+            manual_decay_months: planner::manual_decay_months(&conn),
         }),
         Err(e) => {
             eprintln!("web: could not open database for planner interval: {e}");
@@ -207,6 +210,7 @@ pub async fn planner_interval_api(State(state): State<AppState>) -> Json<Planner
                 value: planner::DEFAULT_INTERVAL_VALUE,
                 unit: planner::DEFAULT_INTERVAL_UNIT.to_string(),
                 min_trade_value: settings::DEFAULT_MIN_TRADE,
+                manual_decay_months: planner::DEFAULT_MANUAL_DECAY_MONTHS,
             })
         }
     }
@@ -225,6 +229,12 @@ pub async fn set_planner_interval_api(
                 if let Some(min) = req.min_trade_value {
                     if min.is_finite() && min >= 0.0 {
                         let _ = settings::set(&conn, settings::PLANNER_MIN_TRADE, &min.to_string());
+                    }
+                }
+                if let Some(months) = req.manual_decay_months {
+                    if (1..=24).contains(&months) {
+                        let _ =
+                            settings::set(&conn, planner::MANUAL_DECAY_MONTHS, &months.to_string());
                     }
                 }
             }

@@ -24,6 +24,7 @@ pub(super) fn entry(conid: i32, value: f64, weight: f64, timing: Option<f64>) ->
         anomaly_blocked: false,
         allow_buy: true,
         allow_sell: true,
+        manual_bias: 0.0,
     }
 }
 
@@ -537,6 +538,170 @@ fn funding_overweight_is_measured_against_the_planning_projection() {
 }
 
 #[test]
+fn manual_bias_decays_linearly_to_zero() {
+    assert!((decayed_manual_bias(2.0, 0, 0, 100) - 2.0).abs() < 1e-12);
+    assert!((decayed_manual_bias(2.0, 0, 50, 100) - 1.0).abs() < 1e-12);
+    assert_eq!(decayed_manual_bias(2.0, 0, 100, 100), 0.0);
+    assert_eq!(decayed_manual_bias(2.0, 0, 200, 100), 0.0);
+}
+
+#[test]
+fn manual_buy_enters_without_a_drawdown_tranche() {
+    let mut e = entry(1, 0.0, 0.5, Some(0.9));
+    e.manual_bias = 1.0;
+    let mut plan = input(vec![e], 5_000.0);
+    plan.params.min_trade_eur = 0.0;
+    let out = plan_cycle(&plan);
+    assert_eq!(out.buys.len(), 1, "{out:?}");
+    assert_eq!(out.buys[0].reason, "manual_buy");
+    assert!(!out.buys[0].fallback);
+}
+
+#[test]
+fn manual_buy_enters_through_a_recent_sell_cooldown() {
+    let mut e = entry(1, 0.0, 0.5, Some(0.9));
+    e.manual_bias = 1.0;
+    e.last_trade = Some(LastTrade {
+        buy: false,
+        ts: 1_800_000_000 - 3 * 86_400,
+    });
+    let mut plan = input(vec![e], 5_000.0);
+    plan.params.min_trade_eur = 0.0;
+    assert_eq!(plan_cycle(&plan).buys.len(), 1);
+}
+
+#[test]
+fn manual_buy_is_protected_from_forced_exits_and_funding() {
+    let mut e = entry(1, 1_000.0, 0.1, Some(0.58));
+    e.average_cost_eur = 100.0;
+    e.price_eur = Some(110.0);
+    e.quantity = 10.0;
+    e.manual_bias = 1.0;
+    assert!(plan_cycle(&input(vec![e], 0.0)).sells.is_empty());
+
+    let mut buy = entry(2, 0.0, 0.5, Some(0.5));
+    let mut signal = crate::contrarian::neutral_signal();
+    signal.dip_score = 0.5;
+    buy.signal = Some(signal);
+    let mut hold = entry(3, 8_000.0, 0.1, Some(0.1));
+    hold.manual_bias = 1.0;
+    hold.conviction = Some(0.1);
+    let mut plan = input(vec![buy, hold], 1_000.0);
+    plan.params.min_trade_eur = 0.0;
+    let out = plan_cycle(&plan);
+    assert!(
+        !out.sells.iter().any(|s| s.conid == 3),
+        "manual buy must not be a funding source: {out:?}"
+    );
+}
+
+#[test]
+fn manual_sell_trims_and_comes_first() {
+    let mut e = entry(1, 1_000.0, 0.1, Some(0.1));
+    e.manual_bias = -1.0;
+    e.price_eur = Some(100.0);
+    e.quantity = 10.0;
+    let out = plan_cycle(&input(vec![e], 0.0));
+    assert_eq!(out.sells.len(), 1, "{out:?}");
+    assert_eq!(out.sells[0].reason, SellReason::Manual);
+    assert!((out.sells[0].quantity - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn manual_buy_can_fund_from_a_non_overweight_allowed_holding() {
+    let mut buy = entry(1, 0.0, 0.5, Some(0.9));
+    buy.manual_bias = 1.0;
+    buy.conviction = Some(0.6);
+    let mut hold = entry(2, 1_000.0, 0.2, Some(0.1));
+    hold.conviction = Some(0.1);
+    let mut plan = input(vec![buy, hold], 100.0);
+    plan.params.min_trade_eur = 0.0;
+    let out = plan_cycle(&plan);
+    assert!(
+        out.sells
+            .iter()
+            .any(|s| s.conid == 2 && s.reason == SellReason::FundingRotation),
+        "{out:?}"
+    );
+    assert!(out.buys.iter().any(|b| b.conid == 1), "{out:?}");
+}
+
+#[test]
+fn manual_buy_never_funds_from_a_disabled_sell() {
+    let mut buy = entry(1, 0.0, 0.5, Some(0.9));
+    buy.manual_bias = 1.0;
+    buy.conviction = Some(0.6);
+    let mut hold = entry(2, 1_000.0, 0.2, Some(0.1));
+    hold.conviction = Some(0.1);
+    hold.allow_sell = false;
+    let mut plan = input(vec![buy, hold], 100.0);
+    plan.params.min_trade_eur = 0.0;
+    let out = plan_cycle(&plan);
+    assert!(out.sells.is_empty(), "{out:?}");
+}
+
+#[test]
+fn automatic_buy_does_not_fund_from_a_non_overweight_holding() {
+    let mut buy = entry(1, 0.0, 0.5, Some(0.9));
+    let mut signal = crate::contrarian::neutral_signal();
+    signal.dd252 = -0.12;
+    buy.signal = Some(signal);
+    buy.conviction = Some(0.6);
+    let mut hold = entry(2, 1_000.0, 0.2, Some(0.1));
+    hold.conviction = Some(0.1);
+    let mut plan = input(vec![buy, hold], 100.0);
+    plan.params.min_trade_eur = 0.0;
+    let out = plan_cycle(&plan);
+    assert!(out.sells.is_empty(), "{out:?}");
+}
+
+#[test]
+fn funding_sells_below_the_min_trade_are_not_planned() {
+    let mut buy = entry(1, 0.0, 0.5, Some(0.9));
+    buy.manual_bias = 1.0;
+    buy.conviction = Some(0.6);
+    let mut hold = entry(2, 300.0, 0.2, Some(0.1));
+    hold.conviction = Some(0.1);
+    let mut plan = input(vec![buy, hold], 100.0);
+    plan.params.min_trade_eur = 400.0;
+    let out = plan_cycle(&plan);
+    assert!(out.sells.is_empty(), "{out:?}");
+}
+
+#[test]
+fn manual_sells_below_the_min_trade_are_not_planned() {
+    let mut e = entry(1, 300.0, 0.2, Some(0.1));
+    e.manual_bias = -1.0;
+    e.price_eur = Some(100.0);
+    e.quantity = 3.0;
+    let mut plan = input(vec![e], 0.0);
+    plan.params.min_trade_eur = 400.0;
+    let out = plan_cycle(&plan);
+    assert!(out.sells.is_empty(), "{out:?}");
+}
+
+#[test]
+fn forced_sells_below_the_min_trade_are_not_planned() {
+    let mut e = entry(1, 300.0, 0.1, Some(0.58));
+    e.average_cost_eur = 100.0;
+    e.price_eur = Some(110.0);
+    e.quantity = 10.0;
+    let mut plan = input(vec![e], 0.0);
+    plan.params.min_trade_eur = 400.0;
+    let out = plan_cycle(&plan);
+    assert!(out.sells.is_empty(), "{out:?}");
+}
+
+#[test]
+fn deficit_sells_below_the_min_trade_are_not_planned() {
+    let hold = entry(1, 300.0, 0.1, Some(0.1));
+    let mut plan = input(vec![hold], -1_000.0);
+    plan.params.min_trade_eur = 400.0;
+    let out = plan_cycle(&plan);
+    assert!(out.sells.is_empty(), "{out:?}");
+}
+
+#[test]
 fn humanize_reason_covers_every_known_tag() {
     for (tag, label) in [
         ("scaleout_10", SellReason::Scaleout10.label()),
@@ -545,6 +710,7 @@ fn humanize_reason_covers_every_known_tag() {
         ("time_stop_rotation", SellReason::TimeStop.label()),
         ("funding_rotation_sell", SellReason::FundingRotation.label()),
         ("cash_deficit_repair", SellReason::CashDeficit.label()),
+        ("manual_sell", SellReason::Manual.label()),
     ] {
         assert_eq!(humanize_reason(tag), label, "sell tag {tag}");
         assert!(!label.is_empty());
@@ -552,6 +718,7 @@ fn humanize_reason_covers_every_known_tag() {
     assert!(humanize_reason("entry_t3").contains("tranche 3"));
     assert!(humanize_reason("entry_t1").contains("tranche 1"));
     assert!(humanize_reason("rebalance_buy").contains("rebalance"));
+    assert!(humanize_reason("manual_buy").contains("manual"));
     assert!(humanize_reason("convergence_fallback").contains("fallback"));
     assert_eq!(humanize_reason("something_new"), "something_new");
 }

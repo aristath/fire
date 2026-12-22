@@ -48,6 +48,10 @@ fn router(state: AppState) -> Router {
             "/api/securities/{conid}/venue",
             put(securities::set_venue_api),
         )
+        .route(
+            "/api/securities/{conid}/intent",
+            post(securities::nudge_intent_api),
+        )
         .route("/api/search", get(watchlist::search_api))
         .route(
             "/api/watchlist",

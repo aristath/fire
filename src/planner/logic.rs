@@ -28,6 +28,22 @@ pub fn due(conn: &Connection, now: i64) -> bool {
     interval > 0 && now - last >= interval
 }
 
+pub fn manual_decay_months(conn: &Connection) -> i64 {
+    settings::get(conn, MANUAL_DECAY_MONTHS)
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| (1..=24).contains(v))
+        .unwrap_or(DEFAULT_MANUAL_DECAY_MONTHS)
+}
+
+pub fn decayed_manual_bias(value: f64, updated_at: i64, now: i64, horizon_secs: i64) -> f64 {
+    if value == 0.0 || horizon_secs <= 0 {
+        return 0.0;
+    }
+    let elapsed = now.saturating_sub(updated_at).max(0);
+    let remaining = 1.0 - elapsed as f64 / horizon_secs as f64;
+    value * remaining.clamp(0.0, 1.0)
+}
+
 pub fn calculate_priority(action_buy: bool, value_delta_eur: f64, score: f64) -> f64 {
     let base = value_delta_eur.abs();
     let s = score.clamp(0.0, 1.0);
@@ -52,8 +68,9 @@ pub fn desired_tranche_stage(dd252: f64, t1: f64, t2: f64, t3: f64) -> i64 {
     }
 }
 
-fn buy_rank_key(b: &BuyRec) -> (f64, f64, f64, f64, &str) {
+fn buy_rank_key(b: &BuyRec) -> (u8, f64, f64, f64, f64, &str) {
     (
+        if b.manual { 0 } else { 1 },
         -b.score.clamp(0.0, 1.0),
         -b.gap_ratio.clamp(0.0, 1.0),
         -b.rec_conviction,
@@ -128,7 +145,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
     if delta.abs() < 0.0001 || raw_delta <= 0.0 {
         return None;
     }
-    if !e.allow_buy {
+    if !e.allow_buy || e.manual_bias < 0.0 {
         return None;
     }
     let price = e.price_eur.filter(|p| *p > 0.0)?;
@@ -138,6 +155,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
     let lot = e.lot();
     let score = e.timing();
     let sleeve = e.sleeve(p);
+    let manual_entry = e.manual_bias > 0.0;
 
     let mut desired_stage = 0i64;
     let mut tranche_raising = false;
@@ -155,7 +173,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
         tranche_raising = desired_stage > e.state.tranche_stage;
     }
 
-    if p.cooldown_enabled {
+    if p.cooldown_enabled && !manual_entry {
         let cooloff_days = match sleeve {
             Sleeve::Opportunity => p.opp_cooloff_days,
             Sleeve::Core => p.core_cooloff_days,
@@ -185,29 +203,37 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
     let reason;
     match sleeve {
         Sleeve::Opportunity => {
-            if desired_stage <= 0 {
-                return None;
-            }
-            if desired_stage <= e.state.tranche_stage && e.quantity > 0.0 {
-                let current_alloc = if total > 0.0 {
-                    current_eur / total
-                } else {
-                    0.0
-                };
-                if !(score >= p.addon_threshold && current_alloc < p.max_position_pct / 100.0) {
+            if manual_entry {
+                reason = "manual_buy".to_string();
+            } else {
+                if desired_stage <= 0 {
                     return None;
                 }
+                if desired_stage <= e.state.tranche_stage && e.quantity > 0.0 {
+                    let current_alloc = if total > 0.0 {
+                        current_eur / total
+                    } else {
+                        0.0
+                    };
+                    if !(score >= p.addon_threshold && current_alloc < p.max_position_pct / 100.0) {
+                        return None;
+                    }
+                }
+                reason = format!("entry_t{desired_stage}");
             }
-            reason = format!("entry_t{desired_stage}");
         }
         Sleeve::Core => {
-            let (dip_score, cycle_turn) = match &e.signal {
-                Some(s) => (s.dip_score, s.cycle_turn),
-                None => (0.0, 0),
-            };
-            timing_eligible =
-                score >= p.core_min_score && (dip_score >= p.core_min_dip || cycle_turn == 1);
-            reason = "rebalance_buy".to_string();
+            if manual_entry {
+                reason = "manual_buy".to_string();
+            } else {
+                let (dip_score, cycle_turn) = match &e.signal {
+                    Some(s) => (s.dip_score, s.cycle_turn),
+                    None => (0.0, 0),
+                };
+                timing_eligible =
+                    score >= p.core_min_score && (dip_score >= p.core_min_dip || cycle_turn == 1);
+                reason = "rebalance_buy".to_string();
+            }
         }
     }
 
@@ -243,7 +269,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
     }
 
     let value_eur = qty * price;
-    if value_eur < p.min_trade_eur {
+    if !trade_value_meets_minimum(value_eur, p) {
         return None;
     }
 
@@ -264,6 +290,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
         sleeve,
         timing_eligible,
         is_new: current_eur <= 1e-6,
+        manual: manual_entry,
         reason,
     })
 }
@@ -271,7 +298,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
 fn throttle_opp_buys(recs: Vec<BuyRec>, p: &PlanParams) -> Vec<BuyRec> {
     let mut opp: Vec<BuyRec> = recs
         .iter()
-        .filter(|r| r.sleeve == Sleeve::Opportunity)
+        .filter(|r| r.sleeve == Sleeve::Opportunity && !r.manual)
         .cloned()
         .collect();
     if opp.is_empty() {
@@ -299,7 +326,7 @@ fn throttle_opp_buys(recs: Vec<BuyRec>, p: &PlanParams) -> Vec<BuyRec> {
         .collect();
     let mut out: Vec<BuyRec> = recs
         .into_iter()
-        .filter(|r| r.sleeve != Sleeve::Opportunity || kept.contains(&r.conid))
+        .filter(|r| r.sleeve != Sleeve::Opportunity || r.manual || kept.contains(&r.conid))
         .collect();
     out.sort_by(by_rank);
     out
@@ -314,11 +341,51 @@ pub fn humanize_reason(s: &str) -> String {
         "entry_t2" => "entry tranche 2 — second staged buy of the drawdown ladder".to_string(),
         "entry_t3" => "entry tranche 3 — final staged buy of the drawdown ladder".to_string(),
         "rebalance_buy" => "rebalance buy — toward the ideal weight".to_string(),
+        "manual_buy" => "manual buy — your declared intent".to_string(),
         "convergence_fallback" => {
             "convergence fallback — buying toward the goal with no timing signal".to_string()
         }
         other => other.to_string(),
     }
+}
+
+fn trade_value_meets_minimum(value_eur: f64, params: &PlanParams) -> bool {
+    value_eur >= params.min_trade_eur
+}
+
+pub fn manual_sells(input: &PlanInput) -> Vec<PlanSell> {
+    let p = &input.params;
+    let mut out = Vec::new();
+    for e in &input.entries {
+        if e.manual_bias >= 0.0 || e.quantity <= 0.0 || !e.allow_sell {
+            continue;
+        }
+        let price = match e.price_eur {
+            Some(p) if p > 0.0 => p,
+            _ => continue,
+        };
+        let fraction = MANUAL_SELL_STEP * (-e.manual_bias).clamp(0.0, 1.0);
+        let lot = e.lot();
+        let mut quantity = ((e.quantity * fraction) / lot).floor() * lot;
+        if quantity < lot {
+            quantity = lot.min(e.quantity);
+        }
+        if quantity <= 0.0 {
+            continue;
+        }
+        let value_eur = quantity * price;
+        if !trade_value_meets_minimum(value_eur, p) {
+            continue;
+        }
+        out.push(PlanSell {
+            conid: e.conid,
+            quantity,
+            reason: SellReason::Manual,
+            value_eur,
+            priority: calculate_priority(false, value_eur, e.timing()),
+        });
+    }
+    out
 }
 
 pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
@@ -327,6 +394,9 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
     let mut out = Vec::new();
     for e in &input.entries {
         if e.quantity <= 0.0 {
+            continue;
+        }
+        if e.manual_bias > 0.0 {
             continue;
         }
         if e.sleeve(p) != Sleeve::Opportunity || !e.allow_sell {
@@ -380,9 +450,7 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
             continue;
         }
         let value_eur = quantity * price;
-        if matches!(reason, SellReason::Scaleout10 | SellReason::Scaleout18)
-            && value_eur < p.min_trade_eur
-        {
+        if !trade_value_meets_minimum(value_eur, p) {
             continue;
         }
         out.push(PlanSell {
@@ -410,6 +478,7 @@ fn funding_sells(
     planning_total: f64,
     target_eur: f64,
     conviction_cap: f64,
+    allow_non_overweight: bool,
     existing: &[PlanSell],
 ) -> Vec<PlanSell> {
     let p = &input.params;
@@ -421,6 +490,7 @@ fn funding_sells(
         .filter(|e| {
             e.quantity > 0.0
                 && !existing_conids.contains(&e.conid)
+                && e.manual_bias <= 0.0
                 && e.conviction() <= conviction_cap
                 && e.allow_sell
                 && e.price_eur.map(|pr| pr > 0.0).unwrap_or(false)
@@ -459,13 +529,17 @@ fn funding_sells(
             break;
         }
         let overweight_value = (c.current_value_eur - c.ideal_weight * planning_total).max(0.0);
-        if overweight_value <= 0.0 {
+        let sellable_value = if overweight_value > 0.0 {
+            overweight_value
+        } else if allow_non_overweight {
+            c.current_value_eur
+        } else {
             continue;
-        }
+        };
         let price = c.price_eur.unwrap_or(0.0);
         let lot = c.lot();
-        let sell_qty = if overweight_value <= remaining {
-            ((overweight_value / price) / lot).floor() * lot
+        let sell_qty = if sellable_value <= remaining {
+            ((sellable_value / price) / lot).floor() * lot
         } else {
             ((remaining / price) / lot).ceil() * lot
         }
@@ -474,6 +548,9 @@ fn funding_sells(
             continue;
         }
         let value = sell_qty * price;
+        if !trade_value_meets_minimum(value, p) {
+            continue;
+        }
         let score = c.timing();
         out.push(PlanSell {
             conid: c.conid,
@@ -515,6 +592,9 @@ fn deficit_sells(input: &PlanInput, deficit_eur: f64) -> Vec<PlanSell> {
             continue;
         }
         let value = sell_qty * price;
+        if !trade_value_meets_minimum(value, p) {
+            continue;
+        }
         let score = c.timing();
         out.push(PlanSell {
             conid: c.conid,
@@ -587,16 +667,22 @@ fn cash_constrain(
         break;
     }
     if deficit > 0.0 {
-        let buy_conviction_cap = buys
+        let funded = &buys[..funded_prefix.max(1)];
+        let manual_funding = funded.iter().any(|b| b.manual);
+        let buy_conviction_cap = funded
             .iter()
-            .take(funded_prefix.max(1))
             .map(|b| b.rec_conviction)
             .fold(0.5_f64, f64::max);
         let funding = funding_sells(
             input,
             planning_total,
             deficit + p.balance_buffer_eur,
-            buy_conviction_cap,
+            if manual_funding {
+                1.0
+            } else {
+                buy_conviction_cap
+            },
+            manual_funding,
             &sells,
         );
         if !funding.is_empty() {
@@ -648,7 +734,7 @@ fn cash_constrain(
         };
         let qty = (((desired_eur / rec.price_eur) / rec.lot).floor() * rec.lot).min(rec.qty);
         let value_eur = qty * rec.price_eur;
-        if qty < rec.lot || value_eur < p.min_trade_eur {
+        if qty < rec.lot || !trade_value_meets_minimum(value_eur, p) {
             continue;
         }
         let cost = value_eur + fee_of(value_eur, p);
@@ -707,7 +793,14 @@ fn select_executable(
 
 pub fn plan_cycle(input: &PlanInput) -> PlanOutput {
     let planning = input.planning_total();
-    let mut sells = forced_sells(input);
+    let manual = manual_sells(input);
+    let manual_conids: std::collections::HashSet<i32> = manual.iter().map(|s| s.conid).collect();
+    let mut sells = manual;
+    sells.extend(
+        forced_sells(input)
+            .into_iter()
+            .filter(|s| !manual_conids.contains(&s.conid)),
+    );
     if input.cash_eur < 0.0 {
         let mut deficit = deficit_sells(input, -input.cash_eur + input.params.balance_buffer_eur);
         deficit.append(&mut sells);
@@ -722,9 +815,13 @@ pub fn plan_cycle(input: &PlanInput) -> PlanOutput {
     let (mut sells, planned) = select_executable(input, planning, sells, recs);
 
     sells.sort_by(|a, b| {
-        b.priority
-            .partial_cmp(&a.priority)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let a_manual = matches!(a.reason, SellReason::Manual);
+        let b_manual = matches!(b.reason, SellReason::Manual);
+        b_manual.cmp(&a_manual).then_with(|| {
+            b.priority
+                .partial_cmp(&a.priority)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
     let mut planned = planned;
     planned.sort_by(|a, b| {

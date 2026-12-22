@@ -11,6 +11,7 @@ use crate::convictions;
 use crate::fx;
 use crate::fx::to_eur;
 use crate::opportunities;
+use crate::planner;
 use crate::prices;
 use crate::securities;
 use crate::sync;
@@ -49,6 +50,8 @@ pub struct UiRow {
     pub step: f64,
     pub allow_buy: bool,
     pub allow_sell: bool,
+    pub manual_bias: f64,
+    pub manual_bias_at: Option<i64>,
     pub venue_override: Option<String>,
     pub opportunity_as_of: Option<i64>,
     pub opportunity_reasoning: Option<String>,
@@ -188,6 +191,98 @@ pub async fn set_switches_api(
             conid,
             allow_buy: sw.allow_buy,
             allow_sell: sw.allow_sell,
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct IntentRequest {
+    side: String,
+}
+
+#[derive(Serialize)]
+struct IntentResponse {
+    conid: i32,
+    bias: f64,
+    updated_at: i64,
+}
+
+pub async fn nudge_intent_api(
+    State(state): State<AppState>,
+    Path(conid): Path<i32>,
+    Json(req): Json<IntentRequest>,
+) -> axum::response::Response {
+    let delta = match req.side.as_str() {
+        "buy" => 1.0,
+        "sell" => -1.0,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "side must be buy or sell"})),
+            )
+                .into_response();
+        }
+    };
+    let mut conn = match Connection::open(&state.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("web: could not open database for intent: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database unavailable"})),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+        eprintln!("web: could not set intent database timeout: {e}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "database unavailable"})),
+        )
+            .into_response();
+    }
+    if let Err(e) = securities::ensure(&conn) {
+        eprintln!("web: could not ensure securities schema for intent: {e}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "database error"})),
+        )
+            .into_response();
+    }
+    let bias = match securities::nudge_manual_bias(&conn, conid, delta, unix_now()) {
+        Ok(Some(bias)) => bias,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": format!("unknown conid {conid}")})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            eprintln!("web: could not store intent for {conid}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            )
+                .into_response();
+        }
+    };
+    if let Err(e) = planner::recalculate(&mut conn, true) {
+        eprintln!("web: intent stored but replan failed: {e}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "intent saved, but the plan could not be recalculated"})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(IntentResponse {
+            conid,
+            bias: bias.value,
+            updated_at: bias.updated_at,
         }),
     )
         .into_response()
@@ -398,7 +493,7 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
         conviction_rows.iter().map(|c| (c.conid, c)).collect();
     let timings_by_conid: HashMap<i32, &timings::StoredTiming> =
         timing_rows.iter().map(|t| (t.conid, t)).collect();
-    let (switches_by_conid, venue_by_conid, sparkline_by_conid) =
+    let (switches_by_conid, manual_by_conid, venue_by_conid, sparkline_by_conid) =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => {
                 let venues: HashMap<i32, Option<String>> =
@@ -415,11 +510,17 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                     .unwrap_or_default();
                 (
                     securities::load_switches(&conn).unwrap_or_default(),
+                    securities::load_manual_biases(&conn).unwrap_or_default(),
                     venues,
                     sparklines,
                 )
             }
-            Err(_) => (HashMap::new(), HashMap::new(), HashMap::new()),
+            Err(_) => (
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+            ),
         };
     let signals_by_conid: HashMap<i32, crate::history::StoredSignal> =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
@@ -500,6 +601,11 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                     .get(&d.conid)
                     .map(|s| s.allow_sell)
                     .unwrap_or(true),
+                manual_bias: manual_by_conid
+                    .get(&d.conid)
+                    .map(|m| m.value)
+                    .unwrap_or(0.0),
+                manual_bias_at: manual_by_conid.get(&d.conid).map(|m| m.updated_at),
                 venue_override: venue_by_conid.get(&d.conid).cloned().flatten(),
             }
         })

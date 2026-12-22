@@ -96,6 +96,7 @@ pub struct Entry {
     pub anomaly_blocked: bool,
     pub allow_buy: bool,
     pub allow_sell: bool,
+    pub manual_bias: f64,
 }
 
 impl Entry {
@@ -183,6 +184,7 @@ pub struct BuyRec {
     pub sleeve: Sleeve,
     pub timing_eligible: bool,
     pub is_new: bool,
+    pub manual: bool,
     pub reason: String,
 }
 
@@ -204,6 +206,7 @@ pub enum SellReason {
     TimeStop,
     FundingRotation,
     CashDeficit,
+    Manual,
 }
 
 impl SellReason {
@@ -217,6 +220,7 @@ impl SellReason {
             SellReason::TimeStop => "time stop — held past the rotation window with gain under 10%",
             SellReason::FundingRotation => "funding rotation — raising cash for planned buys",
             SellReason::CashDeficit => "cash deficit repair — restoring the cash target",
+            SellReason::Manual => "manual sell — your declared intent",
         }
     }
 
@@ -228,6 +232,7 @@ impl SellReason {
             SellReason::TimeStop => "time_stop_rotation",
             SellReason::FundingRotation => "funding_rotation_sell",
             SellReason::CashDeficit => "cash_deficit_repair",
+            SellReason::Manual => "manual_sell",
         }
     }
 
@@ -239,6 +244,7 @@ impl SellReason {
             "time_stop_rotation" => Some(SellReason::TimeStop),
             "funding_rotation_sell" => Some(SellReason::FundingRotation),
             "cash_deficit_repair" => Some(SellReason::CashDeficit),
+            "manual_sell" => Some(SellReason::Manual),
             _ => None,
         }
     }

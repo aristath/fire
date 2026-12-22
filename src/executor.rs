@@ -425,6 +425,15 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                             now,
                         );
                         planner::upsert_position_state(&conn, &next)?;
+                        if trade.reason == "manual_sell" {
+                            if let Err(e) = crate::securities::consume_manual_sell(
+                                &conn,
+                                trade.conid,
+                                now_secs(),
+                            ) {
+                                eprintln!("executor: could not settle manual sell intent: {e}");
+                            }
+                        }
                         match trade.side {
                             OrderAction::Buy => {
                                 conn.execute(

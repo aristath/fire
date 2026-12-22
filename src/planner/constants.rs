@@ -63,6 +63,12 @@ pub const BALANCE_BUFFER_EUR: &str = "planner_balance_buffer_eur";
 pub const DEFAULT_BALANCE_BUFFER_EUR: f64 = 10.0;
 pub const SCALEOUT_MAX_TIMING: &str = "planner_scaleout_max_timing";
 pub const DEFAULT_SCALEOUT_MAX_TIMING: f64 = 0.60;
+
+pub const MANUAL_DECAY_MONTHS: &str = "planner_manual_decay_months";
+pub const DEFAULT_MANUAL_DECAY_MONTHS: i64 = 5;
+pub const MANUAL_TIMING_STEP: f64 = 0.05;
+pub const MANUAL_WEIGHT_STEP: f64 = 0.01;
+pub const MANUAL_SELL_STEP: f64 = 0.10;
 pub const COARSE_STACK_SCORE: f64 = 0.8;
 
 pub const PRIORITY_SCORE_WEIGHT_PCT: f64 = 25.0;
