@@ -77,6 +77,7 @@ refusal.
 
 A 30-minute window drains a 3-trade plan in about an hour and a half when
 markets are open, instead of three days. That is the point of the change,
-but it makes the one-trade-per-window cadence — Sentinel's throttle — much
-less of a brake in practice. The market-hours gate still defers closed
+but it makes the one-trade-per-window cadence — the throttle fire inherited
+with the port — much less of a brake in practice. The market-hours gate still
+defers closed
 sessions without consuming a window.

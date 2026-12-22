@@ -5,8 +5,7 @@ How to deploy `fire` on a headless Linux machine so it manages an IBKR account
 with no human involvement.
 
 Read this alongside [`design/authentication.md`](design/authentication.md) (why
-auth is hard and how the solution works) and [`PROGRESS.md`](PROGRESS.md) (what
-is proven vs. still to build).
+auth is hard and how the solution works).
 
 ## 0. What you are standing up
 
@@ -19,23 +18,28 @@ headless Linux device
 │         │  TWS API socket  127.0.0.1:4001     │
 │         ▼                                     │
 │  fire  (Rust, native binary)                  │
-│    connects, reads account + positions        │
+│    sync · AI pipelines · planner · executor   │
+│    web UI  127.0.0.1:8090 · fire-mcp door     │
 └───────────────────────────────────────────────┘
 ```
 
-Three layers:
+Two layers:
 
 1. **IB Gateway auth stack** (Docker) — headless IB Gateway + ibg-controller.
    Logs in with credentials + TOTP and keeps the session alive. **Done & proven.**
-2. **fire core** (Rust) — connects to the Gateway, reads the account. **Read-only
-   today.**
-3. **The app** (strategy, planner, SQLite, UI, MCP) — **not yet built.**
+2. **fire** (Rust) — the whole app: broker sync, AI research pipelines, the
+   contrarian signal, ideal portfolio, planner, executor, web UI, MCP server.
+   **Built** (2026-12-22); trading is gated behind the
+   research/live switch, which defaults to research.
 
-This guide covers layers 1–2: the proven foundation.
+This guide covers standing both up and verifying them. What fire does day to
+day: the subsystem docs ([`PIPELINES.md`](PIPELINES.md),
+[`WEB-UI.md`](WEB-UI.md), [`MCP-SERVER.md`](MCP-SERVER.md)).
 
 ## 1. Prerequisites
 
 ### Target device
+
 - Headless **Linux** (x86_64 or arm64).
 - **Docker** + **Docker Compose** (for the gateway stack).
 - **Rust toolchain** to build `fire`:
@@ -45,6 +49,7 @@ This guide covers layers 1–2: the proven foundation.
   `System clock synchronized: yes`. **TOTP breaks if the clock drifts.**
 
 ### IBKR account
+
 - A live IBKR account with **Google Authenticator** (or another TOTP app) as the
   2FA method.
 - Your IBKR **username** and **password**.
@@ -113,6 +118,7 @@ Authenticator** (synced to your Google account), the app holds the secret and ca
 ## 3. Deploy the auth stack
 
 ### 3.1 Get the code
+
 ```bash
 git clone https://github.com/aristath/fire.git
 cd fire/deploy/ib-gateway
@@ -123,7 +129,8 @@ cd fire/deploy/ib-gateway
 Credentials live in fire's settings table (`~/.fire/fire.sqlite`), not in a
 hand-edited file. Two ways in:
 
-- **Through the app:** run fire once, open the UI, fill the Settings card
+- **Through the app:** run fire once, open the UI at `http://127.0.0.1:8090`,
+  fill the Settings card
   (IBKR user, password, TOTP secret, servers), save. Fire writes
   `deploy/ib-gateway/.env` from the database and recreates the gateway.
 - **Or seed it the old way — only before the first fire run:**
@@ -154,10 +161,11 @@ TWS_MASTER_CLIENT_ID=100
 > placed). Set `READ_ONLY_API=no` only when you are ready for autonomous trading.
 
 ### 3.3 Ports
+
 `docker-compose.yml` binds (localhost only):
 
 | Purpose | Host | Container |
-|---|---|---|
+| --- | --- | --- |
 | Live API (for `fire`) | `4001` | `4003` |
 | Health endpoint | `8081` | `8080` |
 | Paper API *(commented out by default)* | `4002` | `4004` |
@@ -167,6 +175,7 @@ mapping. The health port is `8081` in the committed file because `8080` was take
 on the reference machine.
 
 ### 3.4 Find your regional server
+
 IBKR routes accounts to regional data centers; the Gateway must connect to the
 right one. Common values include `cdc1.ibllc.com`, `cdc2.ibllc.com`, `ndc1.ibllc.com`
 (the full list is in ibg-controller's `docs/BOOTSTRAP.md`).
@@ -177,6 +186,7 @@ in. (The reference account resolved to `cdc1.ibllc.com` this way. Paper and live
 can live on different servers — ibg-controller uses `TWS_SERVER_PAPER` for paper.)
 
 ### 3.5 Run it
+
 ```bash
 docker compose pull
 docker compose up -d
@@ -187,6 +197,7 @@ The state machine progresses:
 `LAUNCHING → AGENT_WAIT → APP_DISCOVERY → LOGIN → POST_LOGIN → TWO_FA → DISCLAIMERS → API_WAIT → READY → MONITORING`
 
 Key lines to look for:
+
 - `Log In clicked successfully` — credentials accepted.
 - `2FA handled successfully` — TOTP computed and submitted.
 - `Controller ready (live) after Ns` — **you are in.**
@@ -194,24 +205,37 @@ Key lines to look for:
 ## 4. Verify the login
 
 ### 4.1 Health endpoint
+
 ```bash
 curl -s localhost:8081/health | python3 -m json.tool
 ```
+
 Look for `"status": "healthy"`, `"state": "MONITORING"`, `"api_port_open": true`,
 `"jvm_alive": true`.
 
-### 4.2 Read the account with fire
+### 4.2 Start fire and watch it work
+
 ```bash
 cd ../..                                   # repo root
 cargo build --release
 ./target/release/fire
 ```
 
-It prints your **account summary** and **positions** — proof that auth works and
-the API can see your securities.
+On first start fire creates `~/.fire/` (the database and the work directory),
+imports any values seeded the old way into the settings table once, writes the
+gateway env file from the database, and starts the heartbeat: broker sync,
+securities/fx/history sync, the price pipeline, the pipeline manager, planner,
+executor — plus the web UI. The heartbeat line on stdout lists every registered
+job.
 
-> `IB_CLIENT_ID` must be unique per connection. The gateway/controller uses `100`
-> (`TWS_MASTER_CLIENT_ID`); give `fire` a different id (e.g. `101`).
+Open **<http://127.0.0.1:8090>** (the `web_addr` setting; localhost by default).
+The securities table filling up from the broker, the plan card, and pipeline
+runs are your proof that auth works and the API can see your account.
+
+> Broker connections use fixed client-id pools — 110–119 (web), 120 (fire-mcp
+> live prices), 122 (broker sync), 133 (history), 134 (executor); the
+> gateway/controller uses `100` (`TWS_MASTER_CLIENT_ID`). There is no
+> client-id setting to get wrong; configuration comes from the settings table.
 
 ## 5. Prove permanence (the whole point)
 
@@ -222,10 +246,12 @@ The real test of "set once, forget forever":
 2. ibg-controller should **re-auth automatically** (it computes the TOTP code from
    the stored secret — no human).
 3. Confirm it stayed up:
+
    ```bash
    curl -s localhost:8081/health | python3 -m json.tool    # still healthy
    docker compose logs ib-gateway | grep -iE 're-auth|2FA|auth_success'
    ```
+
    The `/health` field `last_auth_success_ts` should advance past the weekly
    boundary.
 
@@ -252,7 +278,7 @@ authenticator, which issues a new secret and needs one re-entry).
 ## 7. Troubleshooting
 
 | Symptom | Likely cause | Fix |
-|---|---|---|
+| --- | --- | --- |
 | `Unrecognized Username or Password` | Wrong credentials | Re-check `TWS_USERID` / `TWS_PASSWORD` |
 | Stuck at `TWO_FA`, "No 2FA dialog appeared" | IBKR sent an IB Key *push*, not a TOTP prompt | Make TOTP the single 2FA method (disable IB Key) |
 | `this user is not authorized on this server` | Wrong regional server | Try another `TWS_SERVER` (see 3.4) |
@@ -265,8 +291,10 @@ For deeper debugging, set **Controller debug** in the Settings card (or
 `CONTROLLER_DEBUG=1` in the gateway `.env` by hand) and restart the stack;
 ibg-controller then logs full Gateway window dumps.
 
-## 8. What comes next
+## 8. Operating it
 
-Once auth is verified and permanence is demonstrated, the remaining work is the
-app itself — strategy engine, planner, SQLite, web UI, MCP server. See
-[`PROGRESS.md`](PROGRESS.md) for the roadmap.
+The app itself is built — strategy, planner, SQLite, web UI, MCP server; the
+subsystem docs ([`PIPELINES.md`](PIPELINES.md), [`WEB-UI.md`](WEB-UI.md),
+[`MCP-SERVER.md`](MCP-SERVER.md)) describe how each part works. Run fire, back
+up `~/.fire/fire.sqlite` (it is the only copy of every credential and
+holding), and curate the universe.

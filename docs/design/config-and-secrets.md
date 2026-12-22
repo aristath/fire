@@ -189,9 +189,8 @@ to remove.
 - **The UI shows every secret in plain text.** That is the user's
   explicit choice for a local-only app; it is recorded here so nobody
   "fixes" it later by adding masking.
-- **The dormant tokens become live-ready.** Once Flex fetching and any
-  EODHD use are wired, they read the database like everything else;
-  until then the keys sit stored but unread, which is honest.
+- **The dormant tokens are inert.** No code reads them: Flex history fetching
+  and EODHD use do not exist in the app; the keys simply sit stored, unread.
 - **What is removed:** `FIRE_DB`, `IB_GATEWAY_ADDR`, `WEB_ADDR`,
   `FIRE_WORK`, `FIRE_PIPELINES`, `FIRE_PYTHON`, `FIRE_AGENT` as launch
   variables; both `.env` files. `FIRE_MCP` stays as fire's own derivation

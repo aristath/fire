@@ -71,10 +71,12 @@ docker compose logs -f ib-gateway
 > **Paper vs. live.** A paper sandbox validates the *same* machinery without
 > touching money — **but it is not enabled by default** (create one first:
 > Client Portal → Settings → Account Settings → Paper Trading Account). The
-> reference account had no paper sandbox, so it was verified **live**; `fire` is
-> currently read-only (places no orders), and `READ_ONLY_API=yes` is available
-> for a belt-and-braces first test. This `docker-compose.yml` is already wired
-> for **live** (host `4001`); see `../../docs/SETUP.md` for the full walkthrough.
+> reference account had no paper sandbox, so it was verified **live**. `fire`
+> plans and executes trades, but its research/live switch (default: **research**)
+> is the software lock — no order leaves without it; `READ_ONLY_API=yes` is a
+> second, gateway-side lock for a belt-and-braces first test. This
+> `docker-compose.yml` is already wired for **live** (host `4001`); see
+> `../../docs/SETUP.md` for the full walkthrough.
 
 ## Security
 
