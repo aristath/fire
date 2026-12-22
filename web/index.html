@@ -347,7 +347,7 @@
         <strong :class="pnlClass(perf ? perf.daily_pnl_eur : null)" x-text="money(perf ? perf.daily_pnl_eur : null, true)"></strong>
       </div>
       <div class="row sub" :style="pipelineRunningInfo ? 'color:var(--accent)' : 'color:var(--subtext)'">
-        <span x-text="pipelineRunningInfo ? '▶ ' + pipelineRunningInfo.pipeline_id + ' · ' + pipelineRunningInfo.symbol : 'no pipeline running'"></span>
+        <span x-text="pipelineRunningInfo ? '▶ ' + pipelineRunningInfo.pipeline_id + ' · ' + pipelineRunningLabel() : 'no pipeline running'"></span>
       </div>
     </div>
     <div class="card fire" id="card-fire">
@@ -1092,6 +1092,12 @@
             const res = await fetch("/api/pipelines/running");
             this.pipelineRunningInfo = await res.json();
           } catch (e) { /* the next tick retries */ }
+        },
+        pipelineRunningLabel() {
+          const info = this.pipelineRunningInfo;
+          if (!info) return "";
+          const row = this.rows.find((r) => r.conid === info.conid);
+          return (row && row.long_name) || info.symbol;
         },
         async togglePipeline(p, enabled) {
           try {
