@@ -93,7 +93,12 @@ fn load_universe(conn: &Connection, def: &PipelineDef) -> rusqlite::Result<Vec<S
     let rows = stmt.query_map([], |row| {
         let mut columns = HashMap::new();
         for (i, col) in all_columns.iter().enumerate() {
-            let val: Option<String> = row.get(i)?;
+            let val: Option<String> = match row.get::<_, rusqlite::types::Value>(i)? {
+                rusqlite::types::Value::Text(s) => Some(s),
+                rusqlite::types::Value::Integer(n) => Some(n.to_string()),
+                rusqlite::types::Value::Real(f) => Some(f.to_string()),
+                rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => None,
+            };
             columns.insert(col.clone(), val);
         }
         Ok(SecurityRow { columns })
@@ -274,4 +279,56 @@ pub async fn run_pipeline(
         prepare_run(&conn, def, &config.fire_mcp_bin)?
     };
     Ok(execute_run(config, &prepared).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def() -> PipelineDef {
+        PipelineDef {
+            id: "conviction".into(),
+            enabled: true,
+            prompt_template: "Judge {{symbol}} ({{conid}}) — {{save_cmd}}".into(),
+            freshness_column: "conviction_updated_at".into(),
+            freshness_secs: 604_800,
+            timeout_secs: 60,
+            interval_secs: 21_600,
+            expose_columns: vec!["conid".into(), "symbol".into()],
+            workdir_suffix: String::new(),
+        }
+    }
+
+    fn conn_with_one_stale_security() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::securities::ensure(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+                category, subcategory, stock_type, exchange, currency, time_zone_id,
+                conviction_score, conviction_updated_at)
+             VALUES (1, 'ACME', 'XX0000000000', 'Acme Corp', 'STK', 'Tech', 'Software', '',
+                'COMMON', 'HEX', 'EUR', 'EET', NULL, NULL),
+                    (2, 'BIND', 'XX0000000001', 'Bind Oyj', 'STK', 'Tech', 'Software', '',
+                'COMMON', 'HEX', 'EUR', 'EET', 0.7, ?1)",
+            rusqlite::params![now_secs()],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn integer_columns_load_and_null_freshness_is_stale() {
+        let conn = conn_with_one_stale_security();
+        let run = prepare_run(&conn, &def(), "/bin/fire-mcp").unwrap();
+        assert_eq!(run.total_securities, 2);
+        assert_eq!(run.sessions.len(), 1, "only the unscored security is stale");
+        assert_eq!(run.sessions[0].conid, 1);
+        assert_eq!(run.sessions[0].symbol, "ACME");
+        assert!(
+            run.sessions[0].prompt.contains("Judge ACME (1)"),
+            "prompt: {}",
+            run.sessions[0].prompt
+        );
+        assert!(run.sessions[0].prompt.contains("/bin/fire-mcp"));
+    }
 }
