@@ -1470,8 +1470,6 @@
           return (bias > 0 ? "+" : "−") + text;
         },
         async removeSecurity(row) {
-          // The DELETE-typed confirmation in the modal is the only gate;
-          // refuse anything that arrives here without it.
           if (this.removeConfirm !== "DELETE") return;
           try {
             const r = await fetch(`/api/securities/${row.conid}/remove`, { method: "POST" });
@@ -1485,7 +1483,7 @@
               this.removeOpen = false;
               this.removeConfirm = "";
             } else {
-              this.detailOpen = false; // the row is gone; nothing left to show
+              this.detailOpen = false;
             }
             await this.refresh();
             await this.reloadPlan();
@@ -1708,7 +1706,7 @@
           try {
             this.applyPlan(await (await fetch("/api/plan")).json());
           } catch (e) {
-            /* the next poll shows the truth */
+           
           }
         },
         async refresh() {

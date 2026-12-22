@@ -91,8 +91,6 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
     for conid in manual_biases.keys() {
         conids.insert(*conid);
     }
-    // A security flagged for removal is the executor's business, not the
-    // planner's: no buys, no rebalancing sells, no weight at all.
     let exiting: std::collections::BTreeSet<i32> =
         crate::securities::load_exiting(conn)?.into_iter().collect();
     conids.retain(|c| !exiting.contains(c));
@@ -325,7 +323,6 @@ mod tests {
     #[test]
     fn an_exiting_security_leaves_the_plan_entirely() {
         let mut conn = conn_with_manual_target();
-        // Same setup as the manual target, but held and flagged for removal.
         conn.execute_batch(
             "UPDATE securities SET position_quantity = 10.0, position_average_cost = 50.0,
                 position_market_price = 100.0, position_currency = 'EUR',

@@ -129,11 +129,6 @@ pub fn pick_trade(sells: &[StoredPlanSell], buys: &[StoredPlanBuy]) -> Option<Pl
     })
 }
 
-/// Exits jump the queue: a removal the user asked for outranks every
-/// planned trade. The full position goes out in one order, bypassing the
-/// minimum trade value — "dump it all now" is the point. An exit with
-/// sells disabled is skipped (with a warning at the call site), never
-/// forced.
 pub fn pick_trade_with_exits(
     exits: &[crate::securities::PendingExit],
     sells: &[StoredPlanSell],
@@ -311,9 +306,6 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     return Ok(());
                 };
                 let rates = crate::fx::load_rates(&conn)?;
-                // An exit sells the exact held quantity, odd lot included —
-                // flooring to the increment could leave dust that never
-                // clears and would keep the row alive forever.
                 let quantity = if trade.reason == "exit" {
                     trade.quantity.unwrap_or_default()
                 } else {
@@ -607,7 +599,6 @@ mod tests {
         assert_eq!(t.side, OrderAction::Sell);
         assert_eq!(t.quantity, Some(12.5), "the full position, exact");
         assert_eq!(t.reason, "exit");
-        // An exit with sells disabled is never forced: the plan goes on.
         let blocked = crate::securities::PendingExit {
             conid: 7,
             quantity: 12.5,

@@ -261,8 +261,6 @@ async fn removing_a_held_security_flags_an_exit_and_clears_the_executor_gate() {
         })
         .unwrap();
     assert_eq!(exiting, 1);
-    // The gate is cleared the way the executor reads it: a value that no
-    // longer parses as a timestamp.
     let last_run =
         crate::settings::get(&conn, crate::executor::LAST_RUN).and_then(|v| v.parse::<i64>().ok());
     assert!(last_run.is_none(), "the executor gate was not cleared");

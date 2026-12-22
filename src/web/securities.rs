@@ -303,10 +303,6 @@ pub struct RemoveResponse {
     pub status: &'static str,
 }
 
-/// Remove a security from the universe. Flat positions go immediately;
-/// a held position is sold in full by the executor first ("dump it all
-/// now"), and the row disappears with the fill. A held security with
-/// sells disabled is refused — `allow_sell` stays the hard gate.
 pub async fn remove_api(
     State(state): State<AppState>,
     Path(conid): Path<i32>,
@@ -377,14 +373,9 @@ pub async fn remove_api(
                 Json(serde_json::json!({"error": format!("unknown conid {conid}")})),
             ));
         }
-        // The exit outranks the window: clear the executor's last-run gate
-        // so the full-position sell goes out on the next executor tick.
         if let Err(e) = crate::settings::set(&conn, crate::executor::LAST_RUN, "") {
             eprintln!("web: could not clear the executor gate for the exit: {e}");
         }
-        // Best-effort replan so the exiting name drops out of the visible
-        // plan at once; the next planner tick would drop it anyway, and the
-        // exit itself never depended on the plan.
         if let Err(e) = planner::recalculate(&mut conn, true) {
             eprintln!("web: security flagged for exit but replan failed: {e}");
         }

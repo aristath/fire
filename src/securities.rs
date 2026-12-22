@@ -207,8 +207,6 @@ pub fn consume_manual_sell(conn: &Connection, conid: i32, now: i64) -> rusqlite:
     Ok(())
 }
 
-/// One security the user has asked to leave the universe with a live
-/// position still attached: the executor must sell it in full.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PendingExit {
     pub conid: i32,
@@ -216,15 +214,12 @@ pub struct PendingExit {
     pub allow_sell: bool,
 }
 
-/// Conids flagged for removal. The planner skips these entirely.
 pub fn load_exiting(conn: &Connection) -> rusqlite::Result<Vec<i32>> {
     let mut stmt = conn.prepare("SELECT conid FROM securities WHERE exiting = 1 ORDER BY conid")?;
     let rows = stmt.query_map([], |row| row.get::<_, i32>(0))?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-/// Held positions flagged for removal, in conid order. `allow_sell` is
-/// carried along so the executor can warn about exits it must refuse.
 pub fn pending_exits(conn: &Connection) -> rusqlite::Result<Vec<PendingExit>> {
     let mut stmt = conn.prepare(
         "SELECT conid, position_quantity, allow_sell
@@ -244,8 +239,6 @@ pub fn pending_exits(conn: &Connection) -> rusqlite::Result<Vec<PendingExit>> {
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-/// Flag a held security for removal: the executor dumps the position,
-/// then the row goes away. Any pending manual intent is dropped with it.
 pub fn mark_exiting(conn: &Connection, conid: i32) -> rusqlite::Result<bool> {
     let changed = conn.execute(
         "UPDATE securities
@@ -256,9 +249,6 @@ pub fn mark_exiting(conn: &Connection, conid: i32) -> rusqlite::Result<bool> {
     Ok(changed > 0)
 }
 
-/// Hard-delete a security from the universe: the watchlist and securities
-/// rows plus every live-state table keyed by conid. Trades and price
-/// history keep their conid-keyed records — the P&L paper trail survives.
 pub fn remove_security(conn: &Connection, conid: i32) -> rusqlite::Result<bool> {
     let known: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM securities WHERE conid = ?1",
@@ -749,7 +739,6 @@ mod removal_tests {
                 allow_sell: false
             }
         );
-        // A flagged security with no position left is nobody's business.
         conn.execute(
             "UPDATE securities SET position_quantity = 0 WHERE conid = 1",
             [],
@@ -811,7 +800,6 @@ mod removal_tests {
                 .unwrap();
             assert_eq!(n, 0, "{table} still holds conid 1");
         }
-        // The other security is untouched, and unknown conids are refused.
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM securities WHERE conid = 2", [], |r| {
                 r.get(0)
