@@ -379,8 +379,10 @@ fn direct_history_candidates_lead_with_the_conid() {
     let request = history_request("HO", "SMART", 917799, "EUR");
     let contracts = direct_history_contracts(&request);
     assert_eq!(contracts[0].contract_id, 917799);
+    assert_eq!(contracts[0].exchange.0, "SMART");
+    assert_eq!(contracts[0].currency.0, "EUR");
+    assert_eq!(contracts[1].symbol.0, "HO");
     assert_eq!(contracts[1].exchange.0, "SMART");
-    assert_eq!(contracts[1].currency.0, "EUR");
     assert_eq!(contracts.len(), 2, "SMART must not be tried twice");
 }
 
@@ -389,8 +391,12 @@ fn a_real_venue_is_tried_before_smart() {
     let request = history_request("SAP", "IBIS", 5432, "EUR");
     let contracts = direct_history_contracts(&request);
     let exchanges: Vec<&str> = contracts.iter().map(|c| c.exchange.0.as_str()).collect();
-    assert_eq!(exchanges, vec!["", "IBIS", "SMART"]);
+    assert_eq!(exchanges, vec!["IBIS", "IBIS", "SMART"]);
     assert_eq!(contracts[0].contract_id, 5432);
+    assert!(
+        contracts[0].symbol.0.is_empty(),
+        "the conid speaks for itself"
+    );
 }
 
 #[test]

@@ -121,7 +121,13 @@ fn stock_contract_on(
 pub(crate) fn direct_history_contracts(request: &HistoryRequest) -> Vec<Contract> {
     let mut contracts = Vec::new();
     if request.conid != 0 {
-        if let Ok(c) = ContractBuilder::new().contract_id(request.conid).build() {
+        if let Ok(c) = ContractBuilder::new()
+            .contract_id(request.conid)
+            .security_type(SecurityType::Stock)
+            .exchange(request.security.exchange.as_str())
+            .currency(request.currency.as_str())
+            .build()
+        {
             contracts.push(c);
         }
     }
