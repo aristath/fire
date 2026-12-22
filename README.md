@@ -94,7 +94,7 @@ belt.
 - **[docs/MCP-SERVER.md](docs/MCP-SERVER.md)** — `fire-mcp`: tools, CLI, how agents save judgments.
 - **[docs/design/manual-intent.md](docs/design/manual-intent.md)** — the per-security buy/sell nudge: what one click changes, how it decays, and its guardrails.
 - **[docs/design/removing-securities.md](docs/design/removing-securities.md)** — removing a name from the universe: flat vs held, the full-position exit, and what survives deletion.
-- **[docs/design/history-fallback.md](docs/design/history-fallback.md)** — how daily bars are fetched robustly: a conid-first candidate ladder that never leaves the security's own currency.
+- **[docs/design/history-fallback.md](docs/design/history-fallback.md)** — how daily bars are fetched robustly: a conid-first candidate ladder that never leaves the currency of the listing the app holds.
 - **[docs/design/authentication.md](docs/design/authentication.md)** — why auth is
   hard and the design that solves it.
 

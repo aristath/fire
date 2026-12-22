@@ -14,7 +14,8 @@ unambiguously.
 
 ## The candidate ladder
 
-History requests carry the security's `conid` and its own `currency`.
+History requests carry the security's `conid` and the currency of the
+listing the app holds for it (the row's `currency` column).
 `IbkrBroker::history` tries contracts in order and returns the first
 non-empty bar set:
 
@@ -35,10 +36,13 @@ journal.
 
 ## The currency guarantee
 
-Every symbol-based candidate carries the security's own currency, and
-description candidates are filtered to that currency, so the bars are
-always in the currency the app already uses for that security. No
-fallback can silently swap a EUR Xetra line for a USD ADR line.
+The ladder is pinned to the currency of the listing the app itself
+holds for the security — the `securities.currency` column of the row.
+AMD, for example, trades in USD on NASDAQ, but if the row holds the
+Xetra listing, the pin is EUR and every candidate is an EUR listing of
+AMD; the USD line can never be picked. A row that holds a USD listing
+(AAPL as added, say) gets USD bars, because that is the listing the
+app uses. No fallback can silently swap one for the other.
 
 ## Trades are untouched
 
