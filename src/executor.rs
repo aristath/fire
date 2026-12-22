@@ -129,6 +129,28 @@ pub fn pick_trade(sells: &[StoredPlanSell], buys: &[StoredPlanBuy]) -> Option<Pl
     })
 }
 
+/// Exits jump the queue: a removal the user asked for outranks every
+/// planned trade. The full position goes out in one order, bypassing the
+/// minimum trade value — "dump it all now" is the point. An exit with
+/// sells disabled is skipped (with a warning at the call site), never
+/// forced.
+pub fn pick_trade_with_exits(
+    exits: &[crate::securities::PendingExit],
+    sells: &[StoredPlanSell],
+    buys: &[StoredPlanBuy],
+) -> Option<PlannedTrade> {
+    if let Some(e) = exits.iter().find(|e| e.allow_sell) {
+        return Some(PlannedTrade {
+            conid: e.conid,
+            side: OrderAction::Sell,
+            quantity: Some(e.quantity),
+            amount_eur: None,
+            reason: "exit".to_string(),
+        });
+    }
+    pick_trade(sells, buys)
+}
+
 pub fn resolve_quantity(
     trade: &PlannedTrade,
     currency: &str,
@@ -248,9 +270,21 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     return Ok(());
                 }
 
+                let exits = crate::securities::pending_exits(&conn)?;
+                let blocked: Vec<i32> = exits
+                    .iter()
+                    .filter(|e| !e.allow_sell)
+                    .map(|e| e.conid)
+                    .collect();
+                if !blocked.is_empty() {
+                    eprintln!(
+                        "executor: removal pending for conids {:?} but sells are disabled — re-enable sells to let the exit proceed",
+                        blocked
+                    );
+                }
                 let sells = planner::load_sells(&conn)?;
                 let buys = planner::load_plan(&conn)?;
-                let Some(trade) = pick_trade(&sells, &buys) else {
+                let Some(trade) = pick_trade_with_exits(&exits, &sells, &buys) else {
                     return Ok(());
                 };
 
@@ -277,18 +311,28 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                     return Ok(());
                 };
                 let rates = crate::fx::load_rates(&conn)?;
-                let Some(quantity) = resolve_quantity(
-                    &trade,
-                    &sec.currency,
-                    price,
-                    &rates,
-                    crate::securities::effective_step(&sec),
-                ) else {
-                    eprintln!(
-                        "executor: cannot size conid {} at price {price}, skipped",
-                        trade.conid
-                    );
-                    return Ok(());
+                // An exit sells the exact held quantity, odd lot included —
+                // flooring to the increment could leave dust that never
+                // clears and would keep the row alive forever.
+                let quantity = if trade.reason == "exit" {
+                    trade.quantity.unwrap_or_default()
+                } else {
+                    match resolve_quantity(
+                        &trade,
+                        &sec.currency,
+                        price,
+                        &rates,
+                        crate::securities::effective_step(&sec),
+                    ) {
+                        Some(q) => q,
+                        None => {
+                            eprintln!(
+                                "executor: cannot size conid {} at price {price}, skipped",
+                                trade.conid
+                            );
+                            return Ok(());
+                        }
+                    }
                 };
                 let read_security = Security {
                     symbol: sec.symbol.clone(),
@@ -434,6 +478,22 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                                 eprintln!("executor: could not settle manual sell intent: {e}");
                             }
                         }
+                        if trade.reason == "exit" {
+                            match crate::securities::remove_security(&conn, trade.conid) {
+                                Ok(true) => println!(
+                                    "executor: exit complete — conid {} removed from the universe",
+                                    trade.conid
+                                ),
+                                Ok(false) => eprintln!(
+                                    "executor: exit filled for unknown conid {}",
+                                    trade.conid
+                                ),
+                                Err(e) => eprintln!(
+                                    "executor: could not remove conid {} after exit fill: {e}",
+                                    trade.conid
+                                ),
+                            }
+                        }
                         match trade.side {
                             OrderAction::Buy => {
                                 conn.execute(
@@ -531,6 +591,32 @@ mod tests {
         assert_eq!(t.conid, 3);
         assert_eq!(t.reason, "rebalance_buy");
         assert!(pick_trade(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn exits_jump_the_queue_and_bypass_nothing_that_isnt_theirs_to_bypass() {
+        let sells = vec![sell(1, 5.0, SellReason::Scaleout10)];
+        let buys = vec![buy(3, 1000.0, Some(10.0), false)];
+        let exit = crate::securities::PendingExit {
+            conid: 7,
+            quantity: 12.5,
+            allow_sell: true,
+        };
+        let t = pick_trade_with_exits(&[exit], &sells, &buys).unwrap();
+        assert_eq!(t.conid, 7, "an exit outranks every planned trade");
+        assert_eq!(t.side, OrderAction::Sell);
+        assert_eq!(t.quantity, Some(12.5), "the full position, exact");
+        assert_eq!(t.reason, "exit");
+        // An exit with sells disabled is never forced: the plan goes on.
+        let blocked = crate::securities::PendingExit {
+            conid: 7,
+            quantity: 12.5,
+            allow_sell: false,
+        };
+        let t = pick_trade_with_exits(&[blocked], &sells, &buys).unwrap();
+        assert_eq!(t.conid, 1, "blocked exit falls through to the plan");
+        assert_eq!(t.reason, "scaleout_10");
+        assert!(pick_trade_with_exits(&[], &[], &[]).is_none());
     }
 
     #[test]

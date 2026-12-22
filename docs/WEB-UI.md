@@ -60,6 +60,22 @@ would produce a trade below the configured minimum is not planned. A manual
 buy may be funded from sellable, non-overweight holdings; securities with
 sells disabled are never touched.
 
+## Removing a security
+
+In a security's detail modal, the bottom **Remove** section has a
+**Remove from universe…** button. Clicking it reveals a confirmation that
+must be **physically typed: `DELETE`** — only then does the *Sell & delete*
+button unlock:
+
+- **Not held** — the security is deleted from the universe immediately.
+- **Held** — the full position is sold first ("dump it all now": the exact
+  quantity, bypassing the minimum trade value), and the row is deleted
+  when the fill lands. Until then the table row shows an `exit` badge.
+
+A held security with **sells disabled cannot be removed** — re-enable
+sells first. Full mechanics are in
+[`design/removing-securities.md`](design/removing-securities.md).
+
 ## The JSON API
 
 Every card is a consumer of these endpoints (all under the same Axum server):

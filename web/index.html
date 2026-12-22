@@ -229,6 +229,10 @@
     .intent { display: flex; align-items: center; gap: 4px; justify-content: flex-end; }
     .intent button { padding: 2px 7px; font-size: 0.72rem; }
     .intent .bias { min-width: 2rem; text-align: right; color: var(--subtext0); font-size: 0.75rem; }
+    .intent .bias.exiting { color: var(--red); font-weight: 700; }
+    button.danger { color: var(--red); border-color: var(--red); }
+    button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 18%, var(--surface0)); }
+    input.confirm-delete { margin: 0; padding: 5px 10px; width: 7rem; text-transform: uppercase; }
     details.executed { margin-top: 0.5rem; }
     details.executed summary { cursor: pointer; color: var(--subtext0); }
 
@@ -447,9 +451,9 @@
               </td>
               <td class="num">
                 <span class="intent">
-                  <button @click="nudgeIntent(r, 'buy')" :disabled="!r.allow_buy" title="raise the timing, target and priority for this name">Buy</button>
-                  <button @click="nudgeIntent(r, 'sell')" :disabled="!r.allow_sell" title="lower the timing and target, and trim this name">Sell</button>
-                  <span class="bias" x-text="intentLabel(r)"></span>
+                  <button @click="nudgeIntent(r, 'buy')" :disabled="!r.allow_buy || r.exiting" title="raise the timing, target and priority for this name">Buy</button>
+                  <button @click="nudgeIntent(r, 'sell')" :disabled="!r.allow_sell || r.exiting" title="lower the timing and target, and trim this name">Sell</button>
+                  <span class="bias" :class="{ exiting: r.exiting }" x-text="intentLabel(r)"></span>
                 </span>
               </td>
             </tr>
@@ -562,6 +566,38 @@
             <div class="kv"><span class="k">Venue time zone</span><span class="v" x-text="detail.time_zone_id"></span></div>
             <div class="kv"><span class="k">Size increment</span><span class="v" x-text="detail.size_increment != null ? fmt(detail.size_increment, 4) : '—'"></span></div>
             <div class="kv"><span class="k">Suggested size increment</span><span class="v" x-text="detail.suggested_size_increment != null ? fmt(detail.suggested_size_increment, 4) : '—'"></span></div>
+          </div>
+
+          <h3>Remove</h3>
+          <div class="detail-grid" x-show="!detail.exiting">
+            <div class="kv">
+              <span class="k">Leave the universe</span>
+              <span class="v detail-actions">
+                <template x-if="!removeOpen">
+                  <span class="detail-actions">
+                    <span class="dim" x-text="Number(detail.quantity) > 0
+                      ? 'the entire position is sold first, then the security is deleted'
+                      : 'the security is deleted from the universe'"></span>
+                    <button @click="removeOpen = true; removeConfirm = ''">Remove from universe…</button>
+                  </span>
+                </template>
+                <template x-if="removeOpen">
+                  <span class="detail-actions">
+                    <span class="dim">type DELETE to confirm</span>
+                    <input class="confirm-delete" type="text" placeholder="DELETE" x-model="removeConfirm"
+                           @keydown.enter="removeConfirm === 'DELETE' && removeSecurity(detail)">
+                    <button class="danger" :disabled="removeConfirm !== 'DELETE'" @click="removeSecurity(detail)">Sell &amp; delete</button>
+                    <button @click="removeOpen = false">Cancel</button>
+                  </span>
+                </template>
+              </span>
+            </div>
+          </div>
+          <div class="detail-grid" x-show="detail.exiting">
+            <div class="kv">
+              <span class="k">Exit pending</span>
+              <span class="v">the full position sells as soon as the market allows; the security is deleted when the fill lands</span>
+            </div>
           </div>
         </div>
       </div>
@@ -836,6 +872,8 @@
         // results of a newer one.
         detailOpen: false,
         detail: null,
+        removeOpen: false,
+        removeConfirm: "",
 
         addOpen: false,
         addQuery: "",
@@ -1013,6 +1051,8 @@
         openDetail(r) {
           this.detail = r;
           this.detailOpen = true;
+          this.removeOpen = false;
+          this.removeConfirm = "";
         },
         closeDetail() {
           this.detailOpen = false;
@@ -1423,10 +1463,35 @@
           }
         },
         intentLabel(row) {
+          if (row.exiting) return "exit";
           const bias = Number(row.manual_bias) || 0;
           if (bias === 0) return "";
           const text = Number.isInteger(bias) ? String(Math.abs(bias)) : Math.abs(bias).toFixed(1);
           return (bias > 0 ? "+" : "−") + text;
+        },
+        async removeSecurity(row) {
+          // The DELETE-typed confirmation in the modal is the only gate;
+          // refuse anything that arrives here without it.
+          if (this.removeConfirm !== "DELETE") return;
+          try {
+            const r = await fetch(`/api/securities/${row.conid}/remove`, { method: "POST" });
+            const body = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              alert(`could not remove ${row.symbol}: ${body.error || r.status}`);
+              return;
+            }
+            if (body.status === "exiting") {
+              row.exiting = true;
+              this.removeOpen = false;
+              this.removeConfirm = "";
+            } else {
+              this.detailOpen = false; // the row is gone; nothing left to show
+            }
+            await this.refresh();
+            await this.reloadPlan();
+          } catch (e) {
+            alert(`could not remove ${row.symbol}: ${e}`);
+          }
         },
         async toggleTradingMode() {
           const next = this.tradingMode === "live" ? "research" : "live";

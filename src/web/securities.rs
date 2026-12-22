@@ -52,6 +52,7 @@ pub struct UiRow {
     pub allow_sell: bool,
     pub manual_bias: f64,
     pub manual_bias_at: Option<i64>,
+    pub exiting: bool,
     pub venue_override: Option<String>,
     pub opportunity_as_of: Option<i64>,
     pub opportunity_reasoning: Option<String>,
@@ -296,6 +297,127 @@ struct VenueResponse {
     effective: String,
 }
 
+#[derive(Serialize, Debug)]
+pub struct RemoveResponse {
+    pub conid: i32,
+    pub status: &'static str,
+}
+
+/// Remove a security from the universe. Flat positions go immediately;
+/// a held position is sold in full by the executor first ("dump it all
+/// now"), and the row disappears with the fill. A held security with
+/// sells disabled is refused — `allow_sell` stays the hard gate.
+pub async fn remove_api(
+    State(state): State<AppState>,
+    Path(conid): Path<i32>,
+) -> Result<(StatusCode, Json<RemoveResponse>), (StatusCode, Json<serde_json::Value>)> {
+    let mut conn = match Connection::open(&state.db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("web: could not open database for removal: {e}");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database unavailable"})),
+            ));
+        }
+    };
+    if let Err(e) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+        eprintln!("web: could not set removal database timeout: {e}");
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "database unavailable"})),
+        ));
+    }
+    if let Err(e) = securities::ensure(&conn) {
+        eprintln!("web: could not ensure securities schema for removal: {e}");
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "database error"})),
+        ));
+    }
+    let held = match conn.query_row(
+        "SELECT position_quantity, allow_sell FROM securities WHERE conid = ?1",
+        params![conid],
+        |row| {
+            Ok((
+                row.get::<_, Option<f64>>(0)?.unwrap_or(0.0),
+                row.get::<_, i64>(1)? != 0,
+            ))
+        },
+    ) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": format!("unknown conid {conid}")})),
+            ));
+        }
+        Err(e) => {
+            eprintln!("web: could not look up conid {conid} for removal: {e}");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            ));
+        }
+    };
+    let (quantity, allow_sell) = held;
+    if quantity > 0.0 {
+        if !allow_sell {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "this security is still held and sells are disabled — \
+                              re-enable sells before removing it"
+                })),
+            ));
+        }
+        if !securities::mark_exiting(&conn, conid).unwrap_or(false) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": format!("unknown conid {conid}")})),
+            ));
+        }
+        // The exit outranks the window: clear the executor's last-run gate
+        // so the full-position sell goes out on the next executor tick.
+        if let Err(e) = crate::settings::set(&conn, crate::executor::LAST_RUN, "") {
+            eprintln!("web: could not clear the executor gate for the exit: {e}");
+        }
+        // Best-effort replan so the exiting name drops out of the visible
+        // plan at once; the next planner tick would drop it anyway, and the
+        // exit itself never depended on the plan.
+        if let Err(e) = planner::recalculate(&mut conn, true) {
+            eprintln!("web: security flagged for exit but replan failed: {e}");
+        }
+        return Ok((
+            StatusCode::OK,
+            Json(RemoveResponse {
+                conid,
+                status: "exiting",
+            }),
+        ));
+    }
+    match securities::remove_security(&conn, conid) {
+        Ok(true) => Ok((
+            StatusCode::OK,
+            Json(RemoveResponse {
+                conid,
+                status: "removed",
+            }),
+        )),
+        Ok(false) => Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("unknown conid {conid}")})),
+        )),
+        Err(e) => {
+            eprintln!("web: could not remove conid {conid}: {e}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            ))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct VenueRequest {
     exchange: Option<String>,
@@ -493,7 +615,7 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
         conviction_rows.iter().map(|c| (c.conid, c)).collect();
     let timings_by_conid: HashMap<i32, &timings::StoredTiming> =
         timing_rows.iter().map(|t| (t.conid, t)).collect();
-    let (switches_by_conid, manual_by_conid, venue_by_conid, sparkline_by_conid) =
+    let (switches_by_conid, manual_by_conid, venue_by_conid, exiting_by_conid, sparkline_by_conid) =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => {
                 let venues: HashMap<i32, Option<String>> =
@@ -506,12 +628,16 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                             .unwrap_or_default(),
                         Err(_) => HashMap::new(),
                     };
+                let exiting: std::collections::HashSet<i32> = securities::load_exiting(&conn)
+                    .map(|v| v.into_iter().collect())
+                    .unwrap_or_default();
                 let sparklines = crate::history::load_sparkline_series(&conn, SPARKLINE_POINTS)
                     .unwrap_or_default();
                 (
                     securities::load_switches(&conn).unwrap_or_default(),
                     securities::load_manual_biases(&conn).unwrap_or_default(),
                     venues,
+                    exiting,
                     sparklines,
                 )
             }
@@ -519,6 +645,7 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                 HashMap::new(),
                 HashMap::new(),
                 HashMap::new(),
+                std::collections::HashSet::new(),
                 HashMap::new(),
             ),
         };
@@ -606,6 +733,7 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                     .map(|m| m.value)
                     .unwrap_or(0.0),
                 manual_bias_at: manual_by_conid.get(&d.conid).map(|m| m.updated_at),
+                exiting: exiting_by_conid.contains(&d.conid),
                 venue_override: venue_by_conid.get(&d.conid).cloned().flatten(),
             }
         })

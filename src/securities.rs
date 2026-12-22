@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS securities (
     venue_override TEXT,
     manual_bias REAL NOT NULL DEFAULT 0,
     manual_bias_at INTEGER,
+    exiting INTEGER NOT NULL DEFAULT 0,
     conviction_score REAL,
     conviction_rationale TEXT,
     conviction_updated_at INTEGER,
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS securities (
     timing_as_of INTEGER
 );";
 
-const MIGRATIONS: [&str; 33] = [
+const MIGRATIONS: [&str; 34] = [
     "ALTER TABLE securities ADD COLUMN size_increment REAL",
     "ALTER TABLE securities ADD COLUMN suggested_size_increment REAL",
     "ALTER TABLE securities DROP COLUMN user_step",
@@ -89,6 +90,7 @@ const MIGRATIONS: [&str; 33] = [
     "ALTER TABLE securities ADD COLUMN timing_as_of INTEGER",
     "ALTER TABLE securities ADD COLUMN manual_bias REAL NOT NULL DEFAULT 0",
     "ALTER TABLE securities ADD COLUMN manual_bias_at INTEGER",
+    "ALTER TABLE securities ADD COLUMN exiting INTEGER NOT NULL DEFAULT 0",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -203,6 +205,90 @@ pub fn consume_manual_sell(conn: &Connection, conid: i32, now: i64) -> rusqlite:
         params![conid, now],
     )?;
     Ok(())
+}
+
+/// One security the user has asked to leave the universe with a live
+/// position still attached: the executor must sell it in full.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingExit {
+    pub conid: i32,
+    pub quantity: f64,
+    pub allow_sell: bool,
+}
+
+/// Conids flagged for removal. The planner skips these entirely.
+pub fn load_exiting(conn: &Connection) -> rusqlite::Result<Vec<i32>> {
+    let mut stmt = conn.prepare("SELECT conid FROM securities WHERE exiting = 1 ORDER BY conid")?;
+    let rows = stmt.query_map([], |row| row.get::<_, i32>(0))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Held positions flagged for removal, in conid order. `allow_sell` is
+/// carried along so the executor can warn about exits it must refuse.
+pub fn pending_exits(conn: &Connection) -> rusqlite::Result<Vec<PendingExit>> {
+    let mut stmt = conn.prepare(
+        "SELECT conid, position_quantity, allow_sell
+         FROM securities
+         WHERE exiting = 1
+           AND position_quantity IS NOT NULL
+           AND position_quantity > 0
+         ORDER BY conid",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PendingExit {
+            conid: row.get(0)?,
+            quantity: row.get(1)?,
+            allow_sell: row.get::<_, i64>(2)? != 0,
+        })
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Flag a held security for removal: the executor dumps the position,
+/// then the row goes away. Any pending manual intent is dropped with it.
+pub fn mark_exiting(conn: &Connection, conid: i32) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE securities
+         SET exiting = 1, manual_bias = 0, manual_bias_at = NULL
+         WHERE conid = ?1",
+        params![conid],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Hard-delete a security from the universe: the watchlist and securities
+/// rows plus every live-state table keyed by conid. Trades and price
+/// history keep their conid-keyed records — the P&L paper trail survives.
+pub fn remove_security(conn: &Connection, conid: i32) -> rusqlite::Result<bool> {
+    let known: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM securities WHERE conid = ?1",
+        params![conid],
+        |r| r.get(0),
+    )?;
+    if !known {
+        return Ok(false);
+    }
+    for table in [
+        "watchlist",
+        "planner_plan",
+        "planner_sells",
+        "position_state",
+        "prices",
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE conid = ?1"),
+                params![conid],
+            )?;
+        }
+    }
+    conn.execute("DELETE FROM securities WHERE conid = ?1", params![conid])?;
+    Ok(true)
 }
 
 pub fn set_venue_override(
@@ -599,6 +685,140 @@ mod manual_bias_tests {
         );
         consume_manual_sell(&conn, 1, 300).unwrap();
         assert!(load_manual_biases(&conn).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    fn conn_with_two_securities() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure(&conn).unwrap();
+        for (conid, symbol) in [(1, "ACME"), (2, "BIND")] {
+            conn.execute(
+                "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+                    category, subcategory, stock_type, exchange, currency, time_zone_id)
+                 VALUES (?1, ?2, 'XX0000000000', 'Test Oyj', 'STK', 'Tech', 'Software', '',
+                    'COMMON', 'HEX', 'EUR', 'EET')",
+                params![conid, symbol],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn marking_and_loading_exits() {
+        let conn = conn_with_two_securities();
+        assert!(mark_exiting(&conn, 1).unwrap());
+        assert!(!mark_exiting(&conn, 999).unwrap());
+        assert_eq!(load_exiting(&conn).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn pending_exits_only_see_held_sellable_positions() {
+        let conn = conn_with_two_securities();
+        conn.execute(
+            "UPDATE securities SET position_quantity = 10.0 WHERE conid = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE securities SET position_quantity = 5.0, allow_sell = 0 WHERE conid = 2",
+            [],
+        )
+        .unwrap();
+        mark_exiting(&conn, 1).unwrap();
+        mark_exiting(&conn, 2).unwrap();
+        let exits = pending_exits(&conn).unwrap();
+        assert_eq!(exits.len(), 2);
+        assert_eq!(
+            exits[0],
+            PendingExit {
+                conid: 1,
+                quantity: 10.0,
+                allow_sell: true
+            }
+        );
+        assert_eq!(
+            exits[1],
+            PendingExit {
+                conid: 2,
+                quantity: 5.0,
+                allow_sell: false
+            }
+        );
+        // A flagged security with no position left is nobody's business.
+        conn.execute(
+            "UPDATE securities SET position_quantity = 0 WHERE conid = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(pending_exits(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_security_deletes_every_live_row() {
+        let mut conn = conn_with_two_securities();
+        crate::watchlist::add(
+            &mut conn,
+            &crate::broker::SecurityDetails {
+                conid: 1,
+                symbol: "ACME".into(),
+                isin: "XX0000000000".into(),
+                cusip: None,
+                long_name: "Test Oyj".into(),
+                security_type: "STK".into(),
+                industry: "Tech".into(),
+                category: "Software".into(),
+                subcategory: "".into(),
+                stock_type: "COMMON".into(),
+                exchange: "HEX".into(),
+                currency: "EUR".into(),
+                time_zone_id: "EET".into(),
+                size_increment: None,
+                suggested_size_increment: None,
+            },
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE planner_plan (conid INTEGER);
+             CREATE TABLE planner_sells (conid INTEGER);
+             CREATE TABLE position_state (conid INTEGER);
+             CREATE TABLE prices (conid INTEGER);
+             INSERT INTO planner_plan VALUES (1);
+             INSERT INTO planner_sells VALUES (1);
+             INSERT INTO position_state VALUES (1);
+             INSERT INTO prices VALUES (1);",
+        )
+        .unwrap();
+        assert!(remove_security(&conn, 1).unwrap());
+        for table in [
+            "securities",
+            "watchlist",
+            "planner_plan",
+            "planner_sells",
+            "position_state",
+            "prices",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE conid = 1"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "{table} still holds conid 1");
+        }
+        // The other security is untouched, and unknown conids are refused.
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM securities WHERE conid = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(!remove_security(&conn, 999).unwrap());
     }
 }
 

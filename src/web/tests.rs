@@ -201,3 +201,90 @@ async fn executor_door_defaults_validates_and_echoes() {
     let Json(got) = super::plan::executor_interval_api(State(state)).await;
     assert_eq!(got.minutes, 45);
 }
+
+fn state_with_security(name: &str, held: bool, allow_sell: bool) -> AppState {
+    let state = state_at(&tmp(name));
+    let conn = Connection::open(&state.db_path).unwrap();
+    crate::securities::ensure(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO securities (conid, symbol, isin, long_name, security_type, industry,
+            category, subcategory, stock_type, exchange, currency, time_zone_id,
+            allow_sell, position_quantity)
+         VALUES (1, 'ACME', 'XX0000000000', 'Acme Corp', 'STK', 'Tech', 'Software', '',
+            'COMMON', 'HEX', 'EUR', 'EET', ?1, ?2)",
+        rusqlite::params![allow_sell as i64, if held { Some(10.0) } else { None }],
+    )
+    .unwrap();
+    drop(conn);
+    state
+}
+
+#[tokio::test]
+async fn removing_a_flat_security_deletes_it_and_unknown_conids_are_refused() {
+    let state = state_with_security("remove-flat", false, true);
+    let (code, Json(body)) =
+        super::securities::remove_api(State(state.clone()), axum::extract::Path(1))
+            .await
+            .expect("flat removal succeeds");
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body.status, "removed");
+    let conn = Connection::open(&state.db_path).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM securities WHERE conid = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+
+    let (code, _) = super::securities::remove_api(State(state), axum::extract::Path(999))
+        .await
+        .expect_err("unknown conid");
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn removing_a_held_security_flags_an_exit_and_clears_the_executor_gate() {
+    let state = state_with_security("remove-held", true, true);
+    let conn = Connection::open(&state.db_path).unwrap();
+    crate::settings::set(&conn, crate::executor::LAST_RUN, "99999999999").unwrap();
+    drop(conn);
+    let (code, Json(body)) =
+        super::securities::remove_api(State(state.clone()), axum::extract::Path(1))
+            .await
+            .expect("held sellable security starts its exit");
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body.status, "exiting");
+    let conn = Connection::open(&state.db_path).unwrap();
+    let exiting: i64 = conn
+        .query_row("SELECT exiting FROM securities WHERE conid = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(exiting, 1);
+    // The gate is cleared the way the executor reads it: a value that no
+    // longer parses as a timestamp.
+    let last_run =
+        crate::settings::get(&conn, crate::executor::LAST_RUN).and_then(|v| v.parse::<i64>().ok());
+    assert!(last_run.is_none(), "the executor gate was not cleared");
+}
+
+#[tokio::test]
+async fn removing_a_held_no_sell_security_is_refused() {
+    let state = state_with_security("remove-nosell", true, false);
+    let (code, Json(body)) =
+        super::securities::remove_api(State(state.clone()), axum::extract::Path(1))
+            .await
+            .expect_err("held no-sell security is refused");
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("sells are disabled"));
+    let conn = Connection::open(&state.db_path).unwrap();
+    let exiting: i64 = conn
+        .query_row("SELECT exiting FROM securities WHERE conid = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(exiting, 0, "nothing was flagged");
+}
