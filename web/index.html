@@ -107,7 +107,8 @@
     .form-table input[type="text"], .form-table input[type="number"], .form-table input[type="password"] { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .form-table select { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .cash-row { display: flex; gap: 0.3rem; align-items: center; }
-    .param-desc { font-size: 0.75rem; line-height: 1.45; max-width: 34rem; }
+    .param-desc { font-size: 0.75rem; line-height: 1.45; }
+    .param-desc span { display: block; max-width: 34rem; white-space: normal; overflow-wrap: break-word; }
     .param-group { color: var(--accent); font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; font-size: 0.75rem; padding-top: 0.9rem !important; }
     .cash-row select { width: 4.5rem; }
     .cash-row input { width: 6rem; }
@@ -632,22 +633,22 @@
             <tr>
               <td>Conviction gate</td>
               <td><input type="range" min="0" max="1" step="0.01" x-model.number="ideal.threshold" @input="previewIdeal()"> <span x-text="ideal.threshold"></span></td>
-              <td class="dim param-desc">Minimum AI conviction score for a name to receive any target weight at all. Below this the ideal weight is zero: the planner will not buy the name, and any holding in it becomes a trim candidate. This is the first filter everything else builds on. Default 0.65.</td>
+              <td class="dim param-desc"><span>Minimum AI conviction score for a name to receive any target weight at all. Below this the ideal weight is zero: the planner will not buy the name, and any holding in it becomes a trim candidate. This is the first filter everything else builds on. Default 0.65.</span></td>
             </tr>
             <tr>
               <td>Spread</td>
               <td><input type="range" min="0" max="50" step="0.5" x-model.number="ideal.strength" @input="previewIdeal()"> <span x-text="ideal.strength"></span></td>
-              <td class="dim param-desc">How strongly conviction differences are amplified when the investable weight is divided among the qualifying names. Higher values concentrate the portfolio in the top-conviction names (winner-takes-more); lower values spread weight more evenly. Default 10.</td>
+              <td class="dim param-desc"><span>How strongly conviction differences are amplified when the investable weight is divided among the qualifying names. Higher values concentrate the portfolio in the top-conviction names (winner-takes-more); lower values spread weight more evenly. Default 10.</span></td>
             </tr>
             <tr>
               <td>Max per name %</td>
               <td><input type="range" min="0" max="100" step="1" x-model.number="ideal.maxCap" @input="previewIdeal()"> <span x-text="ideal.maxCap"></span></td>
-              <td class="dim param-desc">Largest target weight a single name may receive from the AI ideal, as % of the planning total. The ideal is capped here before any steer adjustment is applied. Default 25%.</td>
+              <td class="dim param-desc"><span>Largest target weight a single name may receive from the AI ideal, as % of the planning total. The ideal is capped here before any steer adjustment is applied. Default 25%.</span></td>
             </tr>
             <tr>
               <td>Cash hold</td>
               <td><span class="cash-row"><select x-model="ideal.cashMode" @input="previewIdeal()"><option value="pct">%</option><option value="eur">€</option></select><input type="number" step="any" min="0" x-model.number="ideal.cashValue" @input="previewIdeal()"></span></td>
-              <td class="dim param-desc">Cash kept out of the investable weight, as % of the portfolio or a fixed € amount. This cash is also subtracted from spendable budget: only cash above this hold can fund buys. If cash minus this hold is below the minimum trade value, no buy can be planned. Default €50.</td>
+              <td class="dim param-desc"><span>Cash kept out of the investable weight, as % of the portfolio or a fixed € amount. This cash is also subtracted from spendable budget: only cash above this hold can fund buys. If cash minus this hold is below the minimum trade value, no buy can be planned. Default €50.</span></td>
             </tr>
             <tr><td></td><td><button @click="saveIdeal()">Save ideal portfolio</button></td><td></td></tr>
           </table>
@@ -657,22 +658,22 @@
             <tr>
               <td>Replan every</td>
               <td><input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"> <select x-model="plannerInterval.unit"><option value="seconds">seconds</option><option value="minutes">minutes</option><option value="hours">hours</option></select></td>
-              <td class="dim param-desc">How often the planner rebuilds the plan from the latest scores, prices and positions. The planner job wakes every second but only recalculates once this interval has elapsed since the last run. Default 24 hours.</td>
+              <td class="dim param-desc"><span>How often the planner rebuilds the plan from the latest scores, prices and positions. The planner job wakes every second but only recalculates once this interval has elapsed since the last run. Default 24 hours.</span></td>
             </tr>
             <tr>
               <td>Trade window (min)</td>
               <td><input type="number" min="1" max="1440" step="1" x-model.number="executorMinutes"></td>
-              <td class="dim param-desc">Minimum minutes between two executed trades. The executor will not place a second trade inside this window even when the plan contains several. Default 30 minutes.</td>
+              <td class="dim param-desc"><span>Minimum minutes between two executed trades. The executor will not place a second trade inside this window even when the plan contains several. Default 30 minutes.</span></td>
             </tr>
             <tr>
               <td>Min trade €</td>
               <td><input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></td>
-              <td class="dim param-desc">Every planned buy and sell must be worth at least this much, otherwise it is dropped silently. This is the most common reason a plan comes out empty: if spendable cash (cash minus cash hold) is below this value, no buy can be planned at all, and small trims or scale-out tranches are skipped too. With tiered fees (€2 + 0.2%), €250 keeps the fee near 1% of the trade. Default €250.</td>
+              <td class="dim param-desc"><span>Every planned buy and sell must be worth at least this much, otherwise it is dropped silently. This is the most common reason a plan comes out empty: if spendable cash (cash minus cash hold) is below this value, no buy can be planned at all, and small trims or scale-out tranches are skipped too. With tiered fees (€2 + 0.2%), €250 keeps the fee near 1% of the trade. Default €250.</span></td>
             </tr>
             <tr>
               <td>Steer decay (months)</td>
               <td><input type="number" min="1" max="24" step="1" x-model.number="plannerInterval.manual_decay_months"></td>
-              <td class="dim param-desc">Months over which a manual steer fades linearly back to the AI plan; each steer click resets the clock, and after this many months the override is fully gone. Monthly deposits rebalance the portfolio as the steer decays. Default 5, configurable 1–24.</td>
+              <td class="dim param-desc"><span>Months over which a manual steer fades linearly back to the AI plan; each steer click resets the clock, and after this many months the override is fully gone. Monthly deposits rebalance the portfolio as the steer decays. Default 5, configurable 1–24.</span></td>
             </tr>
             <tr><td></td><td><button @click="savePlannerInterval()">Save schedule</button></td><td></td></tr>
           </table>
@@ -694,7 +695,7 @@
                         <input type="number" :min="row.min" :max="row.max" :step="row.step" :value="paramValue(row)" @input="onParamInput(row, $event.target.value)">
                       </template>
                     </td>
-                    <td class="dim param-desc" x-text="row.desc"></td>
+                    <td class="dim param-desc"><span x-text="row.desc"></span></td>
                   </tr>
                 </template>
               </tbody>
