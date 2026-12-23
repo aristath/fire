@@ -226,9 +226,9 @@
     .badge.buy  { color: var(--green); border-color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
     .badge.sell { color: var(--red);   border-color: var(--red);   background: color-mix(in srgb, var(--red) 12%, transparent); }
     .badge.next { outline: 2px solid var(--peach); outline-offset: 1px; }
-    .intent { display: flex; align-items: center; gap: 4px; justify-content: flex-end; }
-    .intent button { padding: 2px 7px; font-size: 0.72rem; min-width: 1.5rem; text-align: center; }
-    .intent .bias { min-width: 2rem; text-align: right; color: var(--subtext0); font-size: 0.75rem; }
+    .intent { display: flex; align-items: center; gap: 2px; justify-content: flex-end; }
+    .intent button { padding: 1px 3px; font-size: 0.72rem; min-width: 1.05rem; text-align: center; }
+    .intent .bias { min-width: 1.3rem; text-align: center; color: var(--subtext0); font-size: 0.75rem; }
     .intent .bias.exiting { color: var(--red); font-weight: 700; }
     button.danger { color: var(--red); border-color: var(--red); }
     button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 18%, var(--surface0)); }
@@ -827,7 +827,7 @@
         ideal: { threshold: 0.65, strength: 10, maxCap: 25, cashMode: "pct", cashValue: 0 },
         idealWeights: [],
         idealTimer: null,
-        sort: { key: null, dir: 1 },
+        sort: { key: "weight", dir: -1 },
         syncInterval: 5,
         tradingMode: "research",
         plan: [],
