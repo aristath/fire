@@ -668,6 +668,24 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                 .unwrap_or_default(),
             Err(_) => HashMap::new(),
         };
+    let steer_rows: Vec<(f64, f64)> = reference
+        .iter()
+        .map(|d| {
+            let ai = convictions_by_conid
+                .get(&d.conid)
+                .and_then(|c| c.ideal_weight)
+                .unwrap_or(0.0);
+            let bias = decayed_bias_by_conid.get(&d.conid).copied().unwrap_or(0.0);
+            (ai, bias)
+        })
+        .collect();
+    let ai_vec: Vec<f64> = steer_rows.iter().map(|r| r.0).collect();
+    let bias_vec: Vec<f64> = steer_rows.iter().map(|r| r.1).collect();
+    let steered_by_conid: HashMap<i32, f64> = reference
+        .iter()
+        .map(|d| d.conid)
+        .zip(planner::steered_weights(&ai_vec, &bias_vec))
+        .collect();
     let rows = reference
         .into_iter()
         .map(|d| {
@@ -695,9 +713,7 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
             let decayed_bias = decayed_bias_by_conid.get(&d.conid).copied().unwrap_or(0.0);
             let ai_ideal = conv.and_then(|c| c.ideal_weight);
             let steered_weight = if ai_ideal.is_some() || decayed_bias != 0.0 {
-                Some(
-                    (ai_ideal.unwrap_or(0.0) + decayed_bias * planner::MANUAL_WEIGHT_STEP).max(0.0),
-                )
+                steered_by_conid.get(&d.conid).copied()
             } else {
                 None
             };

@@ -95,6 +95,29 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
         crate::securities::load_exiting(conn)?.into_iter().collect();
     conids.retain(|c| !exiting.contains(c));
 
+    let steer_rows: Vec<(f64, f64)> = conids
+        .iter()
+        .map(|conid| {
+            let base = convictions
+                .iter()
+                .find(|c| c.conid == *conid)
+                .and_then(|c| c.ideal_weight)
+                .unwrap_or(0.0);
+            let bias = manual_biases
+                .get(conid)
+                .map(|m| decayed_manual_bias(m.value, m.updated_at, now, manual_horizon_secs))
+                .unwrap_or(0.0);
+            (base, bias)
+        })
+        .collect();
+    let ai_vec: Vec<f64> = steer_rows.iter().map(|r| r.0).collect();
+    let bias_vec: Vec<f64> = steer_rows.iter().map(|r| r.1).collect();
+    let steered_by_conid: std::collections::HashMap<i32, f64> = conids
+        .iter()
+        .copied()
+        .zip(steered_weights(&ai_vec, &bias_vec))
+        .collect();
+
     let mut entries = Vec::new();
     let mut total = 0.0;
     for conid in conids {
@@ -142,12 +165,7 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
             .get(&conid)
             .map(|m| decayed_manual_bias(m.value, m.updated_at, now, manual_horizon_secs))
             .unwrap_or(0.0);
-        let base_weight = convictions
-            .iter()
-            .find(|c| c.conid == conid)
-            .and_then(|c| c.ideal_weight)
-            .unwrap_or(0.0);
-        let ideal_weight = (base_weight + manual_bias * MANUAL_WEIGHT_STEP).max(0.0);
+        let ideal_weight = steered_by_conid.get(&conid).copied().unwrap_or(0.0);
         let base_timing = timings.get(&conid).copied();
         let timing = match base_timing {
             Some(t) => Some((t + manual_bias * MANUAL_TIMING_STEP).clamp(0.0, 1.0)),

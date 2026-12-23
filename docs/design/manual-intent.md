@@ -30,6 +30,23 @@ Nothing in `conviction_score`, `timing_score`, `opportunity_score`, or
 `conviction_ideal_weight` changes. Those remain the AI’s numbers; the nudge
 is read only when the planner is computing a plan.
 
+## Redistribution
+
+Steered targets are a portfolio, not independent numbers. After each
+name's raw target is computed (`AI ideal + decayed bias x 1%`, floored
+at 0), the weights are renormalized so they always sum to the
+investable share (the sum of the AI ideals):
+
+- the steered names keep exactly their raw targets;
+- the freed (or required) weight is absorbed by the **unsteered**
+  names, pro-rata to their current targets — steering TSFA down raises
+  every other name's target slightly; steering up shrinks them.
+
+If every name is steered there is no reservoir and the raw targets
+stand (the sum can then differ from the investable share). The planner
+and the UI both call this one function (`steered_weights`), so the
+displayed weights are always exactly what the planner targets.
+
 ## Decay
 
 The effective bias at plan time is:

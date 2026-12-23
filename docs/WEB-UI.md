@@ -48,9 +48,12 @@ The **Steer** column of each security row shows `[-] NUMBER [+]`. One click:
 
 The number between the buttons is the raw signed bias (`0` when neutral).
 The **Weight** column shows the steered ideal — what the planner actually
-targets (`AI ideal + decayed bias × 1%`) — with the pure AI ideal in
-parentheses when they differ, and the ▲▼ diff measured against the steered
-target.
+targets. Raw targets are `AI ideal + decayed bias × 1%`, then renormalized
+so the column always sums to the investable share: steered names keep their
+raw target and the unsteered names absorb the difference pro-rata (steering
+one name down raises the others slightly). The pure AI ideal appears in
+parentheses when they differ, and the ▲▼ diff is measured against the
+steered target.
 
 The bias is stored in `securities.manual_bias` and `manual_bias_at`. It does
 not overwrite the AI’s conviction, timing, opportunity, or ideal-weight

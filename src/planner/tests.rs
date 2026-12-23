@@ -782,3 +782,50 @@ fn humanize_reason_covers_every_known_tag() {
     assert!(humanize_reason("convergence_fallback").contains("fallback"));
     assert_eq!(humanize_reason("something_new"), "something_new");
 }
+
+#[test]
+fn steered_weights_without_biases_are_the_ai_ideals() {
+    let out = steered_weights(&[0.5, 0.3, 0.2], &[0.0, 0.0, 0.0]);
+    assert_eq!(out, vec![0.5, 0.3, 0.2]);
+}
+
+#[test]
+fn steering_down_redistributes_the_freed_weight_to_the_unsteered() {
+    let out = steered_weights(&[0.5, 0.3, 0.2], &[-5.0, 0.0, 0.0]);
+    assert!(
+        (out[0] - 0.45).abs() < 1e-9,
+        "the steered name keeps its target: {out:?}"
+    );
+    assert!((out[1] - 0.33).abs() < 1e-9, "{out:?}");
+    assert!((out[2] - 0.22).abs() < 1e-9, "{out:?}");
+    assert!(
+        (out.iter().sum::<f64>() - 1.0).abs() < 1e-9,
+        "the sum is preserved: {out:?}"
+    );
+}
+
+#[test]
+fn steering_up_shrinks_the_unsteered_pro_rata() {
+    let out = steered_weights(&[0.5, 0.3, 0.2], &[5.0, 0.0, 0.0]);
+    assert!((out[0] - 0.55).abs() < 1e-9, "{out:?}");
+    assert!((out[1] - 0.27).abs() < 1e-9, "{out:?}");
+    assert!((out[2] - 0.18).abs() < 1e-9, "{out:?}");
+    assert!((out.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{out:?}");
+}
+
+#[test]
+fn steering_below_zero_floors_the_name_and_redistributes_the_rest() {
+    let out = steered_weights(&[0.03, 0.5, 0.47], &[-5.0, 0.0, 0.0]);
+    assert_eq!(out[0], 0.0, "floored at zero: {out:?}");
+    assert!((out.iter().sum::<f64>() - 1.0).abs() < 1e-9, "{out:?}");
+    assert!(
+        out[1] > 0.5 && out[2] > 0.47,
+        "the freed weight lands on the others: {out:?}"
+    );
+}
+
+#[test]
+fn with_no_unsteered_names_there_is_nothing_to_redistribute_to() {
+    let out = steered_weights(&[0.5, 0.5], &[-5.0, -5.0]);
+    assert_eq!(out, vec![0.45, 0.45], "raw targets stand: {out:?}");
+}

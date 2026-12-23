@@ -44,6 +44,30 @@ pub fn decayed_manual_bias(value: f64, updated_at: i64, now: i64, horizon_secs: 
     value * remaining.clamp(0.0, 1.0)
 }
 
+pub fn steered_weights(ai: &[f64], bias: &[f64]) -> Vec<f64> {
+    let raw: Vec<f64> = ai
+        .iter()
+        .zip(bias)
+        .map(|(w, b)| (w + b * MANUAL_WEIGHT_STEP).max(0.0))
+        .collect();
+    let investable: f64 = ai.iter().sum();
+    let delta = investable - raw.iter().sum::<f64>();
+    let reservoir_sum: f64 = raw
+        .iter()
+        .zip(bias)
+        .filter(|(_, b)| **b == 0.0)
+        .map(|(r, _)| *r)
+        .sum();
+    if delta.abs() < 1e-12 || reservoir_sum <= 0.0 {
+        return raw;
+    }
+    let scale = ((reservoir_sum + delta) / reservoir_sum).max(0.0);
+    raw.iter()
+        .zip(bias)
+        .map(|(r, b)| if *b == 0.0 { r * scale } else { *r })
+        .collect()
+}
+
 pub fn calculate_priority(action_buy: bool, value_delta_eur: f64, score: f64) -> f64 {
     let base = value_delta_eur.abs();
     let s = score.clamp(0.0, 1.0);
