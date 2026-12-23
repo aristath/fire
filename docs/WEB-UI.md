@@ -47,6 +47,10 @@ The **Steer** column of each security row shows `[-] NUMBER [+]`. One click:
   position.
 
 The number between the buttons is the raw signed bias (`0` when neutral).
+The **Weight** column shows the steered ideal — what the planner actually
+targets (`AI ideal + decayed bias × 1%`) — with the pure AI ideal in
+parentheses when they differ, and the ▲▼ diff measured against the steered
+target.
 
 The bias is stored in `securities.manual_bias` and `manual_bias_at`. It does
 not overwrite the AI’s conviction, timing, opportunity, or ideal-weight

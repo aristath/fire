@@ -120,7 +120,10 @@ cash. The default minimum is **€300**; it is adjustable in Plan settings.
 ## UI and API
 
 - **Securities table:** the Steer column — `[-] NUMBER [+]` per security,
-  where the number is the raw signed bias (`0` when neutral).
+  where the number is the raw signed bias (`0` when neutral). The Weight
+  column shows the **steered ideal** (`AI ideal + decayed bias × 1%`, the
+  same formula the planner uses), with the pure AI ideal in parentheses
+  when the two differ; the ▲▼ diff is measured against the steered target.
 - **Plan settings:** `Manual decay months` (1..24, default 5).
 - **JSON API:** `POST /api/securities/{conid}/intent` with
   `{"side": "buy" | "sell"}`.

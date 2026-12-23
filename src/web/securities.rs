@@ -52,6 +52,7 @@ pub struct UiRow {
     pub allow_sell: bool,
     pub manual_bias: f64,
     pub manual_bias_at: Option<i64>,
+    pub steered_weight: Option<f64>,
     pub exiting: bool,
     pub venue_override: Option<String>,
     pub opportunity_as_of: Option<i64>,
@@ -606,40 +607,60 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
         conviction_rows.iter().map(|c| (c.conid, c)).collect();
     let timings_by_conid: HashMap<i32, &timings::StoredTiming> =
         timing_rows.iter().map(|t| (t.conid, t)).collect();
-    let (switches_by_conid, manual_by_conid, venue_by_conid, exiting_by_conid, sparkline_by_conid) =
-        match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => {
-                let venues: HashMap<i32, Option<String>> =
-                    match conn.prepare("SELECT conid, venue_override FROM securities") {
-                        Ok(mut stmt) => stmt
-                            .query_map([], |r| {
-                                Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?))
-                            })
-                            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                            .unwrap_or_default(),
-                        Err(_) => HashMap::new(),
-                    };
-                let exiting: std::collections::HashSet<i32> = securities::load_exiting(&conn)
-                    .map(|v| v.into_iter().collect())
-                    .unwrap_or_default();
-                let sparklines = crate::history::load_sparkline_series(&conn, SPARKLINE_POINTS)
-                    .unwrap_or_default();
-                (
-                    securities::load_switches(&conn).unwrap_or_default(),
-                    securities::load_manual_biases(&conn).unwrap_or_default(),
-                    venues,
-                    exiting,
-                    sparklines,
-                )
-            }
-            Err(_) => (
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-                std::collections::HashSet::new(),
-                HashMap::new(),
-            ),
-        };
+    let (
+        switches_by_conid,
+        manual_by_conid,
+        venue_by_conid,
+        exiting_by_conid,
+        sparkline_by_conid,
+        decayed_bias_by_conid,
+    ) = match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => {
+            let venues: HashMap<i32, Option<String>> =
+                match conn.prepare("SELECT conid, venue_override FROM securities") {
+                    Ok(mut stmt) => stmt
+                        .query_map([], |r| {
+                            Ok((r.get::<_, i32>(0)?, r.get::<_, Option<String>>(1)?))
+                        })
+                        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                        .unwrap_or_default(),
+                    Err(_) => HashMap::new(),
+                };
+            let exiting: std::collections::HashSet<i32> = securities::load_exiting(&conn)
+                .map(|v| v.into_iter().collect())
+                .unwrap_or_default();
+            let sparklines =
+                crate::history::load_sparkline_series(&conn, SPARKLINE_POINTS).unwrap_or_default();
+            let manual = securities::load_manual_biases(&conn).unwrap_or_default();
+            let horizon_secs = planner::manual_decay_months(&conn) * 30 * 86_400;
+            let now = unix_now();
+            let decayed: HashMap<i32, f64> = manual
+                .iter()
+                .map(|(conid, m)| {
+                    (
+                        *conid,
+                        planner::decayed_manual_bias(m.value, m.updated_at, now, horizon_secs),
+                    )
+                })
+                .collect();
+            (
+                securities::load_switches(&conn).unwrap_or_default(),
+                manual,
+                venues,
+                exiting,
+                sparklines,
+                decayed,
+            )
+        }
+        Err(_) => (
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            std::collections::HashSet::new(),
+            HashMap::new(),
+            HashMap::new(),
+        ),
+    };
     let signals_by_conid: HashMap<i32, crate::history::StoredSignal> =
         match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => crate::history::load_all_signals(&conn)
@@ -671,6 +692,15 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
             let opp = opportunities_by_conid.get(&d.conid).copied();
             let conv = convictions_by_conid.get(&d.conid).copied();
             let tim = timings_by_conid.get(&d.conid).copied();
+            let decayed_bias = decayed_bias_by_conid.get(&d.conid).copied().unwrap_or(0.0);
+            let ai_ideal = conv.and_then(|c| c.ideal_weight);
+            let steered_weight = if ai_ideal.is_some() || decayed_bias != 0.0 {
+                Some(
+                    (ai_ideal.unwrap_or(0.0) + decayed_bias * planner::MANUAL_WEIGHT_STEP).max(0.0),
+                )
+            } else {
+                None
+            };
             let series = sparkline_by_conid
                 .get(&d.conid)
                 .and_then(|closes| series_in_display_currency(closes, &d.currency, &rates));
@@ -724,6 +754,7 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                     .map(|m| m.value)
                     .unwrap_or(0.0),
                 manual_bias_at: manual_by_conid.get(&d.conid).map(|m| m.updated_at),
+                steered_weight,
                 exiting: exiting_by_conid.contains(&d.conid),
                 venue_override: venue_by_conid.get(&d.conid).cloned().flatten(),
             }

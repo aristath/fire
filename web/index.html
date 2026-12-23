@@ -422,7 +422,7 @@
             <th class="num" title="recent daily closes in €; the dashed line is the average cost">Chart</th>
             <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
-            <th class="num sortable" @click="sortBy('weight')">Weight<span class="arrow" x-text="sort.key === 'weight' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('weight')" title="the steered ideal — what the planner targets; the pure AI ideal in parentheses when they differ">Weight<span class="arrow" x-text="sort.key === 'weight' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num" title="manual steering, decaying back to the AI plan">Steer</th>
           </tr>
         </thead>
@@ -444,7 +444,8 @@
               <td class="num" x-text="money(r.market_value)"></td>
               <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
               <td class="num">
-                <span x-text="idealWeight(r.symbol)"></span>
+                <span x-text="steeredWeightLabel(r)"></span>
+                <span class="dim" x-show="steerDiffers(r)" x-text="' (AI ' + idealWeight(r.symbol) + ')'"></span>
                 <span x-show="weightDiff(r) !== null && Math.abs(weightDiff(r)) > 0.0001"
                       :style="weightDiff(r) > 0 ? 'color:var(--green)' : 'color:var(--red)'"
                       x-text="weightDiff(r) > 0 ? ' ▲' : ' ▼'"></span>
@@ -529,7 +530,7 @@
             <div class="kv"><span class="k">Market value</span><span class="v" x-text="money(detail.market_value)"></span></div>
             <div class="kv"><span class="k">Unrealized P/L</span><span class="v" :class="pnlClass(detail.unrealized_pnl)" x-text="money(detail.unrealized_pnl, true)"></span></div>
             <div class="kv"><span class="k">Price source</span><span class="v" x-text="detail.price_source === 'stored' ? 'agent-sourced, as of ' + new Date(detail.price_as_of * 1000).toLocaleString() : (detail.price_source === 'ibkr' ? 'live broker feed' : '—')"></span></div>
-            <div class="kv"><span class="k">Ideal weight / held</span><span class="v" x-text="idealWeight(detail.symbol) + ' / ' + (detail.market_value != null && portfolioTotal() ? (100 * detail.market_value / portfolioTotal()).toFixed(2) + '%' : '—')"></span></div>
+            <div class="kv"><span class="k">Ideal weight (steered / AI) / held</span><span class="v" x-text="steeredWeightLabel(detail) + ' / ' + idealWeight(detail.symbol) + ' / ' + (detail.market_value != null && portfolioTotal() ? (100 * detail.market_value / portfolioTotal()).toFixed(2) + '%' : '—')"></span></div>
             <div class="kv"><span class="k">Weight diff</span><span class="v" :class="pnlClass(weightDiff(detail))" x-text="weightDiffLabel(detail)"></span></div>
             <div class="kv"><span class="k">Trade switches</span>
               <span class="v detail-actions">
@@ -1299,6 +1300,9 @@
             case "conviction":
               return row.conviction_score;
             case "weight": {
+              if (row.steered_weight !== null && row.steered_weight !== undefined) {
+                return row.steered_weight;
+              }
               const w = this.idealWeights.find((w) => w.symbol === row.symbol);
               return w ? w.weight : null;
             }
@@ -1355,9 +1359,22 @@
         // How far the goal sits from what is held right now: positive means
         // the goal wants more than the position carries.
         weightDiff(r) {
-          const w = this.idealWeights.find((w) => w.symbol === r.symbol);
-          if (!w) return null;
-          return w.weight - this.currentAlloc(r);
+          const target =
+            r.steered_weight !== null && r.steered_weight !== undefined
+              ? r.steered_weight
+              : (this.idealWeights.find((w) => w.symbol === r.symbol) || {}).weight;
+          if (target === undefined) return null;
+          return target - this.currentAlloc(r);
+        },
+        steeredWeightLabel(r) {
+          if (r.steered_weight === null || r.steered_weight === undefined) return "—";
+          return (r.steered_weight * 100).toFixed(2) + "%";
+        },
+        steerDiffers(r) {
+          if (r.steered_weight === null || r.steered_weight === undefined) return false;
+          const w = this.idealWeights.find((x) => x.symbol === r.symbol);
+          if (!w) return false;
+          return Math.abs(r.steered_weight - w.weight) > 0.0001;
         },
         weightDiffLabel(r) {
           const d = this.weightDiff(r);
