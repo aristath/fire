@@ -91,7 +91,11 @@ candidates are ranked by overweight first and then by conviction, so the least
 convincing holdings are sold first. A holding can only be used if:
 
 - it is sellable,
-- the planned sell meets the minimum trade value.
+- the planned sell meets the minimum trade value,
+- the sell stays within **12% of that position** (`planner_max_funding_position_pct`,
+  default 0.12) — the per-security cap applies to every funding sell, manual
+  or not. There is no limit on how many positions may fund a buy, and no
+  portfolio-level turnover cap.
 
 This is the “sell something to buy something clearly better” case. It does
 not relax the hard `allow_sell` gate: a security with sells disabled can

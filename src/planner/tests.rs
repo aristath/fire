@@ -227,6 +227,66 @@ fn funding_sells_rotate_an_overweight_holding_to_fund_a_buy() {
 }
 
 #[test]
+fn funding_sells_never_exceed_twelve_percent_of_a_position() {
+    let mut buy = entry(1, 0.0, 0.5, Some(0.5));
+    let mut s = crate::contrarian::neutral_signal();
+    s.dip_score = 0.5;
+    buy.signal = Some(s);
+    buy.conviction = Some(0.2);
+    let mut hold = entry(2, 8_000.0, 0.1, Some(0.1));
+    hold.conviction = Some(0.1);
+    let plan = input(vec![buy, hold], 0.0);
+    let out = plan_cycle(&plan);
+    let sell = out
+        .sells
+        .iter()
+        .find(|s| s.conid == 2 && s.reason == SellReason::FundingRotation)
+        .expect("a funding sell is planned");
+    assert!(
+        sell.value_eur <= 0.12 * 8_000.0 + 1e-9,
+        "sold {} of an 8000 position, above the 12% cap",
+        sell.value_eur
+    );
+    let spent: f64 = out.buys.iter().map(|b| b.amount_eur).sum();
+    assert!(
+        spent <= sell.value_eur + 1e-9,
+        "spent {spent} exceeds the capped proceeds {}",
+        sell.value_eur
+    );
+}
+
+#[test]
+fn funding_sells_are_not_limited_in_number() {
+    let mut buy = entry(1, 0.0, 0.5, Some(0.5));
+    let mut s = crate::contrarian::neutral_signal();
+    s.dip_score = 0.5;
+    buy.signal = Some(s);
+    buy.conviction = Some(0.2);
+    let mut holds = Vec::new();
+    for conid in 2..=4 {
+        let mut h = entry(conid, 8_000.0, 0.1, Some(0.1));
+        h.conviction = Some(0.1);
+        holds.push(h);
+    }
+    let mut entries = vec![buy];
+    entries.extend(holds);
+    let out = plan_cycle(&input(entries, 0.0));
+    let funding: Vec<_> = out
+        .sells
+        .iter()
+        .filter(|s| s.reason == SellReason::FundingRotation)
+        .collect();
+    assert_eq!(
+        funding.len(),
+        3,
+        "three positions must each fund the buy: {out:?}"
+    );
+    for s in funding {
+        assert!(s.value_eur <= 0.12 * 8_000.0 + 1e-9, "{s:?}");
+    }
+}
+
+#[test]
 fn negative_cash_triggers_a_deficit_sell() {
     let hold = entry(1, 8_000.0, 0.1, Some(0.1));
     let plan = input(vec![hold], -500.0);

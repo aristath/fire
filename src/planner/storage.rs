@@ -177,12 +177,10 @@ pub fn params_from(conn: &Connection) -> PlanParams {
         max_new_opp_buys: param_i64(conn, MAX_NEW_OPP_BUYS, p.max_new_opp_buys as i64).max(0)
             as usize,
         fallback_wait_days: param_i64(conn, FALLBACK_DAYS, p.fallback_wait_days),
-        max_funding_sells: param_i64(conn, MAX_FUNDING_SELLS, p.max_funding_sells as i64).max(0)
-            as usize,
-        max_funding_turnover_pct: param_f64(
+        max_funding_position_pct: param_f64(
             conn,
-            MAX_FUNDING_TURNOVER_PCT,
-            p.max_funding_turnover_pct,
+            MAX_FUNDING_POSITION_PCT,
+            p.max_funding_position_pct,
         ),
         funding_conviction_bias: param_f64(
             conn,

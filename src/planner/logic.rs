@@ -535,7 +535,8 @@ fn funding_sells(
             c.current_value_eur
         } else {
             continue;
-        };
+        }
+        .min(c.current_value_eur * p.max_funding_position_pct);
         let price = c.price_eur.unwrap_or(0.0);
         let lot = c.lot();
         let sell_qty = if sellable_value <= remaining {
@@ -686,21 +687,6 @@ fn cash_constrain(
             &sells,
         );
         if !funding.is_empty() {
-            let mut funding = funding;
-            funding.truncate(p.max_funding_sells);
-            let max_turnover_value = input.total_eur * p.max_funding_turnover_pct;
-            if max_turnover_value > 0.0 {
-                let mut running = 0.0;
-                let mut capped: Vec<PlanSell> = Vec::new();
-                for s in funding {
-                    if !capped.is_empty() && running + s.value_eur > max_turnover_value {
-                        break;
-                    }
-                    running += s.value_eur;
-                    capped.push(s);
-                }
-                funding = capped;
-            }
             let existing: std::collections::HashSet<i32> = sells.iter().map(|s| s.conid).collect();
             sells.extend(funding.into_iter().filter(|s| !existing.contains(&s.conid)));
             budget = (input.cash_eur - input.cash_hold_eur + net_sell_proceeds(&sells)).max(0.0);
