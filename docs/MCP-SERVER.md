@@ -13,7 +13,8 @@ and save their judgments. It is a second binary built from the same crate
 
 It talks to the database **directly** — fire the process does not need to be
 running. The one exception is `live-prices`, which opens a TWS API connection
-(client id **120**) and needs the IB Gateway up.
+(client id **120**) and needs the IB Gateway up; it matches broker positions
+to universe rows by conid, then falls back to delayed quotes for the rest.
 
 ## The tools
 

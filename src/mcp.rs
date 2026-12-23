@@ -673,6 +673,13 @@ pub struct LivePrice {
     pub source: &'static str,
 }
 
+fn position_for(
+    positions: &[crate::broker::Position],
+    conid: i32,
+) -> Option<&crate::broker::Position> {
+    positions.iter().find(|p| p.security.conid == Some(conid))
+}
+
 pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String> {
     let conn = open(db_path)?;
     let rows = prices::universe(&conn).map_err(|e| format!("could not read the universe: {e}"))?;
@@ -685,10 +692,7 @@ pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String>
 
     let mut out = Vec::new();
     for row in &rows {
-        if let Some(pos) = positions
-            .iter()
-            .find(|p| p.security.symbol == row.symbol && p.security.exchange == row.exchange)
-        {
+        if let Some(pos) = position_for(&positions, row.conid) {
             out.push(LivePrice {
                 conid: row.conid,
                 price: pos.market_price,
@@ -725,6 +729,48 @@ pub fn live_prices(db_path: &Path) -> Result<Vec<LivePrice>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn held(conid: Option<i32>, symbol: &str, exchange: &str) -> crate::broker::Position {
+        crate::broker::Position {
+            security: crate::broker::Security {
+                symbol: symbol.to_string(),
+                exchange: exchange.to_string(),
+                conid,
+            },
+            quantity: 3.0,
+            average_cost: 50.0,
+            market_price: 52.0,
+            market_value: 156.0,
+            unrealized_pnl: 6.0,
+            realized_pnl: 0.0,
+        }
+    }
+
+    #[test]
+    fn live_prices_match_positions_by_conid() {
+        let positions = vec![
+            held(Some(36771903), "MOH", "ATH"),
+            held(Some(29816875), "NOKIA", "HEX"),
+        ];
+        assert_eq!(
+            position_for(&positions, 36771903).map(|p| p.security.symbol.as_str()),
+            Some("MOH"),
+            "conid matches even when the venue differs from the universe row"
+        );
+        assert_eq!(
+            position_for(&positions, 29816875).map(|p| p.market_price),
+            Some(52.0)
+        );
+        assert!(
+            position_for(&positions, 999999).is_none(),
+            "unknown conids fall through to the quote path"
+        );
+        let no_conid = vec![held(None, "MOH", "ATH")];
+        assert!(
+            position_for(&no_conid, 36771903).is_none(),
+            "positions without a conid never match"
+        );
+    }
 
     fn fictional_db(name: &str) -> (Db, PathBuf) {
         let dir =
