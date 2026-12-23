@@ -51,9 +51,9 @@ The **Weight** column shows the steered ideal — what the planner actually
 targets. Raw targets are `AI ideal + decayed bias × 1%`, then renormalized
 so the column always sums to the investable share: steered names keep their
 raw target and the unsteered names absorb the difference pro-rata (steering
-one name down raises the others slightly). The pure AI ideal appears in
-parentheses when they differ, and the ▲▼ diff is measured against the
-steered target.
+one name down raises the others slightly). The ▲▼ diff is measured
+against the steered target; the pure AI ideal remains visible in the
+detail modal.
 
 The bias is stored in `securities.manual_bias` and `manual_bias_at`. It does
 not overwrite the AI’s conviction, timing, opportunity, or ideal-weight

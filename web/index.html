@@ -422,7 +422,7 @@
             <th class="num" title="recent daily closes in €; the dashed line is the average cost">Chart</th>
             <th class="num sortable" @click="sortBy('mkt_value')">Mkt value<span class="arrow" x-text="sort.key === 'mkt_value' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num sortable" @click="sortBy('pnl')">Unrealized P/L<span class="arrow" x-text="sort.key === 'pnl' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
-            <th class="num sortable" @click="sortBy('weight')" title="the steered ideal — what the planner targets; the pure AI ideal in parentheses when they differ">Weight<span class="arrow" x-text="sort.key === 'weight' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
+            <th class="num sortable" @click="sortBy('weight')" title="the steered ideal — what the planner targets">Weight<span class="arrow" x-text="sort.key === 'weight' ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''"></span></th>
             <th class="num" title="manual steering, decaying back to the AI plan">Steer</th>
           </tr>
         </thead>
@@ -445,7 +445,6 @@
               <td class="num" :class="pnlClass(r.unrealized_pnl)" x-text="money(r.unrealized_pnl, true)"></td>
               <td class="num">
                 <span x-text="steeredWeightLabel(r)"></span>
-                <span class="dim" x-show="steerDiffers(r)" x-text="' (AI ' + idealWeight(r.symbol) + ')'"></span>
                 <span x-show="weightDiff(r) !== null && Math.abs(weightDiff(r)) > 0.0001"
                       :style="weightDiff(r) > 0 ? 'color:var(--green)' : 'color:var(--red)'"
                       x-text="weightDiff(r) > 0 ? ' ▲' : ' ▼'"></span>
@@ -1369,12 +1368,6 @@
         steeredWeightLabel(r) {
           if (r.steered_weight === null || r.steered_weight === undefined) return "—";
           return (r.steered_weight * 100).toFixed(2) + "%";
-        },
-        steerDiffers(r) {
-          if (r.steered_weight === null || r.steered_weight === undefined) return false;
-          const w = this.idealWeights.find((x) => x.symbol === r.symbol);
-          if (!w) return false;
-          return Math.abs(r.steered_weight - w.weight) > 0.0001;
         },
         weightDiffLabel(r) {
           const d = this.weightDiff(r);
