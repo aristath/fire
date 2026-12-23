@@ -107,7 +107,7 @@
     .form-table input[type="text"], .form-table input[type="number"], .form-table input[type="password"] { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .form-table select { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .cash-row { display: flex; gap: 0.3rem; align-items: center; }
-    .param-desc { font-size: 0.75rem; line-height: 1.35; max-width: 30rem; }
+    .param-desc { font-size: 0.75rem; line-height: 1.45; max-width: 34rem; }
     .param-group { color: var(--accent); font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; font-size: 0.75rem; padding-top: 0.9rem !important; }
     .cash-row select { width: 4.5rem; }
     .cash-row input { width: 6rem; }
@@ -615,27 +615,39 @@
           <button @click="closePlanSettings()" aria-label="Close">✕</button>
         </div>
         <div class="detail-body">
+          <p class="dim" style="max-width:46rem;line-height:1.5;margin-bottom:1rem">
+            How the planner thinks: target weights are computed against the
+            <strong>planning total</strong> — current portfolio value plus projected deposits
+            over the deposit horizon. But buys can only spend <strong>actual cash above the cash
+            hold</strong>, and every trade must be worth at least the <strong>minimum trade
+            value</strong>. If spendable cash is below the minimum trade, the plan comes out
+            empty even when the targets say buy. Sells happen only through four paths: steer-down
+            trims, forced exits (scale-out, momentum rollover, time stop — opportunity-sleeve
+            names only), deficit sells (only when cash is negative), and funding sells (only to
+            pay for planned buys). Being overweight versus the steered ideal never triggers a
+            sale on its own.
+          </p>
           <h3>Ideal portfolio</h3>
           <table class="form-table">
             <tr>
               <td>Conviction gate</td>
               <td><input type="range" min="0" max="1" step="0.01" x-model.number="ideal.threshold" @input="previewIdeal()"> <span x-text="ideal.threshold"></span></td>
-              <td class="dim param-desc">Minimum conviction score for a name to receive any target weight; below it the ideal weight is zero.</td>
+              <td class="dim param-desc">Minimum AI conviction score for a name to receive any target weight at all. Below this the ideal weight is zero: the planner will not buy the name, and any holding in it becomes a trim candidate. This is the first filter everything else builds on. Default 0.65.</td>
             </tr>
             <tr>
               <td>Spread</td>
               <td><input type="range" min="0" max="50" step="0.5" x-model.number="ideal.strength" @input="previewIdeal()"> <span x-text="ideal.strength"></span></td>
-              <td class="dim param-desc">How strongly conviction differences are amplified when dividing the investable weight (higher = winner-takes-more).</td>
+              <td class="dim param-desc">How strongly conviction differences are amplified when the investable weight is divided among the qualifying names. Higher values concentrate the portfolio in the top-conviction names (winner-takes-more); lower values spread weight more evenly. Default 10.</td>
             </tr>
             <tr>
               <td>Max per name %</td>
               <td><input type="range" min="0" max="100" step="1" x-model.number="ideal.maxCap" @input="previewIdeal()"> <span x-text="ideal.maxCap"></span></td>
-              <td class="dim param-desc">Largest target weight a single name may receive from the AI ideal.</td>
+              <td class="dim param-desc">Largest target weight a single name may receive from the AI ideal, as % of the planning total. The ideal is capped here before any steer adjustment is applied. Default 25%.</td>
             </tr>
             <tr>
               <td>Cash hold</td>
               <td><span class="cash-row"><select x-model="ideal.cashMode" @input="previewIdeal()"><option value="pct">%</option><option value="eur">€</option></select><input type="number" step="any" min="0" x-model.number="ideal.cashValue" @input="previewIdeal()"></span></td>
-              <td class="dim param-desc">Cash kept out of the investable weight, as % of the portfolio or a fixed € amount.</td>
+              <td class="dim param-desc">Cash kept out of the investable weight, as % of the portfolio or a fixed € amount. This cash is also subtracted from spendable budget: only cash above this hold can fund buys. If cash minus this hold is below the minimum trade value, no buy can be planned. Default €50.</td>
             </tr>
             <tr><td></td><td><button @click="saveIdeal()">Save ideal portfolio</button></td><td></td></tr>
           </table>
@@ -645,22 +657,22 @@
             <tr>
               <td>Replan every</td>
               <td><input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"> <select x-model="plannerInterval.unit"><option value="seconds">seconds</option><option value="minutes">minutes</option><option value="hours">hours</option></select></td>
-              <td class="dim param-desc">How often the planner rebuilds the plan.</td>
+              <td class="dim param-desc">How often the planner rebuilds the plan from the latest scores, prices and positions. The planner job wakes every second but only recalculates once this interval has elapsed since the last run. Default 24 hours.</td>
             </tr>
             <tr>
               <td>Trade window (min)</td>
               <td><input type="number" min="1" max="1440" step="1" x-model.number="executorMinutes"></td>
-              <td class="dim param-desc">Minimum minutes between two executed trades.</td>
+              <td class="dim param-desc">Minimum minutes between two executed trades. The executor will not place a second trade inside this window even when the plan contains several. Default 30 minutes.</td>
             </tr>
             <tr>
               <td>Min trade €</td>
               <td><input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></td>
-              <td class="dim param-desc">Trades smaller than this are not planned — below it the fees dominate.</td>
+              <td class="dim param-desc">Every planned buy and sell must be worth at least this much, otherwise it is dropped silently. This is the most common reason a plan comes out empty: if spendable cash (cash minus cash hold) is below this value, no buy can be planned at all, and small trims or scale-out tranches are skipped too. With tiered fees (€2 + 0.2%), €250 keeps the fee near 1% of the trade. Default €250.</td>
             </tr>
             <tr>
               <td>Steer decay (months)</td>
               <td><input type="number" min="1" max="24" step="1" x-model.number="plannerInterval.manual_decay_months"></td>
-              <td class="dim param-desc">Months over which a manual steer fades back to the AI plan.</td>
+              <td class="dim param-desc">Months over which a manual steer fades linearly back to the AI plan; each steer click resets the clock, and after this many months the override is fully gone. Monthly deposits rebalance the portfolio as the steer decays. Default 5, configurable 1–24.</td>
             </tr>
             <tr><td></td><td><button @click="savePlannerInterval()">Save schedule</button></td><td></td></tr>
           </table>
@@ -892,93 +904,93 @@
         paramFields: [
           { title: "Buys & position limits", fields: [
             { key: "max_position_pct", label: "Max position %", kind: "num", min: 0, max: 100, step: 1,
-              desc: "Hard cap on a single holding as % of the portfolio; buys are sized down to fit under it." },
+              desc: "Hard cap on a single holding as % of the total portfolio value. Buys are sized down so the position stays under this cap, and a name already above it cannot be bought further. Note this caps the holding, not the AI ideal weight (that cap is Max per name in Ideal portfolio). Default 25%." },
             { key: "min_opp_score", label: "Opportunity threshold", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Timing score at or above which a name counts as an opportunity (momentum) buy rather than a core buy." },
+              desc: "Timing score at or above which a name is treated as an opportunity-sleeve (momentum) buy instead of a core buy. This also decides which names are eligible for forced sells: only opportunity-sleeve names can be scaled out, rolled over or time-stopped. Core names are never force-sold. Default 0.55." },
             { key: "entry_t1_dd", label: "Entry tranche 1 drawdown", kind: "num", min: -1, max: 0, step: 0.01,
-              desc: "Drawdown from the 252-day high that unlocks the first entry tranche (-0.10 = -10%)." },
+              desc: "Drawdown from the 252-day high that unlocks the first entry tranche, as a fraction (-0.10 = -10%). Entries are staged: the planner buys in pieces as the price falls further from its high, so each tranche needs its own drawdown level. Default -10%." },
             { key: "entry_t2_dd", label: "Entry tranche 2 drawdown", kind: "num", min: -1, max: 0, step: 0.01,
-              desc: "Drawdown that unlocks the second entry tranche." },
+              desc: "Drawdown from the 252-day high that unlocks the second entry tranche. Must be deeper than tranche 1 to make sense. Default -16%." },
             { key: "entry_t3_dd", label: "Entry tranche 3 drawdown", kind: "num", min: -1, max: 0, step: 0.01,
-              desc: "Drawdown that unlocks the third (final) entry tranche." },
+              desc: "Drawdown from the 252-day high that unlocks the third and final entry tranche. Default -22%." },
             { key: "addon_threshold", label: "Add-on score", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Score required to add to a name already held." },
+              desc: "Score required to add to a name already held. Below this, existing positions are not topped up even when they are underweight versus their target. Default 0.75." },
             { key: "core_min_score", label: "Core min score", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Minimum score for a core-sleeve buy." },
+              desc: "Minimum score for a core-sleeve buy. A name below both this and the opportunity threshold gets no new buys at all. Default 0.30." },
             { key: "core_min_dip", label: "Core min dip", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Minimum dip score for a core buy; a cycle turn can substitute for it." },
+              desc: "Minimum dip score for a core buy — how far the name has fallen recently. A cycle-turn signal can substitute for the dip, so a name can qualify via either route. Default 0.20." },
             { key: "lot_standard_max_pct", label: "Standard lot max %", kind: "pct", min: 0, max: 100, step: 0.5,
-              desc: "A lot costing up to this % of the portfolio counts as a standard lot." },
+              desc: "A single lot costing up to this % of the portfolio counts as a standard lot — the normal buy size. Shown as a percentage; stored as a fraction (8% = 0.08). Default 8%." },
             { key: "lot_coarse_max_pct", label: "Coarse lot max %", kind: "pct", min: 0, max: 100, step: 0.5,
-              desc: "Up to this % a lot is coarse; above it the lot is jumbo and no new buy is planned." },
+              desc: "Up to this % of the portfolio a lot is coarse; above it the lot is jumbo and no new buy is planned at all. Coarse lots are allowed only in the limited number set by Coarse lots per plan. Default 30%." },
             { key: "coarse_max_new_lots", label: "Coarse lots per plan", kind: "num", min: 0, max: 100, step: 1,
-              desc: "How many coarse lots a single plan may buy." },
+              desc: "How many coarse lots a single plan may buy. Coarse lots are big relative to the portfolio, so they are rationed per plan. Default 1." },
             { key: "coarse_stack_score", label: "Coarse stack score", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Coarse lots may stack (several in one plan) only at or above this score." },
+              desc: "Coarse lots may stack — several in one plan — only when the name scores at or above this. Below it, at most one coarse lot per plan even if Coarse lots per plan allows more. Default 0.8." },
             { key: "max_opp_buys", label: "Opportunity buys per plan", kind: "int", min: 0, max: 100, step: 1,
-              desc: "Maximum opportunity-sleeve buys in one plan." },
+              desc: "Maximum opportunity-sleeve buys in one plan. Opportunity buys are momentum trades, so they are throttled separately from core buys. Default 1." },
             { key: "max_new_opp_buys", label: "New opportunity buys", kind: "int", min: 0, max: 100, step: 1,
-              desc: "Of those, how many may open new positions." },
+              desc: "Of the opportunity buys allowed per plan, how many may open brand-new positions rather than add to existing ones. Default 1." },
           ]},
           { title: "Sells & exits", fields: [
             { key: "scaleout_max_timing", label: "Scale-out max timing", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Scale-outs only trigger while the timing score is below this." },
+              desc: "Scale-outs only trigger while the name timing score is below this. The idea is to take profits when momentum is fading, not while it is still strong — a name with timing above this keeps running even at large gains. Default 0.6." },
             { key: "scaleout_gain_1_pct", label: "Scale-out 1 gain %", kind: "num", min: 0, max: 1000, step: 1,
-              desc: "Gain over the entry price that triggers the first scale-out sale." },
+              desc: "Gain over the entry price, in %, that triggers the first scale-out sale. The entry price is the average cost or last entry price, whichever is available. Default 10%." },
             { key: "scaleout_gain_2_pct", label: "Scale-out 2 gain %", kind: "num", min: 0, max: 1000, step: 1,
-              desc: "Gain that triggers the second scale-out stage." },
+              desc: "Gain over the entry price that triggers the second scale-out stage, after the first has already happened. Default 18%." },
             { key: "scaleout_tranche_pct", label: "Scale-out tranche %", kind: "num", min: 0, max: 100, step: 1,
-              desc: "Size of each scale-out sale, as % of the position." },
+              desc: "Size of each scale-out sale as % of the position, rounded down to whole lots. The resulting sale must still meet the minimum trade value or it is skipped — with small positions this is a common reason a due scale-out never appears. Default 30%." },
             { key: "time_stop_days", label: "Time stop (days)", kind: "int", min: 0, max: 36500, step: 1,
-              desc: "Days after entry after which a position is exited..." },
+              desc: "Days after the last entry after which a position is exited entirely..." },
             { key: "time_stop_max_gain_pct", label: "Time stop max gain %", kind: "num", min: 0, max: 1000, step: 1,
-              desc: "...but only while its gain is below this %." },
+              desc: "...but only while its gain is below this %; a position up more than this is left alone. Time stops only apply to opportunity-sleeve names and only when an entry timestamp exists — names without one can never be time-stopped. Default 10%." },
             { key: "fallback_wait_days", label: "Fallback wait (days)", kind: "int", min: 0, max: 3650, step: 1,
-              desc: "Days with no executable plan before fallback buys are allowed." },
+              desc: "Days the planner must produce no executable plan before fallback buys are allowed. Fallback (convergence) buys relax some gates to put idle cash to work, so they only kick in after the plan has been stuck this long. Default 30." },
           ]},
           { title: "Cooldowns", fields: [
             { key: "cooldown_enabled", label: "Cooldowns enabled", kind: "bool",
-              desc: "Master switch for all trade cooloffs." },
+              desc: "Master switch for all trade cooloffs. When off, a name can be bought and sold again immediately with no waiting periods. Default on." },
             { key: "opp_cooloff_days", label: "Opportunity cooloff (days)", kind: "int", min: 0, max: 3650, step: 1,
-              desc: "Wait after buying an opportunity name before it may be sold." },
+              desc: "Wait after buying an opportunity name before it may be sold. Prevents buying and immediately scale-out-selling the same name. Default 7 days." },
             { key: "core_cooloff_days", label: "Core cooloff (days)", kind: "int", min: 0, max: 3650, step: 1,
-              desc: "Wait after buying a core name before it may be sold." },
+              desc: "Wait after buying a core name before it may be sold. Core positions are meant to be held longer, hence the longer default. Default 21 days." },
             { key: "same_side_cooloff_days", label: "Same-side cooloff (days)", kind: "int", min: 0, max: 3650, step: 1,
-              desc: "Wait after a sale before selling the same name again, and after a buy before buying again." },
+              desc: "Wait after a sale before selling the same name again, and after a buy before buying the same name again. Stops repeated same-direction trades in quick succession. Default 15 days." },
           ]},
           { title: "Funding (selling to fund buys)", fields: [
             { key: "max_funding_position_pct", label: "Max funding sale %", kind: "pct", min: 0, max: 100, step: 1,
-              desc: "A funding sale may trim at most this % of the position being sold." },
+              desc: "A sale that raises cash to fund planned buys may trim at most this % of the position being sold, per plan. This is a per-security cap, not a portfolio-wide one. Shown as a percentage; stored as a fraction (12% = 0.12). Default 12%." },
             { key: "funding_conviction_floor", label: "Funding conviction floor", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Only names scoring at or below max(this floor, the buy's conviction) may be sold to fund a buy." },
+              desc: "Only names scoring at or below max(this floor, the buy conviction) may be sold to fund a buy — the planner never sells a stronger name to pay for a weaker one. Default 0.5." },
             { key: "funding_conviction_bias", label: "Funding conviction weight", kind: "num", min: 0, max: 100, step: 0.5,
-              desc: "How strongly the weakest-conviction names are preferred when choosing what to sell." },
+              desc: "How strongly the weakest-conviction names are preferred when choosing what to sell for funding. Higher values mean the weakest names are sold first. Default 1.0." },
             { key: "balance_buffer_eur", label: "Funding buffer EUR", kind: "num", min: 0, max: 1000000, step: 10,
-              desc: "Extra cash raised on top of the funding deficit." },
+              desc: "Extra cash raised on top of the funding deficit, as a safety buffer so the buys do not fail for lack of a few euros. Default €10." },
           ]},
           { title: "Fees", fields: [
             { key: "fee_fixed_eur", label: "Fixed fee EUR", kind: "num", min: 0, max: 10000, step: 0.5,
-              desc: "Fixed per-trade fee used when sizing trades." },
+              desc: "Fixed per-trade fee used in trade sizing and fee math. Default €2, the IBKR tiered minimum per order." },
             { key: "fee_pct", label: "Fee %", kind: "pct", min: 0, max: 100, step: 0.05,
-              desc: "Percentage fee per trade (tiered IBKR plan); minimum trade size keeps fees small relative to trade value." },
+              desc: "Percentage fee per trade, shown as a percentage (0.2% = 0.002 stored). Together with the fixed fee and the minimum trade value this sets the real cost of trading: at a €250 minimum with €2 + 0.2%, fees are about 1% of the trade. Default 0.2%." },
           ]},
           { title: "Steer (manual intent)", fields: [
             { key: "manual_timing_step", label: "Steer timing step", kind: "num", min: 0, max: 1, step: 0.01,
-              desc: "Timing-score change per steer click." },
+              desc: "Timing-score change per steer click. Positive steers raise the timing score (pushing the name toward the opportunity sleeve), negative steers lower it. The score is clamped to 0..1. Default 0.05 per click." },
             { key: "manual_weight_step", label: "Steer weight step (pp)", kind: "pct", min: 0, max: 100, step: 0.1,
-              desc: "Target-weight change per steer click, in percentage points of the portfolio." },
+              desc: "Target-weight change per steer click, in percentage points of the planning total (1 = one percentage point). The steered weights of the unsteered names are redistributed so the total stays 100%. Shown in points; stored as a fraction (1pp = 0.01). Default 1pp." },
             { key: "manual_sell_step", label: "Steer trim %", kind: "pct", min: 0, max: 100, step: 1,
-              desc: "Position trim per steer-down click, as % of the position." },
+              desc: "Position trim per steer-down click, as % of the position. The steer bias is clamped to 1, so any steer of -1 or lower produces exactly one trim of this size per plan — repeated clicks do not stack within a plan. The trim is skipped if it is worth less than the minimum trade value. Default 10%." },
           ]},
           { title: "Priority & data safety", fields: [
             { key: "priority_score_weight_pct", label: "Priority score weight %", kind: "num", min: 0, max: 100, step: 5,
-              desc: "How much the score influences execution order (0 = size only, 100 = score only)." },
+              desc: "How much the score influences execution order versus trade size: 0 means largest trades first, 100 means highest score first. Default 25%." },
             { key: "horizon_months", label: "Deposit horizon (months)", kind: "num", min: 0, max: 600, step: 1,
-              desc: "Months of projected deposits counted into the planning total." },
+              desc: "Months of projected monthly deposits counted into the planning total — the portfolio value the target weights are computed against. This does NOT add spendable cash: buys can only use money actually in the account above the cash hold. Default 12." },
             { key: "anomaly_multiple", label: "Anomaly multiple", kind: "num", min: 0, max: 1000, step: 1,
-              desc: "Buys are blocked when the price is more than this times its recent average." },
+              desc: "Buys are blocked when the current price is more than this multiple of its recent average — a guard against buying into a bad tick or a data error. Default 10x." },
             { key: "anomaly_window_days", label: "Anomaly window (days)", kind: "int", min: 1, max: 3650, step: 1,
-              desc: "Lookback window for the average used by the anomaly check." },
+              desc: "Lookback window in days for the recent average used by the anomaly check. Default 30 days." },
           ]},
         ],
         cfg: {},
