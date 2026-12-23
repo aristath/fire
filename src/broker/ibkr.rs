@@ -278,6 +278,7 @@ impl From<&Contract> for Security {
         Security {
             symbol: c.symbol.0.clone(),
             exchange: c.exchange.0.clone(),
+            conid: (c.contract_id > 0).then_some(c.contract_id),
         }
     }
 }
@@ -538,7 +539,7 @@ pub struct IbkrBroker {
     client: Client,
     resolved: tokio::sync::Mutex<std::collections::HashMap<Security, Contract>>,
     mode: TradingMode,
-    market_hours: tokio::sync::Mutex<std::collections::HashMap<(String, String), DaySessions>>,
+    market_hours: tokio::sync::Mutex<std::collections::HashMap<SecurityKey, DaySessions>>,
 }
 
 impl IbkrBroker {
@@ -568,8 +569,14 @@ struct DaySessions {
     sessions: Vec<(time::OffsetDateTime, time::OffsetDateTime)>,
 }
 
-fn security_key(security: &Security) -> (String, String) {
-    (security.symbol.clone(), security.exchange.clone())
+type SecurityKey = (String, String, Option<i32>);
+
+fn security_key(security: &Security) -> SecurityKey {
+    (
+        security.symbol.clone(),
+        security.exchange.clone(),
+        security.conid,
+    )
 }
 
 fn legacy_zone(name: &str) -> Option<jiff::tz::TimeZone> {
@@ -668,6 +675,7 @@ impl Broker for IbkrBroker {
                     security: Security {
                         symbol: v.contract.symbol.0.clone(),
                         exchange: v.contract.exchange.0.clone(),
+                        conid: (v.contract.contract_id > 0).then_some(v.contract.contract_id),
                     },
                     quantity: v.position,
                     average_cost: v.average_cost,
@@ -1196,6 +1204,35 @@ impl IbkrBroker {
         security: &Security,
         exchange: &str,
     ) -> Result<Contract, BrokerError> {
+        if let Some(conid) = security.conid.filter(|c| *c > 0) {
+            let query = ContractBuilder::new()
+                .contract_id(conid)
+                .build()
+                .map_err(|e| BrokerError::SecurityNotFound(format!("conid {conid}: {e}")))?;
+            let details = self.client.contract_details(&query).fetch().await?;
+            let Some(d) = details.first() else {
+                return Err(BrokerError::SecurityNotFound(format!("conid {conid}")));
+            };
+            if d.contract.symbol.0 != security.symbol {
+                return Err(BrokerError::Other(format!(
+                    "conid {conid} resolved to {} but {} was expected",
+                    d.contract.symbol.0, security.symbol
+                )));
+            }
+            return ContractBuilder::new()
+                .contract_id(conid)
+                .symbol(d.contract.symbol.0.as_str())
+                .security_type(
+                    d.contract
+                        .security_type
+                        .clone()
+                        .unwrap_or(SecurityType::Stock),
+                )
+                .exchange(exchange)
+                .currency(d.contract.currency.0.as_str())
+                .build()
+                .map_err(|_| BrokerError::SecurityNotFound(security.symbol.clone()));
+        }
         let descriptions = self.matching_symbols_paced(&security.symbol).await?;
         let desc = descriptions
             .iter()

@@ -329,11 +329,13 @@ pub fn executor_job(addr: String, db_path: String) -> Job {
                 let read_security = Security {
                     symbol: sec.symbol.clone(),
                     exchange: sec.exchange.clone(),
+                    conid: Some(trade.conid),
                 };
                 let order = TradeOrder {
                     security: Security {
                         symbol: sec.symbol.clone(),
                         exchange: "SMART".into(),
+                        conid: Some(trade.conid),
                     },
                     action: trade.side,
                     quantity,

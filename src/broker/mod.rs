@@ -2,6 +2,7 @@
 pub struct Security {
     pub symbol: String,
     pub exchange: String,
+    pub conid: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

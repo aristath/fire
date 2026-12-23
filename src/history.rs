@@ -166,6 +166,7 @@ fn universe(conn: &Connection) -> rusqlite::Result<Vec<UniverseMember>> {
             security: Security {
                 symbol: row.get(1)?,
                 exchange: venue,
+                conid: Some(row.get(0)?),
             },
             currency: row.get(4)?,
         })

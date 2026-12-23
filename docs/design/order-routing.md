@@ -40,6 +40,40 @@ Status: implemented (2026-12-18).
   IBKR's best-execution routing (the 10311 text itself warns direct routing
   may cost more). Venue overrides were never meant to pin execution venue.
 
+## Contract identity: conid first, symbol only as fallback
+
+Status: implemented (2026-12-23), after the MOH incident.
+
+On 2026-12-23 a planned MOH buy was deferred every executor minute with
+"SMART market closed": the executor resolved the contract **by symbol
+alone**, and IBKR's first symbol match for "MOH" is Molina Healthcare
+(NYSE, USD) — not the universe's Motor Oil Hellas (conid 36771903, ATH,
+EUR). The market-hours check therefore used US hours and reported closed
+while Athens was open. The same symbol-based resolution feeds
+`place_order`, so during US hours the order itself could have been routed
+to the wrong company. Earlier trades were unaffected only because their
+symbols are unambiguous.
+
+The rule now:
+
+- `broker::Security` carries `conid: Option<i32>`. The executor threads
+  the planned trade's conid into both the `market_open` check and the
+  `TradeOrder`; history universe members, MCP price lookups and broker
+  holdings fill it too.
+- `resolve_contract` with a conid fetches contract details **by conid**,
+  verifies the returned symbol matches the expected one (mismatch is a
+  hard error — fail closed, never trade a wrong security), and builds the
+  contract as conid + symbol + type + currency from those details, with
+  the requested routing exchange (SMART for orders).
+- Without a conid the old symbol-based resolution remains as fallback.
+- The market-hours cache key includes the conid, so two securities that
+  share a symbol can never share cached hours.
+
+Verified live on 2026-12-23 against the gateway (read-only, via SSH
+forward): `market_open` for MOH with conid 36771903 returned **open**
+(Athens session) while the symbol-only path returned **closed** (Molina
+US hours) at 09:58 UTC.
+
 ## Rejection handling
 
 `IbkrBroker::place_order` maps stream errors through `order_stream_error`:

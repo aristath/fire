@@ -700,6 +700,7 @@ pub async fn live_prices_async(db_path: &Path) -> Result<Vec<LivePrice>, String>
         let security = crate::broker::Security {
             symbol: row.symbol.clone(),
             exchange: row.exchange.clone(),
+            conid: Some(row.conid),
         };
         if let Ok(quote) = broker.delayed_price(&security).await {
             out.push(LivePrice {

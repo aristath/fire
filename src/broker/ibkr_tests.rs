@@ -119,6 +119,7 @@ fn ib_order_carries_fire_fields() {
         security: Security {
             symbol: "ZZZ".into(),
             exchange: "SMART".into(),
+            conid: None,
         },
         action: OrderAction::Buy,
         quantity: 2.0,
@@ -348,6 +349,7 @@ fn history_request(symbol: &str, exchange: &str, conid: i32, currency: &str) -> 
         security: Security {
             symbol: symbol.to_string(),
             exchange: exchange.to_string(),
+            conid: None,
         },
         conid,
         currency: currency.to_string(),
