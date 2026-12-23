@@ -70,9 +70,10 @@ signed bias (for example `+3` or `-1`); the planner uses the decayed value.
 
 A positive bias changes three things:
 
-1. **Timing:** `timing + bias * 0.05`, clamped to `0..1`.
-2. **Target weight:** `ideal_weight + bias * 0.01`, floored at `0`. Each
-   click adds one percentage point.
+1. **Timing:** `timing + bias * manual_timing_step` (default 0.05), clamped
+   to `0..1`.
+2. **Target weight:** `ideal_weight + bias * manual_weight_step` (default
+   0.01), floored at `0`. Each click adds one percentage point by default.
 3. **Eligibility:** a positive bias marks the buy as manual. Manual buys
    bypass:
    - the opportunity-sleeve tranche gate,
@@ -92,10 +93,13 @@ the bias is positive.
 
 A negative bias mirrors the buy side:
 
-1. **Timing:** `timing + bias * 0.05`, clamped to `0..1`.
-2. **Target weight:** `ideal_weight + bias * 0.01`, floored at `0`.
-3. **Trim:** a sell click queues one trim of **10% of the current position**,
-   not a fixed share count and not a permanent weight. A manual sell fill
+1. **Timing:** `timing + bias * manual_timing_step` (default 0.05), clamped
+   to `0..1`.
+2. **Target weight:** `ideal_weight + bias * manual_weight_step` (default
+   0.01), floored at `0`.
+3. **Trim:** a sell click queues one trim of **10% of the current position**
+   (`manual_sell_step`, default 0.10), not a fixed share count and not a
+   permanent weight. A manual sell fill
    consumes one queued trim, so repeated clicks queue repeated trims.
 
 A manual sell still requires `allow_sell`. If sells are disabled for a
@@ -148,8 +152,9 @@ cash. The default minimum is **€300**; it is adjustable in Plan settings.
 ## Where the code lives
 
 - `src/securities.rs` — `manual_bias` storage and the nudge/consume helpers.
-- `src/planner/constants.rs` — the step constants and the default decay
-  horizon.
+- `src/planner/constants.rs` — the step defaults and the default decay
+  horizon; the steps themselves are `planner_*` settings, editable in Plan
+  settings.
 - `src/planner/job.rs` — applies the decayed bias to timing and target
   weight when building entries.
 - `src/planner/logic.rs` — manual buy/sell paths, funding selection, and the

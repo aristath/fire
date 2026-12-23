@@ -44,11 +44,11 @@ pub fn decayed_manual_bias(value: f64, updated_at: i64, now: i64, horizon_secs: 
     value * remaining.clamp(0.0, 1.0)
 }
 
-pub fn steered_weights(ai: &[f64], bias: &[f64]) -> Vec<f64> {
+pub fn steered_weights(ai: &[f64], bias: &[f64], weight_step: f64) -> Vec<f64> {
     let raw: Vec<f64> = ai
         .iter()
         .zip(bias)
-        .map(|(w, b)| (w + b * MANUAL_WEIGHT_STEP).max(0.0))
+        .map(|(w, b)| (w + b * weight_step).max(0.0))
         .collect();
     let investable: f64 = ai.iter().sum();
     let delta = investable - raw.iter().sum::<f64>();
@@ -68,10 +68,15 @@ pub fn steered_weights(ai: &[f64], bias: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-pub fn calculate_priority(action_buy: bool, value_delta_eur: f64, score: f64) -> f64 {
+pub fn calculate_priority(
+    action_buy: bool,
+    value_delta_eur: f64,
+    score: f64,
+    score_weight_pct: f64,
+) -> f64 {
     let base = value_delta_eur.abs();
     let s = score.clamp(0.0, 1.0);
-    let w = (PRIORITY_SCORE_WEIGHT_PCT / 100.0).clamp(0.0, 1.0);
+    let w = (score_weight_pct / 100.0).clamp(0.0, 1.0);
     let multiplier = if action_buy {
         1.0 - w + 2.0 * w * s
     } else {
@@ -273,7 +278,7 @@ fn build_buy_rec(e: &Entry, input: &PlanInput, planning_total: f64) -> Option<Bu
     if lot_class == LotClass::Jumbo && e.quantity <= 0.0 {
         return None;
     }
-    if lot_class == LotClass::Coarse && score < COARSE_STACK_SCORE {
+    if lot_class == LotClass::Coarse && score < p.coarse_stack_score {
         qty = qty.min(p.coarse_max_new_lots * lot);
         if qty < lot {
             return None;
@@ -388,7 +393,7 @@ pub fn manual_sells(input: &PlanInput) -> Vec<PlanSell> {
             Some(p) if p > 0.0 => p,
             _ => continue,
         };
-        let fraction = MANUAL_SELL_STEP * (-e.manual_bias).clamp(0.0, 1.0);
+        let fraction = p.manual_sell_step * (-e.manual_bias).clamp(0.0, 1.0);
         let lot = e.lot();
         let mut quantity = ((e.quantity * fraction) / lot).floor() * lot;
         if quantity < lot {
@@ -406,7 +411,7 @@ pub fn manual_sells(input: &PlanInput) -> Vec<PlanSell> {
             quantity,
             reason: SellReason::Manual,
             value_eur,
-            priority: calculate_priority(false, value_eur, e.timing()),
+            priority: calculate_priority(false, value_eur, e.timing(), p.priority_score_weight_pct),
         });
     }
     out
@@ -443,15 +448,21 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
         }
         let gain = price / entry_price - 1.0;
         let lot = e.lot();
-        let tranche = |q: f64| ((q * 0.30 / lot).floor() * lot).max(lot);
+        let tranche = |q: f64| ((q * p.scaleout_tranche_pct / 100.0 / lot).floor() * lot).max(lot);
         let all = |q: f64| (q / lot).floor() * lot;
         let stage = e.state.scaleout_stage;
         let score = e.timing();
         let raw_delta = e.ideal_weight * planning - e.current_value_eur;
 
-        let (quantity, reason) = if stage < 1 && gain >= 0.10 && score < p.scaleout_max_timing {
+        let (quantity, reason) = if stage < 1
+            && gain >= p.scaleout_gain_1_pct / 100.0
+            && score < p.scaleout_max_timing
+        {
             (tranche(e.quantity), SellReason::Scaleout10)
-        } else if stage < 2 && gain >= 0.18 && score < p.scaleout_max_timing {
+        } else if stage < 2
+            && gain >= p.scaleout_gain_2_pct / 100.0
+            && score < p.scaleout_max_timing
+        {
             (tranche(e.quantity), SellReason::Scaleout18)
         } else if stage >= 1
             && gain > 0.0
@@ -462,7 +473,9 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
         {
             (all(e.quantity), SellReason::MomentumRollover)
         } else if let Some(ts) = e.state.last_entry_ts {
-            if (input.now - ts) / 86_400 >= p.time_stop_days && gain < 0.10 {
+            if (input.now - ts) / 86_400 >= p.time_stop_days
+                && gain < p.time_stop_max_gain_pct / 100.0
+            {
                 (all(e.quantity), SellReason::TimeStop)
             } else {
                 continue;
@@ -482,7 +495,7 @@ pub fn forced_sells(input: &PlanInput) -> Vec<PlanSell> {
             quantity,
             reason,
             value_eur,
-            priority: calculate_priority(false, raw_delta, score),
+            priority: calculate_priority(false, raw_delta, score, p.priority_score_weight_pct),
         });
     }
     out.sort_by(|a, b| {
@@ -582,7 +595,7 @@ fn funding_sells(
             quantity: sell_qty,
             reason: SellReason::FundingRotation,
             value_eur: value,
-            priority: calculate_priority(false, value, score),
+            priority: calculate_priority(false, value, score, p.priority_score_weight_pct),
         });
         remaining -= value - fee_of(value, p);
     }
@@ -626,7 +639,7 @@ fn deficit_sells(input: &PlanInput, deficit_eur: f64) -> Vec<PlanSell> {
             quantity: sell_qty,
             reason: SellReason::CashDeficit,
             value_eur: value,
-            priority: calculate_priority(false, value, score),
+            priority: calculate_priority(false, value, score, p.priority_score_weight_pct),
         });
         remaining -= value - fee_of(value, p);
     }
@@ -697,7 +710,7 @@ fn cash_constrain(
         let buy_conviction_cap = funded
             .iter()
             .map(|b| b.rec_conviction)
-            .fold(0.5_f64, f64::max);
+            .fold(p.funding_conviction_floor, f64::max);
         let funding = funding_sells(
             input,
             planning_total,

@@ -182,6 +182,11 @@ pub fn params_from(conn: &Connection) -> PlanParams {
             MAX_FUNDING_POSITION_PCT,
             p.max_funding_position_pct,
         ),
+        funding_conviction_floor: param_f64(
+            conn,
+            FUNDING_CONVICTION_FLOOR,
+            p.funding_conviction_floor,
+        ),
         funding_conviction_bias: param_f64(
             conn,
             FUNDING_CONVICTION_BIAS,
@@ -190,6 +195,22 @@ pub fn params_from(conn: &Connection) -> PlanParams {
         balance_buffer_eur: param_f64(conn, BALANCE_BUFFER_EUR, p.balance_buffer_eur),
         time_stop_days: param_i64(conn, TIME_STOP_DAYS, p.time_stop_days),
         scaleout_max_timing: param_f64(conn, SCALEOUT_MAX_TIMING, p.scaleout_max_timing),
+        scaleout_gain_1_pct: param_f64(conn, SCALEOUT_GAIN_1_PCT, p.scaleout_gain_1_pct),
+        scaleout_gain_2_pct: param_f64(conn, SCALEOUT_GAIN_2_PCT, p.scaleout_gain_2_pct),
+        scaleout_tranche_pct: param_f64(conn, SCALEOUT_TRANCHE_PCT, p.scaleout_tranche_pct),
+        time_stop_max_gain_pct: param_f64(conn, TIME_STOP_MAX_GAIN_PCT, p.time_stop_max_gain_pct),
+        manual_timing_step: param_f64(conn, MANUAL_TIMING_STEP, p.manual_timing_step),
+        manual_weight_step: param_f64(conn, MANUAL_WEIGHT_STEP, p.manual_weight_step),
+        manual_sell_step: param_f64(conn, MANUAL_SELL_STEP, p.manual_sell_step),
+        coarse_stack_score: param_f64(conn, COARSE_STACK_SCORE, p.coarse_stack_score),
+        priority_score_weight_pct: param_f64(
+            conn,
+            PRIORITY_SCORE_WEIGHT_PCT,
+            p.priority_score_weight_pct,
+        ),
+        horizon_months: param_f64(conn, HORIZON_MONTHS, p.horizon_months),
+        anomaly_multiple: param_f64(conn, ANOMALY_MULTIPLE, p.anomaly_multiple),
+        anomaly_window_days: param_i64(conn, ANOMALY_WINDOW_DAYS, p.anomaly_window_days),
     }
 }
 

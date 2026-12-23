@@ -81,6 +81,7 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
     let switches = crate::securities::load_switches(conn).unwrap_or_default();
     let manual_biases = crate::securities::load_manual_biases(conn).unwrap_or_default();
     let manual_horizon_secs = manual_decay_months(conn) * 30 * 86_400;
+    let params = params_from(conn);
 
     let mut conids: std::collections::BTreeSet<i32> = positions.iter().map(|p| p.conid).collect();
     for c in &convictions {
@@ -115,7 +116,11 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
     let steered_by_conid: std::collections::HashMap<i32, f64> = conids
         .iter()
         .copied()
-        .zip(steered_weights(&ai_vec, &bias_vec))
+        .zip(steered_weights(
+            &ai_vec,
+            &bias_vec,
+            params.manual_weight_step,
+        ))
         .collect();
 
     let mut entries = Vec::new();
@@ -158,7 +163,11 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
         let price_eur = price_listing.and_then(|pl| crate::fx::to_eur(pl, &currency, &rates));
         let average_cost_eur = crate::fx::to_eur(average_cost, &currency, &rates).unwrap_or(0.0);
         let anomaly_blocked = match (price_listing, closes30.get(&conid)) {
-            (Some(pl), Some((avg, count))) if *count >= 30 && *avg > 0.0 => pl > 10.0 * avg,
+            (Some(pl), Some((avg, count)))
+                if *count >= params.anomaly_window_days && *avg > 0.0 =>
+            {
+                pl > params.anomaly_multiple * avg
+            }
             _ => false,
         };
         let manual_bias = manual_biases
@@ -168,9 +177,9 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
         let ideal_weight = steered_by_conid.get(&conid).copied().unwrap_or(0.0);
         let base_timing = timings.get(&conid).copied();
         let timing = match base_timing {
-            Some(t) => Some((t + manual_bias * MANUAL_TIMING_STEP).clamp(0.0, 1.0)),
+            Some(t) => Some((t + manual_bias * params.manual_timing_step).clamp(0.0, 1.0)),
             None if manual_bias != 0.0 => {
-                Some((0.5 + manual_bias * MANUAL_TIMING_STEP).clamp(0.0, 1.0))
+                Some((0.5 + manual_bias * params.manual_timing_step).clamp(0.0, 1.0))
             }
             None => None,
         };
@@ -202,7 +211,6 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
     }
     total += cash_eur;
 
-    let params = params_from(conn);
     let total_so_far = crate::ideal::portfolio_total(conn)?;
     let cash_hold = crate::ideal::params_from(conn).hold_eur(total_so_far);
     let fallback_days = params.fallback_wait_days;
@@ -215,7 +223,7 @@ pub fn recalculate(conn: &mut Connection, force: bool) -> rusqlite::Result<()> {
         projected_deposits_eur: settings::get(conn, settings::MONTHLY_DEPOSIT_EUR)
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(crate::fire::DEFAULT_MONTHLY_DEPOSIT_EUR)
-            * HORIZON_MONTHS,
+            * params.horizon_months,
         fallback_due: stuck
             .map(|t| now - t >= fallback_days * 86_400)
             .unwrap_or(false),

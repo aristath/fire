@@ -107,6 +107,8 @@
     .form-table input[type="text"], .form-table input[type="number"], .form-table input[type="password"] { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .form-table select { padding: 0.3rem 0.4rem; border: 1px solid var(--surface1); border-radius: 6px; background: var(--crust); color: var(--text); }
     .cash-row { display: flex; gap: 0.3rem; align-items: center; }
+    .param-desc { font-size: 0.75rem; line-height: 1.35; max-width: 30rem; }
+    .param-group { color: var(--accent); font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; font-size: 0.75rem; padding-top: 0.9rem !important; }
     .cash-row select { width: 4.5rem; }
     .cash-row input { width: 6rem; }
     .fire-grid label span { color: var(--subtext); }
@@ -607,41 +609,86 @@
 
   <template x-if="planSettingsOpen">
     <div class="modal-overlay" id="plan-settings" @click.self="closePlanSettings()" @keydown.escape.window="closePlanSettings()">
-      <div class="modal wide">
+      <div class="modal wide" style="width:min(1060px,100%)">
         <div class="modal-head">
           <strong>Plan settings</strong>
           <button @click="closePlanSettings()" aria-label="Close">✕</button>
         </div>
         <div class="detail-body">
-          <div class="fire-grid">
-            <label>Conviction gate <span x-text="ideal.threshold"></span>
-              <input type="range" min="0" max="1" step="0.01" x-model.number="ideal.threshold" @input="previewIdeal()"></label>
-            <label>Spread <span x-text="ideal.strength"></span>
-              <input type="range" min="0" max="50" step="0.5" x-model.number="ideal.strength" @input="previewIdeal()"></label>
-            <label>Max per name % <span x-text="ideal.maxCap"></span>
-              <input type="range" min="0" max="100" step="1" x-model.number="ideal.maxCap" @input="previewIdeal()"></label>
-            <label>Cash hold
-              <span class="cash-row">
-                <select x-model="ideal.cashMode" @input="previewIdeal()">
-                  <option value="pct">%</option>
-                  <option value="eur">€</option>
-                </select>
-                <input type="number" step="any" min="0" x-model.number="ideal.cashValue" @input="previewIdeal()">
-              </span></label>
-            <button @click="saveIdeal()">Save</button>
-          </div>
-          <div class="fire-grid">
-            <label>Replan every<input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"></label>
-            <label>Unit<select x-model="plannerInterval.unit">
-              <option value="seconds">seconds</option>
-              <option value="minutes">minutes</option>
-              <option value="hours">hours</option>
-            </select></label>
-            <label>Min trade €<input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></label>
-            <label>Manual decay months<input type="number" min="1" max="24" step="1" x-model.number="plannerInterval.manual_decay_months"></label>
-            <label>Trade window min<input type="number" min="1" max="1440" step="1" x-model.number="executorMinutes"></label>
-            <button @click="savePlannerInterval()">Save</button>
-          </div>
+          <h3>Ideal portfolio</h3>
+          <table class="form-table">
+            <tr>
+              <td>Conviction gate</td>
+              <td><input type="range" min="0" max="1" step="0.01" x-model.number="ideal.threshold" @input="previewIdeal()"> <span x-text="ideal.threshold"></span></td>
+              <td class="dim param-desc">Minimum conviction score for a name to receive any target weight; below it the ideal weight is zero.</td>
+            </tr>
+            <tr>
+              <td>Spread</td>
+              <td><input type="range" min="0" max="50" step="0.5" x-model.number="ideal.strength" @input="previewIdeal()"> <span x-text="ideal.strength"></span></td>
+              <td class="dim param-desc">How strongly conviction differences are amplified when dividing the investable weight (higher = winner-takes-more).</td>
+            </tr>
+            <tr>
+              <td>Max per name %</td>
+              <td><input type="range" min="0" max="100" step="1" x-model.number="ideal.maxCap" @input="previewIdeal()"> <span x-text="ideal.maxCap"></span></td>
+              <td class="dim param-desc">Largest target weight a single name may receive from the AI ideal.</td>
+            </tr>
+            <tr>
+              <td>Cash hold</td>
+              <td><span class="cash-row"><select x-model="ideal.cashMode" @input="previewIdeal()"><option value="pct">%</option><option value="eur">€</option></select><input type="number" step="any" min="0" x-model.number="ideal.cashValue" @input="previewIdeal()"></span></td>
+              <td class="dim param-desc">Cash kept out of the investable weight, as % of the portfolio or a fixed € amount.</td>
+            </tr>
+            <tr><td></td><td><button @click="saveIdeal()">Save ideal portfolio</button></td><td></td></tr>
+          </table>
+
+          <h3>Schedule &amp; minimums</h3>
+          <table class="form-table">
+            <tr>
+              <td>Replan every</td>
+              <td><input type="number" min="0" max="360" step="1" x-model.number="plannerInterval.value"> <select x-model="plannerInterval.unit"><option value="seconds">seconds</option><option value="minutes">minutes</option><option value="hours">hours</option></select></td>
+              <td class="dim param-desc">How often the planner rebuilds the plan.</td>
+            </tr>
+            <tr>
+              <td>Trade window (min)</td>
+              <td><input type="number" min="1" max="1440" step="1" x-model.number="executorMinutes"></td>
+              <td class="dim param-desc">Minimum minutes between two executed trades.</td>
+            </tr>
+            <tr>
+              <td>Min trade €</td>
+              <td><input type="number" min="0" step="any" x-model.number="plannerInterval.min_trade_value"></td>
+              <td class="dim param-desc">Trades smaller than this are not planned — below it the fees dominate.</td>
+            </tr>
+            <tr>
+              <td>Steer decay (months)</td>
+              <td><input type="number" min="1" max="24" step="1" x-model.number="plannerInterval.manual_decay_months"></td>
+              <td class="dim param-desc">Months over which a manual steer fades back to the AI plan.</td>
+            </tr>
+            <tr><td></td><td><button @click="savePlannerInterval()">Save schedule</button></td><td></td></tr>
+          </table>
+
+          <table class="form-table">
+            <template x-for="row in paramRows()" :key="row.key">
+              <tbody>
+                <template x-if="row.type === 'group'">
+                  <tr><td colspan="3" class="param-group" x-text="row.title"></td></tr>
+                </template>
+                <template x-if="row.type === 'field'">
+                  <tr>
+                    <td x-text="row.label"></td>
+                    <td>
+                      <template x-if="row.kind === 'bool'">
+                        <input type="checkbox" x-model="planParams[row.key]">
+                      </template>
+                      <template x-if="row.kind !== 'bool'">
+                        <input type="number" :min="row.min" :max="row.max" :step="row.step" :value="paramValue(row)" @input="onParamInput(row, $event.target.value)">
+                      </template>
+                    </td>
+                    <td class="dim param-desc" x-text="row.desc"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </template>
+            <tbody><tr><td></td><td><button @click="savePlanParams()">Save parameters</button></td><td></td></tr></tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -841,6 +888,99 @@
         planTotal: 0,
         plannerInterval: { value: 24, unit: "hours", min_trade_value: 300, manual_decay_months: 5 },
         executorMinutes: 30,
+        planParams: null,
+        paramFields: [
+          { title: "Buys & position limits", fields: [
+            { key: "max_position_pct", label: "Max position %", kind: "num", min: 0, max: 100, step: 1,
+              desc: "Hard cap on a single holding as % of the portfolio; buys are sized down to fit under it." },
+            { key: "min_opp_score", label: "Opportunity threshold", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Timing score at or above which a name counts as an opportunity (momentum) buy rather than a core buy." },
+            { key: "entry_t1_dd", label: "Entry tranche 1 drawdown", kind: "num", min: -1, max: 0, step: 0.01,
+              desc: "Drawdown from the 252-day high that unlocks the first entry tranche (-0.10 = -10%)." },
+            { key: "entry_t2_dd", label: "Entry tranche 2 drawdown", kind: "num", min: -1, max: 0, step: 0.01,
+              desc: "Drawdown that unlocks the second entry tranche." },
+            { key: "entry_t3_dd", label: "Entry tranche 3 drawdown", kind: "num", min: -1, max: 0, step: 0.01,
+              desc: "Drawdown that unlocks the third (final) entry tranche." },
+            { key: "addon_threshold", label: "Add-on score", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Score required to add to a name already held." },
+            { key: "core_min_score", label: "Core min score", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Minimum score for a core-sleeve buy." },
+            { key: "core_min_dip", label: "Core min dip", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Minimum dip score for a core buy; a cycle turn can substitute for it." },
+            { key: "lot_standard_max_pct", label: "Standard lot max %", kind: "pct", min: 0, max: 100, step: 0.5,
+              desc: "A lot costing up to this % of the portfolio counts as a standard lot." },
+            { key: "lot_coarse_max_pct", label: "Coarse lot max %", kind: "pct", min: 0, max: 100, step: 0.5,
+              desc: "Up to this % a lot is coarse; above it the lot is jumbo and no new buy is planned." },
+            { key: "coarse_max_new_lots", label: "Coarse lots per plan", kind: "num", min: 0, max: 100, step: 1,
+              desc: "How many coarse lots a single plan may buy." },
+            { key: "coarse_stack_score", label: "Coarse stack score", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Coarse lots may stack (several in one plan) only at or above this score." },
+            { key: "max_opp_buys", label: "Opportunity buys per plan", kind: "int", min: 0, max: 100, step: 1,
+              desc: "Maximum opportunity-sleeve buys in one plan." },
+            { key: "max_new_opp_buys", label: "New opportunity buys", kind: "int", min: 0, max: 100, step: 1,
+              desc: "Of those, how many may open new positions." },
+          ]},
+          { title: "Sells & exits", fields: [
+            { key: "scaleout_max_timing", label: "Scale-out max timing", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Scale-outs only trigger while the timing score is below this." },
+            { key: "scaleout_gain_1_pct", label: "Scale-out 1 gain %", kind: "num", min: 0, max: 1000, step: 1,
+              desc: "Gain over the entry price that triggers the first scale-out sale." },
+            { key: "scaleout_gain_2_pct", label: "Scale-out 2 gain %", kind: "num", min: 0, max: 1000, step: 1,
+              desc: "Gain that triggers the second scale-out stage." },
+            { key: "scaleout_tranche_pct", label: "Scale-out tranche %", kind: "num", min: 0, max: 100, step: 1,
+              desc: "Size of each scale-out sale, as % of the position." },
+            { key: "time_stop_days", label: "Time stop (days)", kind: "int", min: 0, max: 36500, step: 1,
+              desc: "Days after entry after which a position is exited..." },
+            { key: "time_stop_max_gain_pct", label: "Time stop max gain %", kind: "num", min: 0, max: 1000, step: 1,
+              desc: "...but only while its gain is below this %." },
+            { key: "fallback_wait_days", label: "Fallback wait (days)", kind: "int", min: 0, max: 3650, step: 1,
+              desc: "Days with no executable plan before fallback buys are allowed." },
+          ]},
+          { title: "Cooldowns", fields: [
+            { key: "cooldown_enabled", label: "Cooldowns enabled", kind: "bool",
+              desc: "Master switch for all trade cooloffs." },
+            { key: "opp_cooloff_days", label: "Opportunity cooloff (days)", kind: "int", min: 0, max: 3650, step: 1,
+              desc: "Wait after buying an opportunity name before it may be sold." },
+            { key: "core_cooloff_days", label: "Core cooloff (days)", kind: "int", min: 0, max: 3650, step: 1,
+              desc: "Wait after buying a core name before it may be sold." },
+            { key: "same_side_cooloff_days", label: "Same-side cooloff (days)", kind: "int", min: 0, max: 3650, step: 1,
+              desc: "Wait after a sale before selling the same name again, and after a buy before buying again." },
+          ]},
+          { title: "Funding (selling to fund buys)", fields: [
+            { key: "max_funding_position_pct", label: "Max funding sale %", kind: "pct", min: 0, max: 100, step: 1,
+              desc: "A funding sale may trim at most this % of the position being sold." },
+            { key: "funding_conviction_floor", label: "Funding conviction floor", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Only names scoring at or below max(this floor, the buy's conviction) may be sold to fund a buy." },
+            { key: "funding_conviction_bias", label: "Funding conviction weight", kind: "num", min: 0, max: 100, step: 0.5,
+              desc: "How strongly the weakest-conviction names are preferred when choosing what to sell." },
+            { key: "balance_buffer_eur", label: "Funding buffer EUR", kind: "num", min: 0, max: 1000000, step: 10,
+              desc: "Extra cash raised on top of the funding deficit." },
+          ]},
+          { title: "Fees", fields: [
+            { key: "fee_fixed_eur", label: "Fixed fee EUR", kind: "num", min: 0, max: 10000, step: 0.5,
+              desc: "Fixed per-trade fee used when sizing trades." },
+            { key: "fee_pct", label: "Fee %", kind: "pct", min: 0, max: 100, step: 0.05,
+              desc: "Percentage fee per trade (tiered IBKR plan); minimum trade size keeps fees small relative to trade value." },
+          ]},
+          { title: "Steer (manual intent)", fields: [
+            { key: "manual_timing_step", label: "Steer timing step", kind: "num", min: 0, max: 1, step: 0.01,
+              desc: "Timing-score change per steer click." },
+            { key: "manual_weight_step", label: "Steer weight step (pp)", kind: "pct", min: 0, max: 100, step: 0.1,
+              desc: "Target-weight change per steer click, in percentage points of the portfolio." },
+            { key: "manual_sell_step", label: "Steer trim %", kind: "pct", min: 0, max: 100, step: 1,
+              desc: "Position trim per steer-down click, as % of the position." },
+          ]},
+          { title: "Priority & data safety", fields: [
+            { key: "priority_score_weight_pct", label: "Priority score weight %", kind: "num", min: 0, max: 100, step: 5,
+              desc: "How much the score influences execution order (0 = size only, 100 = score only)." },
+            { key: "horizon_months", label: "Deposit horizon (months)", kind: "num", min: 0, max: 600, step: 1,
+              desc: "Months of projected deposits counted into the planning total." },
+            { key: "anomaly_multiple", label: "Anomaly multiple", kind: "num", min: 0, max: 1000, step: 1,
+              desc: "Buys are blocked when the price is more than this times its recent average." },
+            { key: "anomaly_window_days", label: "Anomaly window (days)", kind: "int", min: 1, max: 3650, step: 1,
+              desc: "Lookback window for the average used by the anomaly check." },
+          ]},
+        ],
         cfg: {},
         cfgVersion: 0,
         cfgMsg: "",
@@ -1060,9 +1200,56 @@
         planSettingsOpen: false,
         openPlanSettings() {
           this.planSettingsOpen = true;
+          this.loadPlanParams();
         },
         closePlanSettings() {
           this.planSettingsOpen = false;
+        },
+        paramRows() {
+          if (!this.planParams) return [];
+          const rows = [];
+          for (const g of this.paramFields) {
+            rows.push({ type: "group", key: "group-" + g.title, title: g.title });
+            for (const f of g.fields) rows.push(Object.assign({ type: "field" }, f));
+          }
+          return rows;
+        },
+        paramValue(row) {
+          if (!this.planParams) return "";
+          const v = this.planParams[row.key];
+          if (row.kind === "pct") return Math.round(v * 10000) / 100;
+          return v;
+        },
+        onParamInput(row, raw) {
+          if (!this.planParams) return;
+          const v = parseFloat(raw);
+          if (Number.isNaN(v)) return;
+          if (row.kind === "pct") this.planParams[row.key] = v / 100;
+          else if (row.kind === "int") this.planParams[row.key] = Math.round(v);
+          else this.planParams[row.key] = v;
+        },
+        async loadPlanParams() {
+          try {
+            const res = await fetch("/api/planner/params");
+            if (res.ok) this.planParams = await res.json();
+          } catch (e) {}
+        },
+        async savePlanParams() {
+          if (!this.planParams) return;
+          try {
+            const res = await fetch("/api/planner/params", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(this.planParams),
+            });
+            if (res.ok) {
+              this.planParams = await res.json();
+            } else {
+              alert("could not save planner parameters: " + res.status);
+            }
+          } catch (e) {
+            alert("could not save planner parameters: " + e);
+          }
         },
         settingsOpen: false,
         openSettings() {

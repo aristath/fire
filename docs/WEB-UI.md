@@ -26,7 +26,7 @@ machine only the owner controls).
 | Card | What it shows |
 | --- | --- |
 | **FIRE plan** | the feasibility projection: current value, monthly deposit, expenses, inflation, return — and the years-to-FIRE it implies (25× expenses multiple) |
-| **Plan** | the planner's current output: buys with reasons and badges in execution order, planned sells with EUR value and share of the holding, the executed-trades ledger, cash and budget, the **next trade** and a countdown to the next executor window; its settings modal holds the planner interval, minimum trade value, manual-bias decay, the executor window, and the ideal-portfolio parameters |
+| **Plan** | the planner's current output: buys with reasons and badges in execution order, planned sells with EUR value and share of the holding, the executed-trades ledger, cash and budget, the **next trade** and a countdown to the next executor window; its settings modal holds the ideal-portfolio parameters, the planner interval, minimum trade value, steer decay, the executor window, and every planner tuning parameter (position limits, entry tranches, scale-outs, cooloffs, funding rules, fees, steer steps, priority and data-safety thresholds), each with an inline explanation |
 | **Securities** | the universe table: identity, position state, price (marked with its source — the broker feed or fire's stored price), sparkline, weight, judgment scores, per-security buy/sell switches, venue override, and the manual buy/sell intent nudge; clicking a symbol opens the detail modal (position, judgments, reference data); the search box adds securities from IBKR's contract search to the watchlist |
 | **Stats** | extended account metrics — NAV, cash, unrealized P&L, invested value, yearly and today's P&L — and the pipeline currently running |
 | **Settings** *(modal)* | every configurable value, in plain text by explicit choice: App (paths, binaries, addresses), IBKR gateway & API (credentials, servers, read-only, master client id, controller debug), Data feeds (dormant EODHD/Flex keys), Broker sync (interval) |
@@ -60,7 +60,7 @@ not overwrite the AI’s conviction, timing, opportunity, or ideal-weight
 fields. The planner reads the decayed bias when it builds a plan.
 
 The decay horizon is **5 months** by default and configurable from **1 to 24
-months** in Plan settings (`Manual decay months`). Every click resets the
+months** in Plan settings (`Steer decay (months)`). Every click resets the
 decay clock. Full mechanics, guardrails, and the fee rationale are in
 [`design/manual-intent.md`](design/manual-intent.md).
 
@@ -85,6 +85,26 @@ A held security with **sells disabled cannot be removed** — re-enable
 sells first. Full mechanics are in
 [`design/removing-securities.md`](design/removing-securities.md).
 
+## Planner parameters
+
+The Plan settings modal (the cog on the Plan card) exposes every planner
+threshold as a table row: label, input, and a plain-language explanation of
+what the setting does. Groups: **Ideal portfolio** (conviction gate, spread,
+max per name, cash hold), **Schedule & minimums** (replan interval, executor
+window, minimum trade, steer decay), **Buys & position limits** (max position,
+opportunity threshold, entry-tranche drawdowns, add-on/core gates, lot sizes,
+coarse-lot stacking, opportunity buy counts), **Sells & exits** (scale-out
+gains and tranche size, time stop, fallback wait), **Cooldowns**, **Funding**
+(per-position sale cap, conviction floor and bias, cash buffer), **Fees**,
+**Steer** (timing/weight/trim steps per click), and **Priority & data safety**
+(score weight in execution order, deposit horizon, price-anomaly guard).
+
+All of them persist as `planner_*` settings keys and are read by the planner on
+every run, so changes apply to the next plan without a restart. Fraction-valued
+settings (lot sizes, funding cap, fee %, steer steps) are shown in the UI as
+percentages. Mathematical neutrals (the 0.5 default for missing scores, float
+epsilons) are not exposed — they are not tunable limits.
+
 ## The JSON API
 
 Every card is a consumer of these endpoints (all under the same Axum server):
@@ -102,7 +122,8 @@ Every card is a consumer of these endpoints (all under the same Axum server):
 | `/api/performance` | GET | money-weighted annual return (computed from the daily NAV history) and the extended account metrics in EUR |
 | `/api/sync` | GET / PUT | broker sync interval (minutes) |
 | `/api/plan` | GET | the plan: buys, sells, trades, cash, budget, next trade, `next_window_at` |
-| `/api/planner` | GET / PUT | planner interval (value + unit) |
+| `/api/planner` | GET / PUT | planner interval (value + unit), minimum trade value, steer decay months |
+| `/api/planner/params` | GET / PUT | every planner tuning parameter as one JSON object (`PlanParams`); PUT validates ranges and persists each field to its settings key |
 | `/api/executor` | GET / PUT | executor window in minutes (validated 1..=1440) |
 | `/api/ideal` | GET / PUT | ideal-portfolio parameters (threshold, strength, max cap, cash mode/value) |
 | `/api/config` | GET / PUT | the eighteen config keys (`config::ALL_KEYS`) |

@@ -9,7 +9,8 @@ pub const UNITS: [(&str, i64); 3] = [("seconds", 1), ("minutes", 60), ("hours", 
 
 pub const DEFAULT_INTERVAL_UNIT_MULT: i64 = 3600;
 
-pub const HORIZON_MONTHS: f64 = 12.0;
+pub const HORIZON_MONTHS: &str = "planner_horizon_months";
+pub const DEFAULT_HORIZON_MONTHS: f64 = 12.0;
 pub const FALLBACK_DAYS: &str = "planner_fallback_days";
 pub const STUCK_SINCE: &str = "planner_stuck_since";
 
@@ -64,9 +65,28 @@ pub const DEFAULT_SCALEOUT_MAX_TIMING: f64 = 0.60;
 
 pub const MANUAL_DECAY_MONTHS: &str = "planner_manual_decay_months";
 pub const DEFAULT_MANUAL_DECAY_MONTHS: i64 = 5;
-pub const MANUAL_TIMING_STEP: f64 = 0.05;
-pub const MANUAL_WEIGHT_STEP: f64 = 0.01;
-pub const MANUAL_SELL_STEP: f64 = 0.10;
-pub const COARSE_STACK_SCORE: f64 = 0.8;
+pub const MANUAL_TIMING_STEP: &str = "planner_manual_timing_step";
+pub const DEFAULT_MANUAL_TIMING_STEP: f64 = 0.05;
+pub const MANUAL_WEIGHT_STEP: &str = "planner_manual_weight_step";
+pub const DEFAULT_MANUAL_WEIGHT_STEP: f64 = 0.01;
+pub const MANUAL_SELL_STEP: &str = "planner_manual_sell_step";
+pub const DEFAULT_MANUAL_SELL_STEP: f64 = 0.10;
+pub const COARSE_STACK_SCORE: &str = "planner_coarse_stack_score";
+pub const DEFAULT_COARSE_STACK_SCORE: f64 = 0.8;
+pub const SCALEOUT_GAIN_1_PCT: &str = "planner_scaleout_gain_1_pct";
+pub const DEFAULT_SCALEOUT_GAIN_1_PCT: f64 = 10.0;
+pub const SCALEOUT_GAIN_2_PCT: &str = "planner_scaleout_gain_2_pct";
+pub const DEFAULT_SCALEOUT_GAIN_2_PCT: f64 = 18.0;
+pub const SCALEOUT_TRANCHE_PCT: &str = "planner_scaleout_tranche_pct";
+pub const DEFAULT_SCALEOUT_TRANCHE_PCT: f64 = 30.0;
+pub const TIME_STOP_MAX_GAIN_PCT: &str = "planner_time_stop_max_gain_pct";
+pub const DEFAULT_TIME_STOP_MAX_GAIN_PCT: f64 = 10.0;
+pub const FUNDING_CONVICTION_FLOOR: &str = "planner_funding_conviction_floor";
+pub const DEFAULT_FUNDING_CONVICTION_FLOOR: f64 = 0.5;
+pub const ANOMALY_MULTIPLE: &str = "planner_anomaly_multiple";
+pub const DEFAULT_ANOMALY_MULTIPLE: f64 = 10.0;
+pub const ANOMALY_WINDOW_DAYS: &str = "planner_anomaly_window_days";
+pub const DEFAULT_ANOMALY_WINDOW_DAYS: i64 = 30;
 
-pub const PRIORITY_SCORE_WEIGHT_PCT: f64 = 25.0;
+pub const PRIORITY_SCORE_WEIGHT_PCT: &str = "planner_priority_score_weight_pct";
+pub const DEFAULT_PRIORITY_SCORE_WEIGHT_PCT: f64 = 25.0;

@@ -122,7 +122,7 @@ pub async fn plan_api(State(state): State<AppState>) -> Json<PlanResponse> {
             let projected_deposits_eur = settings::get(&conn, settings::MONTHLY_DEPOSIT_EUR)
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(crate::fire::DEFAULT_MONTHLY_DEPOSIT_EUR)
-                * planner::HORIZON_MONTHS;
+                * planner::params_from(&conn).horizon_months;
             let plan_total_eur = buys.iter().map(|b| b.amount_eur).sum();
             let next_trade = crate::executor::pick_trade(&raw_sells, &buys).map(|t| {
                 let symbol = securities::load_all(&conn)
@@ -285,4 +285,253 @@ pub async fn set_executor_interval_api(
         }
     }
     Json(executor_interval_api(State(state)).await.0)
+}
+
+fn put_f64(conn: &Connection, key: &str, v: f64, min: f64, max: f64) {
+    if v.is_finite() && v >= min && v <= max {
+        let _ = settings::set(conn, key, &v.to_string());
+    }
+}
+
+fn put_i64(conn: &Connection, key: &str, v: i64, min: i64, max: i64) {
+    if v >= min && v <= max {
+        let _ = settings::set(conn, key, &v.to_string());
+    }
+}
+
+pub async fn planner_params_api(State(state): State<AppState>) -> Json<planner::PlanParams> {
+    match Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => Json(planner::params_from(&conn)),
+        Err(e) => {
+            eprintln!("web: could not open database for planner params: {e}");
+            Json(planner::PlanParams::default())
+        }
+    }
+}
+
+pub async fn set_planner_params_api(
+    State(state): State<AppState>,
+    Json(req): Json<planner::PlanParams>,
+) -> Json<planner::PlanParams> {
+    if let Ok(conn) = Connection::open(&state.db_path) {
+        put_f64(
+            &conn,
+            planner::MAX_POSITION_PCT,
+            req.max_position_pct,
+            0.0,
+            100.0,
+        );
+        put_f64(
+            &conn,
+            planner::FEE_FIXED_EUR,
+            req.fee_fixed_eur,
+            0.0,
+            10_000.0,
+        );
+        put_f64(&conn, planner::FEE_PCT, req.fee_pct * 100.0, 0.0, 100.0);
+        put_f64(&conn, planner::MIN_OPP_SCORE, req.min_opp_score, 0.0, 1.0);
+        put_f64(&conn, planner::ENTRY_T1_DD, req.entry_t1_dd, -1.0, 0.0);
+        put_f64(&conn, planner::ENTRY_T2_DD, req.entry_t2_dd, -1.0, 0.0);
+        put_f64(&conn, planner::ENTRY_T3_DD, req.entry_t3_dd, -1.0, 0.0);
+        put_f64(
+            &conn,
+            planner::ADDON_THRESHOLD,
+            req.addon_threshold,
+            0.0,
+            1.0,
+        );
+        put_f64(&conn, planner::CORE_MIN_SCORE, req.core_min_score, 0.0, 1.0);
+        put_f64(&conn, planner::CORE_MIN_DIP, req.core_min_dip, 0.0, 1.0);
+        put_f64(
+            &conn,
+            planner::LOT_STANDARD_MAX_PCT,
+            req.lot_standard_max_pct,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::LOT_COARSE_MAX_PCT,
+            req.lot_coarse_max_pct,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::COARSE_MAX_NEW_LOTS,
+            req.coarse_max_new_lots,
+            0.0,
+            100.0,
+        );
+        let _ = settings::set(
+            &conn,
+            planner::COOLDOWN_ENABLED,
+            if req.cooldown_enabled { "1" } else { "0" },
+        );
+        put_i64(
+            &conn,
+            planner::OPP_COOLOFF_DAYS,
+            req.opp_cooloff_days,
+            0,
+            3650,
+        );
+        put_i64(
+            &conn,
+            planner::CORE_COOLOFF_DAYS,
+            req.core_cooloff_days,
+            0,
+            3650,
+        );
+        put_i64(
+            &conn,
+            planner::SAME_SIDE_COOLOFF_DAYS,
+            req.same_side_cooloff_days,
+            0,
+            3650,
+        );
+        put_i64(
+            &conn,
+            planner::MAX_OPP_BUYS,
+            req.max_opp_buys as i64,
+            0,
+            1000,
+        );
+        put_i64(
+            &conn,
+            planner::MAX_NEW_OPP_BUYS,
+            req.max_new_opp_buys as i64,
+            0,
+            1000,
+        );
+        put_i64(
+            &conn,
+            planner::FALLBACK_DAYS,
+            req.fallback_wait_days,
+            0,
+            3650,
+        );
+        put_f64(
+            &conn,
+            planner::MAX_FUNDING_POSITION_PCT,
+            req.max_funding_position_pct,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::FUNDING_CONVICTION_BIAS,
+            req.funding_conviction_bias,
+            0.0,
+            100.0,
+        );
+        put_f64(
+            &conn,
+            planner::FUNDING_CONVICTION_FLOOR,
+            req.funding_conviction_floor,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::BALANCE_BUFFER_EUR,
+            req.balance_buffer_eur,
+            0.0,
+            1_000_000.0,
+        );
+        put_i64(&conn, planner::TIME_STOP_DAYS, req.time_stop_days, 0, 36500);
+        put_f64(
+            &conn,
+            planner::SCALEOUT_MAX_TIMING,
+            req.scaleout_max_timing,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::SCALEOUT_GAIN_1_PCT,
+            req.scaleout_gain_1_pct,
+            0.0,
+            1000.0,
+        );
+        put_f64(
+            &conn,
+            planner::SCALEOUT_GAIN_2_PCT,
+            req.scaleout_gain_2_pct,
+            0.0,
+            1000.0,
+        );
+        put_f64(
+            &conn,
+            planner::SCALEOUT_TRANCHE_PCT,
+            req.scaleout_tranche_pct,
+            0.0,
+            100.0,
+        );
+        put_f64(
+            &conn,
+            planner::TIME_STOP_MAX_GAIN_PCT,
+            req.time_stop_max_gain_pct,
+            0.0,
+            1000.0,
+        );
+        put_f64(
+            &conn,
+            planner::MANUAL_TIMING_STEP,
+            req.manual_timing_step,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::MANUAL_WEIGHT_STEP,
+            req.manual_weight_step,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::MANUAL_SELL_STEP,
+            req.manual_sell_step,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::COARSE_STACK_SCORE,
+            req.coarse_stack_score,
+            0.0,
+            1.0,
+        );
+        put_f64(
+            &conn,
+            planner::PRIORITY_SCORE_WEIGHT_PCT,
+            req.priority_score_weight_pct,
+            0.0,
+            100.0,
+        );
+        put_f64(
+            &conn,
+            planner::HORIZON_MONTHS,
+            req.horizon_months,
+            0.0,
+            600.0,
+        );
+        put_f64(
+            &conn,
+            planner::ANOMALY_MULTIPLE,
+            req.anomaly_multiple,
+            0.0,
+            1000.0,
+        );
+        put_i64(
+            &conn,
+            planner::ANOMALY_WINDOW_DAYS,
+            req.anomaly_window_days,
+            1,
+            3650,
+        );
+    } else {
+        eprintln!("web: could not open database for planner params save");
+    }
+    Json(planner_params_api(State(state)).await.0)
 }

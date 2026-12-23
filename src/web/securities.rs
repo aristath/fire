@@ -668,6 +668,9 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
                 .unwrap_or_default(),
             Err(_) => HashMap::new(),
         };
+    let weight_step = Connection::open_with_flags(&state.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map(|conn| planner::params_from(&conn).manual_weight_step)
+        .unwrap_or(planner::DEFAULT_MANUAL_WEIGHT_STEP);
     let steer_rows: Vec<(f64, f64)> = reference
         .iter()
         .map(|d| {
@@ -684,7 +687,7 @@ pub async fn securities_api(State(state): State<AppState>) -> Json<SecuritiesRes
     let steered_by_conid: HashMap<i32, f64> = reference
         .iter()
         .map(|d| d.conid)
-        .zip(planner::steered_weights(&ai_vec, &bias_vec))
+        .zip(planner::steered_weights(&ai_vec, &bias_vec, weight_step))
         .collect();
     let rows = reference
         .into_iter()

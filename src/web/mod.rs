@@ -73,6 +73,10 @@ fn router(state: AppState) -> Router {
             get(plan::planner_interval_api).put(plan::set_planner_interval_api),
         )
         .route(
+            "/api/planner/params",
+            get(plan::planner_params_api).put(plan::set_planner_params_api),
+        )
+        .route(
             "/api/executor",
             get(plan::executor_interval_api).put(plan::set_executor_interval_api),
         )

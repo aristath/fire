@@ -1,7 +1,7 @@
 use super::constants::*;
 use crate::contrarian::ContrarianSignal;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanParams {
     pub min_trade_eur: f64,
     pub max_position_pct: f64,
@@ -26,9 +26,22 @@ pub struct PlanParams {
     pub fallback_wait_days: i64,
     pub max_funding_position_pct: f64,
     pub funding_conviction_bias: f64,
+    pub funding_conviction_floor: f64,
     pub balance_buffer_eur: f64,
     pub time_stop_days: i64,
     pub scaleout_max_timing: f64,
+    pub scaleout_gain_1_pct: f64,
+    pub scaleout_gain_2_pct: f64,
+    pub scaleout_tranche_pct: f64,
+    pub time_stop_max_gain_pct: f64,
+    pub manual_timing_step: f64,
+    pub manual_weight_step: f64,
+    pub manual_sell_step: f64,
+    pub coarse_stack_score: f64,
+    pub priority_score_weight_pct: f64,
+    pub horizon_months: f64,
+    pub anomaly_multiple: f64,
+    pub anomaly_window_days: i64,
 }
 
 impl Default for PlanParams {
@@ -57,9 +70,22 @@ impl Default for PlanParams {
             fallback_wait_days: 30,
             max_funding_position_pct: DEFAULT_MAX_FUNDING_POSITION_PCT,
             funding_conviction_bias: DEFAULT_FUNDING_CONVICTION_BIAS,
+            funding_conviction_floor: DEFAULT_FUNDING_CONVICTION_FLOOR,
             balance_buffer_eur: DEFAULT_BALANCE_BUFFER_EUR,
             time_stop_days: DEFAULT_TIME_STOP_DAYS,
             scaleout_max_timing: DEFAULT_SCALEOUT_MAX_TIMING,
+            scaleout_gain_1_pct: DEFAULT_SCALEOUT_GAIN_1_PCT,
+            scaleout_gain_2_pct: DEFAULT_SCALEOUT_GAIN_2_PCT,
+            scaleout_tranche_pct: DEFAULT_SCALEOUT_TRANCHE_PCT,
+            time_stop_max_gain_pct: DEFAULT_TIME_STOP_MAX_GAIN_PCT,
+            manual_timing_step: DEFAULT_MANUAL_TIMING_STEP,
+            manual_weight_step: DEFAULT_MANUAL_WEIGHT_STEP,
+            manual_sell_step: DEFAULT_MANUAL_SELL_STEP,
+            coarse_stack_score: DEFAULT_COARSE_STACK_SCORE,
+            priority_score_weight_pct: DEFAULT_PRIORITY_SCORE_WEIGHT_PCT,
+            horizon_months: DEFAULT_HORIZON_MONTHS,
+            anomaly_multiple: DEFAULT_ANOMALY_MULTIPLE,
+            anomaly_window_days: DEFAULT_ANOMALY_WINDOW_DAYS,
         }
     }
 }
