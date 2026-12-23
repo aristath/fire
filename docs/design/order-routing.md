@@ -1,78 +1,56 @@
-# Order routing: SMART for orders, effective venue for reads
+# Order routing and security identity
 
-Status: implemented (2026-12-18).
+Status: implemented (2026-12-18 routing, 2026-12-23 conid identity, 2026-12-23 consistency pass).
 
-## Findings that motivated this
+## The rules
 
-1. **The `venue_override` column exists for data, not for execution.** It
-   was introduced in `e764b29` for exactly one live case: NOKIA (conid
-   29816875) has primary venue HEX, which the account has **no market-data
-   subscription** for, so its history came back empty; routing its *reads* to
-   GETTEX (subscribed) filled 365 daily bars and produced the contrarian
-   signal. `securities::load_all` resolves the override into
-   `SecurityDetails.exchange` (`COALESCE(venue_override, exchange)`), so every
-   consumer — history sync, price pipelines, `market_open`, and the executor —
-   sees the *effective* venue. The sync upsert never touches the column.
+1. **Identity is the conid, everywhere.** Every match between records —
+   position sync, planner, executor, market hours — keys on the conid.
+   Name pairs (symbol, exchange) are never used for matching.
+2. **`securities.exchange` is the primary listing venue, always.** It is
+   stored from `ContractDetails.primary_exchange` (falling back to
+   `contract.exchange` only when primary is empty). IB returns
+   `exchange="SMART"` for conid-only details queries, so reading
+   `contract.exchange` directly used to store SMART for most rows.
+3. **`venue_override` is reads-only.** It selects which venue's *data* to
+   read (history, prices). It never participates in identity, matching, or
+   market hours. `load_all` returns the raw primary venue; data-read
+   consumers apply the override themselves.
+4. **Orders: conid-qualified contract + SMART routing.** The executor
+   builds the `TradeOrder` with `exchange: "SMART"` and the trade's conid;
+   `resolve_contract` fetches details by conid, verifies the symbol matches
+   (hard error on mismatch — fail closed), and builds the contract from
+   those verified details.
+5. **Contract-details queries are conid-only** (or symbol-based when no
+   conid exists). Conid+specific-venue queries are unreliable at IB
+   (conid+ATH returns error 200 while conid+IBIS works), so
+   `market_open`, `security_details` and the SMART-row refresh all query
+   details by conid alone.
 
-2. **IBKR error 10311 means the order was discarded, not warned.** With the
-   Gateway's API precautionary setting "block direct-routed orders" enabled,
-   any order routed directly to an exchange is answered with
-   `[10311] This order will be directly routed to <X>…` and **no order is
-   created** — the ibapi crate's live-probed wire-facts
-   (`ibapi-6.2.0/docs/wire-facts/orders.md`, "Orders TWS discards (461 and
-   10311)") confirm: no OpenOrder/OrderStatus follows, a cancel draws
-   "Order was discarded", and `all_open_orders` lists nothing. The crate
-   classifies 10311 (with 461, 201, 200-on-order-stream, …) as
-   `NoticeCategory::OrderRejection` via `Notice::is_order_rejection()`.
-   `advanced_error_override="10311"` does **not** bypass it; the Gateway's
-   precaution setting is the only switch. On 2026-12-18 this discarded the
-   planned STMPA sell (primary SBF) every executor window — the `trades`
-   ledger stayed empty and the synced position was unchanged, so no orphaned
-   orders existed.
+## How the rules were established
 
-## The rule
-
-- **Reads** (history sync, price pipelines, `market_open`): effective venue —
-  override when set, else the broker's primary. Unchanged.
-- **Orders**: always `SMART`. The executor builds the `TradeOrder` with
-  `exchange: "SMART"` while `market_open` still checks the listing's own
-  venue. SMART is not direct-routed, so 10311 cannot fire; it also gives
-  IBKR's best-execution routing (the 10311 text itself warns direct routing
-  may cost more). Venue overrides were never meant to pin execution venue.
-
-## Contract identity: conid first, symbol only as fallback
-
-Status: implemented (2026-12-23), after the MOH incident.
-
-On 2026-12-23 a planned MOH buy was deferred every executor minute with
-"SMART market closed": the executor resolved the contract **by symbol
-alone**, and IBKR's first symbol match for "MOH" is Molina Healthcare
-(NYSE, USD) — not the universe's Motor Oil Hellas (conid 36771903, ATH,
-EUR). The market-hours check therefore used US hours and reported closed
-while Athens was open. The same symbol-based resolution feeds
-`place_order`, so during US hours the order itself could have been routed
-to the wrong company. Earlier trades were unaffected only because their
-symbols are unambiguous.
-
-The rule now:
-
-- `broker::Security` carries `conid: Option<i32>`. The executor threads
-  the planned trade's conid into both the `market_open` check and the
-  `TradeOrder`; history universe members, MCP price lookups and broker
-  holdings fill it too.
-- `resolve_contract` with a conid fetches contract details **by conid**,
-  verifies the returned symbol matches the expected one (mismatch is a
-  hard error — fail closed, never trade a wrong security), and builds the
-  contract as conid + symbol + type + currency from those details, with
-  the requested routing exchange (SMART for orders).
-- Without a conid the old symbol-based resolution remains as fallback.
-- The market-hours cache key includes the conid, so two securities that
-  share a symbol can never share cached hours.
-
-Verified live on 2026-12-23 against the gateway (read-only, via SSH
-forward): `market_open` for MOH with conid 36771903 returned **open**
-(Athens session) while the symbol-only path returned **closed** (Molina
-US hours) at 09:58 UTC.
+- **2026-12-18 (routing):** with the Gateway's "block direct-routed orders"
+  precaution enabled, direct-routed orders are answered with error 10311
+  and **no order is created**. Orders therefore always route via SMART;
+  `venue_override` was introduced for NOKIA (conid 29816875, primary HEX,
+  no market-data subscription) so its *history reads* could use GETTEX.
+- **2026-12-23 (conid identity):** a planned MOH buy was deferred every
+  executor minute with "SMART market closed" — the executor resolved the
+  contract by symbol alone and IBKR's first "MOH" match is Molina
+  Healthcare (NYSE), not the universe's Motor Oil Hellas (conid 36771903,
+  ATH). The same resolution feeds `place_order`, so the order itself could
+  have been routed to the wrong company. Fixed by threading the conid
+  through `Security` into both `market_open` and the `TradeOrder`.
+- **2026-12-23 (consistency pass):** the fill was real (broker holds 3 MOH
+  @ conid 36771903) but the UI showed no position: `broker_sync` matched
+  holdings by (symbol, exchange) name pair, and the universe row said
+  SMART while the broker reported ATH. The same flaw had frozen NOKIA's
+  position since 2026-12-17 (override GETTEX vs broker-reported HEX).
+  Measured on the live DB: 46 of 67 universe rows stored `exchange=SMART`
+  because add/sync paths read `contract.exchange` from conid-only details
+  queries. Fixed by the rules above, plus a self-healing refresh in
+  `securities_sync` that re-resolves any row still marked SMART by conid
+  and stores its primary venue.
 
 ## Rejection handling
 
@@ -82,10 +60,24 @@ a notice where `is_order_rejection()` holds becomes
 `BrokerError::Other`. The executor treats them differently:
 
 - `OrderRejected` — TWS created no order; retrying the identical order every
-  minute is pointless, so the window **is consumed** (`executor_last_run` is
-  set) and the rejection is logged loudly; the next window retries.
+  minute is pointless, so the window **is consumed** (`executor_last_run`
+  is set) and the rejection is logged loudly; the next window retries.
 - any other error — window **not** consumed, next 60 s tick retries
   (transient: timeouts, connection drops, market closed).
+
+## Verification
+
+Read-only probes against the live gateway (via SSH forward) on 2026-12-23:
+
+- `market_open` for MOH with conid 36771903 → **open** (Athens session);
+  the symbol-only path → **closed** (Molina US hours), reproducing the
+  original bug.
+- Contract details by conid return `exchange="SMART"` with
+  `primary_exchange="ATH"` — the origin of the SMART-column problem.
+- The positions stream reports the true listing venue with the conid
+  (MOH=ATH, NOKIA=HEX, NVD=IBIS) — the ground truth sync now matches on.
+- The MOH buy filled at €53.10 EUR (Motor Oil Hellas, not Molina) after
+  the conid fix deployed.
 
 ## If direct routing is ever wanted deliberately
 

@@ -476,7 +476,7 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
     let mut stmt = conn.prepare(
         "SELECT conid, symbol, isin, cusip, long_name, security_type, industry,
                 category, subcategory, stock_type, exchange, currency, time_zone_id,
-                size_increment, suggested_size_increment, venue_override
+                size_increment, suggested_size_increment
          FROM securities
          ORDER BY symbol",
     )?;
@@ -496,9 +496,7 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<Vec<SecurityDetails>> {
             time_zone_id: row.get(12)?,
             size_increment: row.get(13)?,
             suggested_size_increment: row.get(14)?,
-            exchange: row
-                .get::<_, Option<String>>(15)?
-                .unwrap_or_else(|| row.get(10).unwrap()),
+            exchange: row.get(10)?,
         })
     })?;
     let mut out = Vec::new();
@@ -524,7 +522,31 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 let mut conn = Connection::open(&db_path)?;
                 ensure(&conn)?;
                 let n = upsert(&mut conn, &details)?;
-                println!("securities_sync: upserted {n} securities into {db_path}");
+                let mut refreshed = 0usize;
+                let smart_conids: Vec<i64> = {
+                    let mut stmt =
+                        conn.prepare("SELECT conid FROM securities WHERE exchange = 'SMART'")?;
+                    let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for conid in smart_conids {
+                    match broker.lookup_security(conid as i32).await {
+                        Ok(d) if d.exchange != "SMART" => {
+                            upsert(&mut conn, &[d])?;
+                            refreshed += 1;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "securities_sync: venue refresh failed for conid {conid}: {e}"
+                            )
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                println!(
+                    "securities_sync: upserted {n} securities into {db_path}, refreshed venue of {refreshed} SMART rows"
+                );
                 Ok(())
             })
         }),
@@ -829,27 +851,32 @@ mod venue_tests {
     }
 
     #[test]
-    fn override_applies_in_load_all_and_clear_restores_primary() {
+    fn override_is_stored_separately_and_never_changes_identity() {
         let conn = conn_with_one_security();
         assert_eq!(load_all(&conn).unwrap()[0].exchange, "HEX");
         assert!(set_venue_override(&conn, 1, Some("GETTEX")).unwrap());
         assert_eq!(
             load_all(&conn).unwrap()[0].exchange,
-            "GETTEX",
-            "override wins"
-        );
-        let primary: String = conn
-            .query_row("SELECT exchange FROM securities WHERE conid = 1", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(primary, "HEX");
-        assert!(set_venue_override(&conn, 1, None).unwrap());
-        assert_eq!(
-            load_all(&conn).unwrap()[0].exchange,
             "HEX",
-            "cleared back to primary"
+            "load_all always returns the primary venue; the override is reads-only"
         );
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT venue_override FROM securities WHERE conid = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("GETTEX"));
+        assert!(set_venue_override(&conn, 1, None).unwrap());
+        let cleared: Option<String> = conn
+            .query_row(
+                "SELECT venue_override FROM securities WHERE conid = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cleared, None);
     }
 
     #[test]

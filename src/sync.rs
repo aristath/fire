@@ -243,6 +243,33 @@ pub fn interval_secs(conn: &Connection) -> i64 {
     minutes * 60
 }
 
+fn match_positions(
+    holdings: &[crate::broker::Position],
+    by_conid: &HashMap<i32, String>,
+    now: i64,
+) -> (Vec<StoredPosition>, Vec<String>) {
+    let mut stored = Vec::with_capacity(holdings.len());
+    let mut skipped_symbols = Vec::new();
+    for h in holdings {
+        let conid = h.security.conid.filter(|c| *c > 0);
+        match conid.and_then(|c| by_conid.get(&c).map(|currency| (c, currency))) {
+            Some((conid, currency)) => stored.push(StoredPosition {
+                conid,
+                quantity: h.quantity,
+                average_cost: h.average_cost,
+                market_price: h.market_price,
+                currency: currency.clone(),
+                market_value: h.market_value,
+                unrealized_pnl: h.unrealized_pnl,
+                realized_pnl: h.realized_pnl,
+                synced_at: now,
+            }),
+            None => skipped_symbols.push(h.security.symbol.clone()),
+        }
+    }
+    (stored, skipped_symbols)
+}
+
 pub fn sync_job(addr: String, db_path: String) -> Job {
     Job {
         name: "broker_sync",
@@ -275,25 +302,18 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 });
                 let holdings = broker.holdings().await?;
 
-                let by_name: HashMap<(String, String), (i32, String)> = securities_names(&conn)?;
-                let mut stored = Vec::with_capacity(holdings.len());
-                let mut skipped = 0;
-                for h in &holdings {
-                    match by_name.get(&(h.security.symbol.clone(), h.security.exchange.clone())) {
-                        Some((conid, currency)) => stored.push(StoredPosition {
-                            conid: *conid,
-                            quantity: h.quantity,
-                            average_cost: h.average_cost,
-                            market_price: h.market_price,
-                            currency: currency.clone(),
-                            market_value: h.market_value,
-                            unrealized_pnl: h.unrealized_pnl,
-                            realized_pnl: h.realized_pnl,
-                            synced_at: now,
-                        }),
-                        None => skipped += 1,
+                let mut by_conid: HashMap<i32, String> = HashMap::new();
+                {
+                    let mut stmt = conn.prepare("SELECT conid, currency FROM securities")?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (conid, currency) = row?;
+                        by_conid.insert(conid, currency);
                     }
                 }
+                let (stored, skipped_symbols) = match_positions(&holdings, &by_conid, now);
 
                 let tx = conn.transaction()?;
                 for pos in &stored {
@@ -334,22 +354,15 @@ pub fn sync_job(addr: String, db_path: String) -> Job {
                 }
                 tx.commit()?;
                 println!(
-                    "broker_sync: stored {} positions + account at {now} (skipped {skipped} unknown)",
-                    stored.len()
+                    "broker_sync: stored {} positions + account at {now} (skipped {} unknown: {})",
+                    stored.len(),
+                    skipped_symbols.len(),
+                    skipped_symbols.join(", ")
                 );
                 Ok(())
             })
         }),
     }
-}
-
-fn securities_names(
-    conn: &Connection,
-) -> rusqlite::Result<HashMap<(String, String), (i32, String)>> {
-    Ok(crate::securities::load_all(conn)?
-        .into_iter()
-        .map(|d| ((d.symbol, d.exchange), (d.conid, d.currency)))
-        .collect())
 }
 
 trait OptionalOrNone<T> {
@@ -382,6 +395,52 @@ mod tests {
             realized_pnl: 0.0,
             synced_at,
         }
+    }
+
+    fn holding(conid: Option<i32>, symbol: &str, exchange: &str) -> crate::broker::Position {
+        crate::broker::Position {
+            security: crate::broker::Security {
+                symbol: symbol.to_string(),
+                exchange: exchange.to_string(),
+                conid,
+            },
+            quantity: 3.0,
+            average_cost: 50.0,
+            market_price: 52.0,
+            market_value: 156.0,
+            unrealized_pnl: 6.0,
+            realized_pnl: 0.0,
+        }
+    }
+
+    #[test]
+    fn positions_match_by_conid_not_by_name_pair() {
+        let mut by_conid = HashMap::new();
+        by_conid.insert(36771903, "EUR".to_string());
+        by_conid.insert(29816875, "EUR".to_string());
+
+        let holdings = vec![
+            holding(Some(36771903), "MOH", "ATH"),
+            holding(Some(29816875), "NOKIA", "HEX"),
+            holding(Some(999999), "GHOST", "SMART"),
+            holding(None, "NOCONID", "SMART"),
+        ];
+        let (stored, skipped) = match_positions(&holdings, &by_conid, 1000);
+
+        assert_eq!(
+            stored.len(),
+            2,
+            "conid matches store even when venues differ"
+        );
+        assert_eq!(stored[0].conid, 36771903);
+        assert_eq!(stored[0].currency, "EUR");
+        assert_eq!(stored[0].synced_at, 1000);
+        assert_eq!(stored[1].conid, 29816875);
+        assert_eq!(
+            skipped,
+            vec!["GHOST".to_string(), "NOCONID".to_string()],
+            "unknown or missing conids are skipped and reported by symbol"
+        );
     }
 
     #[test]

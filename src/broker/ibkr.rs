@@ -304,6 +304,14 @@ impl From<&IbBar> for Bar {
     }
 }
 
+fn listing_venue(contract: &ibapi::contracts::Contract) -> String {
+    if contract.primary_exchange.0.is_empty() {
+        contract.exchange.0.clone()
+    } else {
+        contract.primary_exchange.0.clone()
+    }
+}
+
 impl From<&ibapi::contracts::ContractDetails> for SecurityDetails {
     fn from(d: &ibapi::contracts::ContractDetails) -> Self {
         SecurityDetails {
@@ -327,7 +335,7 @@ impl From<&ibapi::contracts::ContractDetails> for SecurityDetails {
             category: d.category.clone(),
             subcategory: d.subcategory.clone(),
             stock_type: d.stock_type.clone(),
-            exchange: d.contract.exchange.0.clone(),
+            exchange: listing_venue(&d.contract),
             currency: d.contract.currency.0.clone(),
             time_zone_id: d.time_zone_id.clone(),
             size_increment: d.size_increment,
@@ -813,7 +821,15 @@ impl Broker for IbkrBroker {
 
         let mut out = Vec::with_capacity(contracts.len());
         for contract in &contracts {
-            let details = self.client.contract_details(contract).fetch().await?;
+            let query = if contract.contract_id > 0 {
+                ContractBuilder::new()
+                    .contract_id(contract.contract_id)
+                    .build()
+                    .map_err(|e| BrokerError::Other(format!("details query: {e}")))?
+            } else {
+                contract.clone()
+            };
+            let details = self.client.contract_details(&query).fetch().await?;
             let Some(d) = details.first() else {
                 eprintln!(
                     "broker: no contract details for {} — skipped",
@@ -862,8 +878,29 @@ impl Broker for IbkrBroker {
     }
 
     async fn contract_details(&self, security: &Security) -> Result<SecurityDetails, BrokerError> {
-        let contract = self.stock_contract_resolved(security).await?;
-        let details = self.client.contract_details(&contract).fetch().await?;
+        let details = match security.conid.filter(|c| *c > 0) {
+            Some(conid) => {
+                let query = ContractBuilder::new()
+                    .contract_id(conid)
+                    .build()
+                    .map_err(|e| BrokerError::Other(format!("market_open query: {e}")))?;
+                let details = self.client.contract_details(&query).fetch().await?;
+                let Some(d) = details.first() else {
+                    return Err(BrokerError::SecurityNotFound(security.symbol.clone()));
+                };
+                if d.contract.symbol.0 != security.symbol {
+                    return Err(BrokerError::Other(format!(
+                        "conid {conid} resolved to {} but {} was expected",
+                        d.contract.symbol.0, security.symbol
+                    )));
+                }
+                details
+            }
+            None => {
+                let contract = self.stock_contract_resolved(security).await?;
+                self.client.contract_details(&contract).fetch().await?
+            }
+        };
         let Some(d) = details.first() else {
             return Err(BrokerError::SecurityNotFound(security.symbol.clone()));
         };

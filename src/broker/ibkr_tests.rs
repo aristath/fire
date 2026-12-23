@@ -2,6 +2,33 @@ use super::*;
 use time::macros::{date, datetime};
 
 #[test]
+fn listing_venue_prefers_primary_exchange_over_smart() {
+    let smart_query = ContractBuilder::new()
+        .contract_id(36771903)
+        .exchange("SMART")
+        .build()
+        .unwrap();
+    assert_eq!(listing_venue(&smart_query), "SMART");
+
+    let with_primary = ContractBuilder::new()
+        .contract_id(36771903)
+        .exchange("SMART")
+        .primary_exchange("ATH")
+        .build()
+        .unwrap();
+    assert_eq!(listing_venue(&with_primary), "ATH");
+
+    let real_venue = ContractBuilder::new()
+        .symbol("NVD")
+        .security_type(SecurityType::Stock)
+        .exchange("IBIS")
+        .currency("EUR")
+        .build()
+        .unwrap();
+    assert_eq!(listing_venue(&real_venue), "IBIS");
+}
+
+#[test]
 fn limit_price_rounds_to_the_tick() {
     assert_eq!(round_to_tick(124.8612, 0.01, OrderAction::Buy), 124.86);
     assert_eq!(round_to_tick(124.8612, 0.01, OrderAction::Sell), 124.87);

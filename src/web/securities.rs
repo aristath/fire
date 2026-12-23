@@ -476,11 +476,7 @@ pub async fn set_venue_api(
             |r| r.get(0),
         )
         .ok();
-    let effective = securities::load_all(&conn)
-        .ok()
-        .and_then(|v| v.into_iter().find(|d| d.conid == conid))
-        .map(|d| d.exchange)
-        .unwrap_or_else(|| primary.clone());
+    let effective = override_now.clone().unwrap_or_else(|| primary.clone());
     (
         StatusCode::OK,
         Json(VenueResponse {

@@ -20,6 +20,14 @@
 - If the code is not self-explanatory, if a reader won't be able to understand it at a glance, then the code is bad and needs to be refactored.
 - This project is hosted locally, on a device that is not accessible from the web. Security is not a concern.
 
+## Security identity and venues
+
+- The conid is the only identity. All matching between records (position sync, planner, executor, market hours) keys on conid; name pairs are never used for matching.
+- `securities.exchange` is always the primary listing venue, stored from `ContractDetails.primary_exchange`. Never store the `SMART` that conid-only details queries return in `contract.exchange`.
+- `venue_override` is reads-only: it selects which venue's data to read (history, prices). It never participates in identity, matching, or market hours.
+- Orders always route SMART with a conid-qualified contract; contract-details queries are conid-only (conid+specific-venue queries are unreliable at IB).
+- Full rationale and history: `docs/design/order-routing.md`.
+
 ## Communication and documentation
 
 - Do not make assumptions. If in doubt, ask the user.
